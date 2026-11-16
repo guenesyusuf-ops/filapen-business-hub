@@ -40,6 +40,22 @@ async function call<T = any>(path: string, init?: RequestInit): Promise<T> {
   return res.json();
 }
 
+/** Authenticated file download (CSV/XLSX) via blob. */
+async function downloadExport(endpoint: 'export' | 'export-xlsx', ext: 'csv' | 'xlsx', status?: string): Promise<void> {
+  const token = getPartnerToken();
+  const res = await fetch(`${API_URL}/api/dropshipping/portal/orders/${endpoint}${status ? `?status=${encodeURIComponent(status)}` : ''}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!res.ok) throw new Error(`Export failed (HTTP ${res.status})`);
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `orders-${new Date().toISOString().slice(0, 10)}.${ext}`;
+  document.body.appendChild(a); a.click(); a.remove();
+  URL.revokeObjectURL(url);
+}
+
 export type PortalOrderStatus = 'new' | 'shipped_cn' | 'in_de' | 'delivered' | 'on_hold';
 
 export interface PortalItem {
@@ -72,20 +88,8 @@ export const portalApi = {
   summary: () => call<{ total: number; openCount: number; lastUpdatedAt: string | null }>(`/summary`),
   listOrders: (status?: string) =>
     call<PortalOrder[]>(`/orders${status ? `?status=${encodeURIComponent(status)}` : ''}`),
-  async exportCsv(status?: string): Promise<void> {
-    const token = getPartnerToken();
-    const res = await fetch(`${API_URL}/api/dropshipping/portal/orders/export${status ? `?status=${encodeURIComponent(status)}` : ''}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
-    if (!res.ok) throw new Error(`Export failed (HTTP ${res.status})`);
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `orders-${new Date().toISOString().slice(0, 10)}.csv`;
-    document.body.appendChild(a); a.click(); a.remove();
-    URL.revokeObjectURL(url);
-  },
+  exportCsv: (status?: string) => downloadExport('export', 'csv', status),
+  exportXlsx: (status?: string) => downloadExport('export-xlsx', 'xlsx', status),
   ship: (id: string, cnTracking: string) =>
     call(`/orders/${id}/ship`, { method: 'POST', body: JSON.stringify({ cnTracking }) }),
   arrived: (id: string, deTracking: string, carrier: string) =>

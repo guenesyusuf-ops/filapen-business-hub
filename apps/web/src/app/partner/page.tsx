@@ -115,7 +115,7 @@ function Onboarding({ name, onClose }: { name: string | null; onClose: () => voi
     {
       icon: <AlertTriangle size={22} />,
       title: 'Problems & export',
-      body: 'Out of stock or a wrong address? Use “Report a problem”. You can download all your orders anytime with “Export CSV”.',
+      body: 'Out of stock or a wrong address? Use “Report a problem”. You can download all your orders anytime with “Export CSV” or “Export Excel”.',
     },
   ];
   const [i, setI] = useState(0);
@@ -229,6 +229,7 @@ function OrdersView({ onAuthLost }: { onAuthLost: () => void }) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [summary, setSummary] = useState<{ total: number; openCount: number; lastUpdatedAt: string | null } | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [exportingXlsx, setExportingXlsx] = useState(false);
 
   const loadSummary = useCallback(() => {
     portalApi.summary().then(setSummary).catch(() => {});
@@ -257,6 +258,13 @@ function OrdersView({ onAuthLost }: { onAuthLost: () => void }) {
     finally { setExporting(false); }
   };
 
+  const doExportXlsx = async () => {
+    setExportingXlsx(true);
+    try { await portalApi.exportXlsx(status || undefined); }
+    catch (e: any) { setError(e.message ?? 'Export failed'); }
+    finally { setExportingXlsx(false); }
+  };
+
   const markDelivered = async (o: PortalOrder) => {
     setBusyId(o.id);
     try { await portalApi.delivered(o.id); await load(status); }
@@ -273,7 +281,10 @@ function OrdersView({ onAuthLost }: { onAuthLost: () => void }) {
           {summary && <span><span className="font-semibold text-[var(--text-primary)]">{summary.openCount}</span> to ship</span>}
           {summary?.lastUpdatedAt && <span>Last updated {new Date(summary.lastUpdatedAt).toLocaleString('en-GB')}</span>}
         </div>
-        <Button variant="secondary" size="sm" leftIcon={<Download size={15} />} loading={exporting} onClick={doExport}>Export CSV</Button>
+        <div className="flex items-center gap-2">
+          <Button variant="secondary" size="sm" leftIcon={<Download size={15} />} loading={exporting} onClick={doExport}>Export CSV</Button>
+          <Button variant="secondary" size="sm" leftIcon={<Download size={15} />} loading={exportingXlsx} onClick={doExportXlsx}>Export Excel</Button>
+        </div>
       </div>
 
       <div className="flex flex-wrap gap-2">

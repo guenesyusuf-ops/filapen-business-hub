@@ -47,6 +47,20 @@ export class DsPortalController {
     res.send(csv);
   }
 
+  @Get('orders/export-xlsx')
+  async exportOrdersXlsx(
+    @Headers('authorization') authHeader: string,
+    @Query('status') status: string | undefined,
+    @Res() res: Response,
+  ) {
+    const { partnerId, orgId } = this.auth.extractContext(authHeader);
+    const buffer = await this.portal.exportXlsx(partnerId, orgId, status);
+    const date = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="orders-${date}.xlsx"`);
+    res.send(buffer);
+  }
+
   @Post('orders/:id/ship')
   async ship(
     @Headers('authorization') authHeader: string,

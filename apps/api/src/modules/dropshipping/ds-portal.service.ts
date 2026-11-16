@@ -1,4 +1,5 @@
 import { Injectable, Logger, HttpException, HttpStatus, BadRequestException, NotFoundException } from '@nestjs/common';
+import * as ExcelJS from 'exceljs';
 import { PrismaService } from '../../prisma/prisma.service';
 import { DsPartnerAuthService } from './ds-partner-auth.service';
 import { ShopifyService } from '../integration/shopify/shopify.service';
@@ -91,8 +92,11 @@ export class DsPortalService {
     return { total, openCount, lastUpdatedAt: lastSync?.finishedAt ?? lastSync?.startedAt ?? null };
   }
 
-  /** CSV-Export der eigenen Bestellungen (englisch). */
-  async exportCsv(partnerId: string, orgId: string, status?: string): Promise<string> {
+  /**
+   * Gemeinsame Daten-Basis fuer CSV- und Excel-Export (englisch), damit beide
+   * Formate exakt dieselben Spalten in derselben Reihenfolge haben.
+   */
+  private async buildExportRows(partnerId: string, orgId: string, status?: string): Promise<{ headers: string[]; rows: string[][] }> {
     const orders = await this.listOrders(partnerId, orgId, status);
     const statusLabel: Record<string, string> = {
       new: 'New', shipped_cn: 'Shipped (CN)', in_de: 'In Germany', delivered: 'Delivered', on_hold: 'On hold',
@@ -101,19 +105,14 @@ export class DsPortalService {
       'Order', 'Date', 'Status', 'Customer', 'Phone', 'Country', 'Address',
       'Items', 'CN tracking', 'DE tracking', 'Carrier',
     ];
-    const esc = (v: any) => {
-      const s = v == null ? '' : String(v);
-      return /[";\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-    };
     const addr = (a: any): string => {
       if (!a || typeof a !== 'object') return '';
       return [a.address1, a.address2, [a.zip, a.city].filter(Boolean).join(' '), a.province, a.country]
         .filter(Boolean).join(', ');
     };
-    const lines = [headers.join(';')];
-    for (const o of orders) {
+    const rows = orders.map((o) => {
       const items = (o.items ?? []).map((i: any) => `${i.quantity}x ${i.sku ?? i.title}`).join(' | ');
-      lines.push([
+      return [
         `#${o.orderNumber}`,
         new Date(o.placedAt).toLocaleDateString('en-GB'),
         statusLabel[o.status] ?? o.status,
@@ -125,9 +124,42 @@ export class DsPortalService {
         o.cnTracking ?? '',
         o.deTracking ?? '',
         o.carrier ?? '',
-      ].map(esc).join(';'));
-    }
+      ];
+    });
+    return { headers, rows };
+  }
+
+  /** CSV-Export der eigenen Bestellungen (englisch). */
+  async exportCsv(partnerId: string, orgId: string, status?: string): Promise<string> {
+    const { headers, rows } = await this.buildExportRows(partnerId, orgId, status);
+    const esc = (v: any) => {
+      const s = v == null ? '' : String(v);
+      return /[";\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const lines = [headers.join(';')];
+    for (const r of rows) lines.push(r.map(esc).join(';'));
     return '﻿' + lines.join('\r\n');
+  }
+
+  /** Excel-Export (.xlsx) — identische Spalten wie der CSV-Export. */
+  async exportXlsx(partnerId: string, orgId: string, status?: string): Promise<Buffer> {
+    const { headers, rows } = await this.buildExportRows(partnerId, orgId, status);
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Orders');
+
+    ws.getRow(1).values = headers;
+    ws.getRow(1).font = { bold: true };
+    ws.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEFEFEF' } };
+    for (const r of rows) ws.addRow(r);
+
+    // Spaltenbreiten passend zum Inhalt (schön Spalte für Spalte).
+    const widths = [12, 12, 13, 24, 16, 9, 42, 40, 18, 18, 16];
+    headers.forEach((_, i) => { ws.getColumn(i + 1).width = widths[i] ?? 16; });
+    ws.views = [{ state: 'frozen', ySplit: 1 }];
+    ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: headers.length } };
+
+    const buffer = await wb.xlsx.writeBuffer();
+    return Buffer.from(buffer);
   }
 
   private async loadOwnOrder(partnerId: string, orgId: string, dsOrderId: string) {
