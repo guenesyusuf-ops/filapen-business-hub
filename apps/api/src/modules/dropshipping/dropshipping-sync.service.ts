@@ -12,13 +12,15 @@ interface RuleDef {
   id: string;
   mode: string; // 'subset' | 'exact'
   skus: Set<string>;
+  partnerIds: string[];
 }
 
 /**
  * Kern des Dropshipping-Sync (Phase 1.5 — regelbasiert).
  *
  * Liest ausschliesslich die bereits lokal synchronisierten Shopify-Bestellungen
- * und stellt die passenden dem Dropshipper bereit. Schreibt NUR in ds_*-Tabellen.
+ * und stellt die passenden dem/den Dropshipper(n) bereit. Schreibt NUR in
+ * ds_*-Tabellen.
  *
  * Matching ueber Regeln (ds_rules). Jede Regel hat einen Modus:
  *   - 'subset': Bestellung passt, wenn ALLE ihre Produkte aus der SKU-Menge der
@@ -27,6 +29,12 @@ interface RuleDef {
  *     der Regel entspricht.
  * Eine Bestellung wird uebernommen, sobald sie zu IRGENDEINER aktiven Regel passt.
  * Positionen ohne SKU gelten als "fremd" und schliessen eine Bestellung aus.
+ *
+ * Partner-Sichtbarkeit (ds_order_partners): Jede Regel kann MEHREREN Dropshippern
+ * zugewiesen sein. Eine Bestellung wird fuer die Vereinigung der Partner ALLER
+ * Regeln sichtbar, zu denen sie passt. Hat keine passende Regel einen Partner,
+ * faellt der Sync auf den einzigen aktiven Partner zurueck (falls es genau einen
+ * gibt), damit Einfach-Setups weiter ohne Zuweisung funktionieren.
  */
 @Injectable()
 export class DropshippingSyncService {
@@ -52,34 +60,51 @@ export class DropshippingSyncService {
   private async loadRules(orgId: string): Promise<RuleDef[]> {
     const rules = await this.prisma.dsRule.findMany({
       where: { orgId, active: true },
-      select: { id: true, mode: true, skus: { select: { sku: true } } },
+      select: {
+        id: true, mode: true,
+        skus: { select: { sku: true } },
+        partners: { select: { partnerId: true } },
+      },
     });
     return rules
-      .map((r) => ({ id: r.id, mode: r.mode, skus: new Set(r.skus.map((s) => s.sku)) }))
+      .map((r) => ({
+        id: r.id,
+        mode: r.mode,
+        skus: new Set(r.skus.map((s) => s.sku)),
+        partnerIds: r.partners.map((p) => p.partnerId),
+      }))
       .filter((r) => r.skus.size > 0);
   }
 
   /**
-   * Prueft, ob eine Bestellung zu einer Regel passt. Versand-/Rabatt-Pseudo-
-   * Positionen werden ignoriert (zaehlen nicht als Produkt).
+   * Liefert ALLE Regeln, zu denen die Bestellung passt. Versand-/Rabatt-Pseudo-
+   * Positionen werden ignoriert (zaehlen nicht als Produkt). Positionen ohne SKU
+   * schliessen die Bestellung aus.
    */
-  private orderMatches(allLineItems: Array<MatchLine>, rules: RuleDef[]): boolean {
+  private matchingRules(allLineItems: Array<MatchLine>, rules: RuleDef[]): RuleDef[] {
     const lineItems = allLineItems.filter((li) => !isIgnorableLine(li));
-    const hasForeignNull = lineItems.some((li) => !li.sku);
-    if (hasForeignNull) return false;
+    if (lineItems.some((li) => !li.sku)) return [];
     const skusInOrder = new Set<string>(lineItems.map((li) => li.sku as string));
-    if (skusInOrder.size === 0) return false;
+    if (skusInOrder.size === 0) return [];
+    const matched: RuleDef[] = [];
     for (const rule of rules) {
       if (rule.mode === 'exact') {
-        if (setEquals(skusInOrder, rule.skus)) return true;
+        if (setEquals(skusInOrder, rule.skus)) matched.push(rule);
       } else {
-        // subset: jedes Produkt der Bestellung muss in der Regel-Menge sein
         let ok = true;
         for (const s of skusInOrder) if (!rule.skus.has(s)) { ok = false; break; }
-        if (ok) return true;
+        if (ok) matched.push(rule);
       }
     }
-    return false;
+    return matched;
+  }
+
+  /** Partner-Vereinigung passender Regeln; Fallback auf Solo-Partner. */
+  private resolveTargetPartners(matched: RuleDef[], soloPartnerId: string | null): string[] {
+    const set = new Set<string>();
+    for (const r of matched) for (const pid of r.partnerIds) set.add(pid);
+    if (set.size === 0 && soloPartnerId) set.add(soloPartnerId);
+    return [...set];
   }
 
   async syncOrg(orgId: string, trigger: 'cron' | 'manual' | 'initial'): Promise<DsSyncResult> {
@@ -114,14 +139,18 @@ export class DropshippingSyncService {
 
         const matchedExternalIds: string[] = [];
         for (const o of orders) {
-          if (!this.orderMatches(o.lineItems, rules)) continue;
+          const matched = this.matchingRules(o.lineItems, rules);
+          if (matched.length === 0) continue;
           matchedExternalIds.push(o.externalId);
           // Treffer: Dropship-Positionen = alle echten Produkt-Positionen
           // (Versandzeilen ausgenommen).
           const dropItems = o.lineItems.filter((li: any) => !isIgnorableLine(li));
-          const r = await this.upsertDsOrder(orgId, o, dropItems, imageMap, soloPartnerId);
-          if (r === 'created') created++;
-          else if (r === 'updated') updated++;
+          const up = await this.upsertDsOrder(orgId, o, dropItems, imageMap);
+          if (up.outcome === 'created') created++;
+          else if (up.outcome === 'updated') updated++;
+
+          const target = this.resolveTargetPartners(matched, soloPartnerId);
+          await this.reconcileOrderPartners(orgId, up.dsOrderId, up.status, target);
         }
 
         // Veraltete Regel-Treffer aufraeumen: ds_orders, die der Dropshipper noch
@@ -152,8 +181,11 @@ export class DropshippingSyncService {
 
   /**
    * Manueller Import einer Bestellung per Bestellnummer — ignoriert die Regeln
-   * (Override). Dem Dropshipper werden NUR die Dropship-Produkte gezeigt (SKUs,
-   * die in irgendeiner Regel vorkommen); gibt es noch keine Regeln, alle.
+   * fuer die Auswahl (Override). Dem Dropshipper werden NUR die Dropship-Produkte
+   * gezeigt (SKUs, die in irgendeiner Regel vorkommen); gibt es noch keine Regeln,
+   * alle. Partner-Sichtbarkeit: Partner passender Regeln, sonst Solo-Partner,
+   * sonst alle aktiven Partner (damit die bewusst importierte Bestellung nicht
+   * unsichtbar bleibt).
    */
   async importByOrderNumber(orgId: string, orderNumber: string): Promise<{ id: string; itemCount: number }> {
     const num = orderNumber.trim().replace(/^#/, '');
@@ -182,17 +214,21 @@ export class DropshippingSyncService {
     }
 
     const imageMap = await this.buildImageMap(orgId, dropItems.map((li) => li.sku!).filter(Boolean));
-    const soloPartnerId = await this.resolveSoloPartner(orgId);
-    await this.upsertDsOrder(orgId, order, dropItems, imageMap, soloPartnerId, 'manual');
+    const up = await this.upsertDsOrder(orgId, order, dropItems, imageMap, 'manual');
 
-    const saved = await this.prisma.dsOrder.findUnique({
-      where: { orgId_orderExternalId: { orgId, orderExternalId: order.externalId } },
-      select: { id: true },
-    });
+    // Partner bestimmen: passende Regeln → Solo → alle aktiven Partner.
+    const soloPartnerId = await this.resolveSoloPartner(orgId);
+    let target = this.resolveTargetPartners(this.matchingRules(order.lineItems, rules), soloPartnerId);
+    if (target.length === 0) {
+      const active = await this.prisma.dsPartner.findMany({ where: { orgId, active: true }, select: { id: true } });
+      target = active.map((p) => p.id);
+    }
+    await this.reconcileOrderPartners(orgId, up.dsOrderId, up.status, target);
+
     await this.prisma.dsAuditLog.create({
-      data: { orgId, actorType: 'user', action: 'manual_import', dsOrderId: saved?.id, detail: { orderNumber: num } },
+      data: { orgId, actorType: 'user', action: 'manual_import', dsOrderId: up.dsOrderId, detail: { orderNumber: num } },
     });
-    return { id: saved!.id, itemCount: dropItems.length };
+    return { id: up.dsOrderId, itemCount: dropItems.length };
   }
 
   private async resolveSoloPartner(orgId: string): Promise<string | null> {
@@ -202,24 +238,54 @@ export class DropshippingSyncService {
     return partners.length === 1 ? partners[0].id : null;
   }
 
+  /**
+   * Gleicht die Partner-Zuordnungen einer Bestellung an die Zielmenge an.
+   * Fehlende werden ergaenzt; entzogen wird nur bei noch unangetasteten
+   * Bestellungen (status 'new'), damit laufende Vorgaenge nicht gestoert werden.
+   */
+  private async reconcileOrderPartners(
+    orgId: string, dsOrderId: string, status: string, targetPartnerIds: string[],
+  ): Promise<void> {
+    const existing = await this.prisma.dsOrderPartner.findMany({
+      where: { dsOrderId }, select: { partnerId: true },
+    });
+    const existingSet = new Set(existing.map((e) => e.partnerId));
+    const targetSet = new Set(targetPartnerIds);
+
+    const toAdd = targetPartnerIds.filter((p) => !existingSet.has(p));
+    if (toAdd.length) {
+      await this.prisma.dsOrderPartner.createMany({
+        data: toAdd.map((partnerId) => ({ orgId, dsOrderId, partnerId })),
+        skipDuplicates: true,
+      });
+    }
+
+    if (status === 'new') {
+      const toRemove = [...existingSet].filter((p) => !targetSet.has(p));
+      if (toRemove.length) {
+        await this.prisma.dsOrderPartner.deleteMany({
+          where: { dsOrderId, partnerId: { in: toRemove } },
+        });
+      }
+    }
+  }
+
   private async upsertDsOrder(
     orgId: string,
     o: any,
     dropItems: Array<any>,
     imageMap: Map<string, string | null>,
-    soloPartnerId: string | null,
     source: 'rule' | 'manual' = 'rule',
-  ): Promise<'created' | 'updated' | 'skipped'> {
+  ): Promise<{ outcome: 'created' | 'updated' | 'skipped'; dsOrderId: string; status: string }> {
     const existing = await this.prisma.dsOrder.findUnique({
       where: { orgId_orderExternalId: { orgId, orderExternalId: o.externalId } },
       select: { id: true, status: true },
     });
 
     if (!existing) {
-      await this.prisma.dsOrder.create({
+      const createdOrder = await this.prisma.dsOrder.create({
         data: {
           orgId,
-          partnerId: soloPartnerId,
           orderId: o.id,
           orderExternalId: o.externalId,
           orderNumber: o.orderNumber,
@@ -242,8 +308,9 @@ export class DropshippingSyncService {
             })),
           },
         },
+        select: { id: true },
       });
-      return 'created';
+      return { outcome: 'created', dsOrderId: createdOrder.id, status: 'new' };
     }
 
     // Nur auffrischen, solange der Dropshipper noch nichts getan hat.
@@ -259,7 +326,6 @@ export class DropshippingSyncService {
           customerEmail: o.customerEmail,
           shippingAddress: (o.shippingAddress as any) ?? undefined,
           countryCode: o.countryCode,
-          partnerId: soloPartnerId ?? undefined,
           // Manueller Import markiert als 'manual' (schuetzt vor Auto-Cleanup);
           // der Regel-Sync laesst die Herkunft unveraendert.
           source: source === 'manual' ? 'manual' : undefined,
@@ -280,6 +346,6 @@ export class DropshippingSyncService {
         where: { dsOrderId: existing.id, lineItemExternalId: { notIn: keep.length ? keep : ['__none__'] } },
       });
     }
-    return 'updated';
+    return { outcome: 'updated', dsOrderId: existing.id, status: existing.status };
   }
 }

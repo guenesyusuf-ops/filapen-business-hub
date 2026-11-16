@@ -37,14 +37,20 @@ export class DropshippingService {
   // ---------------------------------------------------------------------------
 
   async listPartners(orgId: string) {
-    return this.prisma.dsPartner.findMany({
+    const partners = await this.prisma.dsPartner.findMany({
       where: { orgId },
       select: {
         id: true, name: true, email: true, active: true, lastLoginAt: true, createdAt: true,
-        _count: { select: { orders: true } },
+        _count: { select: { orderLinks: true } },
       },
       orderBy: { createdAt: 'asc' },
     });
+    // Web erwartet _count.orders → aus der Sichtbarkeits-Join-Tabelle ableiten.
+    return partners.map((p) => ({
+      id: p.id, name: p.name, email: p.email, active: p.active,
+      lastLoginAt: p.lastLoginAt, createdAt: p.createdAt,
+      _count: { orders: p._count.orderLinks },
+    }));
   }
 
   async createPartner(
@@ -228,37 +234,58 @@ export class DropshippingService {
   // Regeln
   // ---------------------------------------------------------------------------
 
-  listRules(orgId: string) {
-    return this.prisma.dsRule.findMany({
+  async listRules(orgId: string) {
+    const rules = await this.prisma.dsRule.findMany({
       where: { orgId },
-      include: { skus: true },
+      include: {
+        skus: true,
+        partners: { select: { partnerId: true, partner: { select: { name: true, active: true } } } },
+      },
       orderBy: { createdAt: 'asc' },
     });
+    return rules.map((r) => ({
+      ...r,
+      partnerIds: r.partners.map((p) => p.partnerId),
+      partners: r.partners.map((p) => ({ id: p.partnerId, name: p.partner?.name ?? '', active: p.partner?.active ?? false })),
+    }));
+  }
+
+  /** Stellt sicher, dass alle partnerIds zu dieser Org gehoeren; dedupliziert. */
+  private async validPartnerIds(orgId: string, partnerIds?: string[]): Promise<string[]> {
+    const ids = [...new Set((partnerIds ?? []).filter(Boolean))];
+    if (ids.length === 0) return [];
+    const found = await this.prisma.dsPartner.findMany({
+      where: { orgId, id: { in: ids } }, select: { id: true },
+    });
+    return found.map((p) => p.id);
   }
 
   async createRule(
     orgId: string,
-    input: { name?: string; mode?: string; active?: boolean; skus: DsRuleSkuInput[] },
+    input: { name?: string; mode?: string; active?: boolean; skus: DsRuleSkuInput[]; partnerIds?: string[] },
   ) {
     const mode = input.mode === 'exact' ? 'exact' : 'subset';
     const skus = this.normalizeSkus(input.skus);
     if (skus.length === 0) throw new BadRequestException('Mindestens eine SKU erforderlich');
-    return this.prisma.dsRule.create({
+    const partnerIds = await this.validPartnerIds(orgId, input.partnerIds);
+    const created = await this.prisma.dsRule.create({
       data: {
         orgId,
         name: (input.name ?? '').slice(0, 200),
         mode,
         active: input.active ?? true,
         skus: { create: skus.map((s) => ({ orgId, ...s })) },
+        partners: { create: partnerIds.map((partnerId) => ({ orgId, partnerId })) },
       },
-      include: { skus: true },
+      select: { id: true },
     });
+    return this.getRule(orgId, created.id);
   }
 
   async updateRule(
     orgId: string,
     ruleId: string,
-    input: { name?: string; mode?: string; active?: boolean; skus?: DsRuleSkuInput[] },
+    input: { name?: string; mode?: string; active?: boolean; skus?: DsRuleSkuInput[]; partnerIds?: string[] },
   ) {
     const rule = await this.prisma.dsRule.findFirst({ where: { id: ruleId, orgId }, select: { id: true } });
     if (!rule) throw new NotFoundException('Regel nicht gefunden');
@@ -276,7 +303,19 @@ export class DropshippingService {
       data.skus = { create: skus.map((s) => ({ orgId, ...s })) };
     }
 
-    return this.prisma.dsRule.update({ where: { id: ruleId }, data, include: { skus: true } });
+    if (input.partnerIds !== undefined) {
+      const partnerIds = await this.validPartnerIds(orgId, input.partnerIds);
+      await this.prisma.dsRulePartner.deleteMany({ where: { ruleId, orgId } });
+      data.partners = { create: partnerIds.map((partnerId) => ({ orgId, partnerId })) };
+    }
+
+    await this.prisma.dsRule.update({ where: { id: ruleId }, data });
+    return this.getRule(orgId, ruleId);
+  }
+
+  private async getRule(orgId: string, ruleId: string) {
+    const rules = await this.listRules(orgId);
+    return rules.find((r) => r.id === ruleId);
   }
 
   async deleteRule(orgId: string, ruleId: string) {
@@ -309,12 +348,19 @@ export class DropshippingService {
 
   async listOrders(orgId: string, status?: string) {
     const validStatus = ['new', 'shipped_cn', 'in_de', 'delivered', 'on_hold'];
-    return this.prisma.dsOrder.findMany({
+    const orders = await this.prisma.dsOrder.findMany({
       where: { orgId, ...(status && validStatus.includes(status) ? { status: status as any } : {}) },
-      include: { items: true, partner: { select: { id: true, name: true } } },
+      include: {
+        items: true,
+        partners: { select: { partner: { select: { id: true, name: true } } } },
+      },
       orderBy: { placedAt: 'desc' },
       take: 500,
     });
+    return orders.map((o) => ({
+      ...o,
+      partners: o.partners.map((p) => ({ id: p.partner.id, name: p.partner.name })),
+    }));
   }
 
   async stats(orgId: string) {

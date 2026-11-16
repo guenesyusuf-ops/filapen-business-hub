@@ -37,12 +37,20 @@ export interface DsRuleSku {
   variantExternalId?: string | null;
 }
 
+export interface DsRulePartner {
+  id: string;
+  name: string;
+  active: boolean;
+}
+
 export interface DsRule {
   id: string;
   name: string;
   mode: DsRuleMode;
   active: boolean;
   skus: DsRuleSku[];
+  partnerIds: string[];
+  partners: DsRulePartner[];
 }
 
 export interface DsOrderItem {
@@ -69,7 +77,7 @@ export interface DsOrder {
   note: string | null;
   shopifyFulfilledAt: string | null;
   items: DsOrderItem[];
-  partner: { id: string; name: string } | null;
+  partners: { id: string; name: string }[];
 }
 
 export interface DsPartner {
@@ -114,9 +122,9 @@ export const dropshippingApi = {
     }),
 
   listRules: () => call<DsRule[]>(`/rules`),
-  createRule: (input: { name?: string; mode: DsRuleMode; active?: boolean; skus: DsRuleSku[] }) =>
+  createRule: (input: { name?: string; mode: DsRuleMode; active?: boolean; skus: DsRuleSku[]; partnerIds?: string[] }) =>
     call<DsRule>(`/rules`, { method: 'POST', body: JSON.stringify(input) }),
-  updateRule: (id: string, input: Partial<{ name: string; mode: DsRuleMode; active: boolean; skus: DsRuleSku[] }>) =>
+  updateRule: (id: string, input: Partial<{ name: string; mode: DsRuleMode; active: boolean; skus: DsRuleSku[]; partnerIds: string[] }>) =>
     call<DsRule>(`/rules/${id}`, { method: 'PATCH', body: JSON.stringify(input) }),
   deleteRule: (id: string) => call<{ ok: boolean }>(`/rules/${id}`, { method: 'DELETE' }),
 

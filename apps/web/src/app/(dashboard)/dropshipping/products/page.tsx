@@ -1,10 +1,10 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Search, Plus, Trash2, Pencil, X, Boxes, Check } from 'lucide-react';
+import { Search, Plus, Trash2, Pencil, X, Boxes, Check, Users, AlertTriangle } from 'lucide-react';
 import { PageHeader, Button, Card, CardBody, Input, Select, StatusPill, Toggle, EmptyState } from '@/components/ds';
 import {
-  dropshippingApi, DsRule, DsRuleMode, DsRuleSku, DsSkuRow, DS_MODE_LABELS,
+  dropshippingApi, DsRule, DsRuleMode, DsRuleSku, DsSkuRow, DsPartner, DS_MODE_LABELS,
 } from '@/lib/dropshipping';
 
 interface Draft {
@@ -12,6 +12,7 @@ interface Draft {
   name: string;
   mode: DsRuleMode;
   skus: DsRuleSku[];
+  partnerIds: string[];
 }
 
 function Thumb({ url, alt }: { url: string | null | undefined; alt: string }) {
@@ -43,9 +44,9 @@ export default function DropshippingRulesPage() {
 
   useEffect(() => { load(); }, [load]);
 
-  const startNew = () => setDraft({ name: '', mode: 'subset', skus: [] });
+  const startNew = () => setDraft({ name: '', mode: 'subset', skus: [], partnerIds: [] });
   const startEdit = (r: DsRule) =>
-    setDraft({ id: r.id, name: r.name, mode: r.mode, skus: r.skus.map((s) => ({ ...s })) });
+    setDraft({ id: r.id, name: r.name, mode: r.mode, skus: r.skus.map((s) => ({ ...s })), partnerIds: [...(r.partnerIds ?? [])] });
 
   const save = async () => {
     if (!draft) return;
@@ -54,9 +55,9 @@ export default function DropshippingRulesPage() {
     setError(null);
     try {
       if (draft.id) {
-        await dropshippingApi.updateRule(draft.id, { name: draft.name, mode: draft.mode, skus: draft.skus });
+        await dropshippingApi.updateRule(draft.id, { name: draft.name, mode: draft.mode, skus: draft.skus, partnerIds: draft.partnerIds });
       } else {
-        await dropshippingApi.createRule({ name: draft.name, mode: draft.mode, skus: draft.skus });
+        await dropshippingApi.createRule({ name: draft.name, mode: draft.mode, skus: draft.skus, partnerIds: draft.partnerIds });
       }
       setDraft(null);
       await load();
@@ -133,6 +134,20 @@ export default function DropshippingRulesPage() {
                         </span>
                       ))}
                     </div>
+                    <div className="mt-2 flex items-center gap-2 flex-wrap text-[12.5px]">
+                      <Users size={14} className="text-[var(--text-tertiary)]" />
+                      {r.partners && r.partners.length > 0 ? (
+                        r.partners.map((p) => (
+                          <span key={p.id} className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 ${p.active ? 'border-primary-500/40 bg-primary-500/10 text-[var(--text-primary)]' : 'border-[var(--border-color)] bg-[var(--bg-secondary)] text-[var(--text-secondary)]'}`}>
+                            {p.name}{!p.active && ' (inaktiv)'}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 text-[rgb(var(--color-warning))]">
+                          <AlertTriangle size={13} /> Kein Dropshipper zugewiesen — diese Bestellungen sieht niemand
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     <Toggle checked={r.active} onChange={() => toggleActive(r)} label="Regel aktiv" />
@@ -166,6 +181,7 @@ function RuleEditor({
   const [q, setQ] = useState('');
   const [loadingCat, setLoadingCat] = useState(true);
   const [suggestions, setSuggestions] = useState<Array<{ sku: string; title: string; count: number; imageUrl: string | null }>>([]);
+  const [partners, setPartners] = useState<DsPartner[]>([]);
 
   useEffect(() => {
     let alive = true;
@@ -173,8 +189,16 @@ function RuleEditor({
       .then((rows) => { if (alive) setCatalog(rows); })
       .catch(() => {})
       .finally(() => { if (alive) setLoadingCat(false); });
+    dropshippingApi.listPartners()
+      .then((rows) => { if (alive) setPartners(rows); })
+      .catch(() => {});
     return () => { alive = false; };
   }, []);
+
+  const togglePartner = (id: string) => {
+    const has = draft.partnerIds.includes(id);
+    setDraft({ ...draft, partnerIds: has ? draft.partnerIds.filter((p) => p !== id) : [...draft.partnerIds, id] });
+  };
 
   const selectedSkus = useMemo(() => new Set(draft.skus.map((s) => s.sku)), [draft.skus]);
   const selectedKey = useMemo(() => [...selectedSkus].sort().join(','), [selectedSkus]);
@@ -232,6 +256,48 @@ function RuleEditor({
             ? 'Bestellung passt, wenn ALLE ihre Produkte aus den gewählten SKUs stammen (kein fremdes Produkt). Menge egal.'
             : 'Bestellung passt nur, wenn ihre Produkte GENAU diesen SKUs entsprechen.'}
         </p>
+
+        {/* Dropshipper-Zuweisung */}
+        <div>
+          <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--text-primary)] mb-1.5">
+            <Users size={15} /> Dropshipper ({draft.partnerIds.length})
+          </div>
+          <p className="m-0 text-[12.5px] text-[var(--text-secondary)] mb-2">
+            Wähle, welche Dropshipper die passenden Bestellungen sehen. Mehrfachauswahl möglich.
+          </p>
+          {partners.length === 0 ? (
+            <div className="text-[13px] text-[var(--text-secondary)]">
+              Noch keine Partner angelegt. Lege sie unter <span className="font-medium">Zugang</span> an.
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {partners.map((p) => {
+                const selected = draft.partnerIds.includes(p.id);
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => togglePartner(p.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[13px] transition-colors ${
+                      selected
+                        ? 'border-primary-500/50 bg-primary-500/10 text-[var(--text-primary)]'
+                        : 'border-[var(--border-color)] bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:border-primary-500/40'
+                    }`}
+                  >
+                    {selected ? <Check size={14} className="text-primary-600" /> : <Plus size={14} />}
+                    {p.name}
+                    {!p.active && <span className="text-[var(--text-tertiary)]">(inaktiv)</span>}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {draft.partnerIds.length === 0 && partners.length > 0 && (
+            <div className="mt-2 inline-flex items-center gap-1.5 text-[12.5px] text-[rgb(var(--color-warning))]">
+              <AlertTriangle size={13} /> Ohne Dropshipper sieht niemand diese Bestellungen.
+            </div>
+          )}
+        </div>
 
         {/* Ausgewählte SKUs */}
         <div>

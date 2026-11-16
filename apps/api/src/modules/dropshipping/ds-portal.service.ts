@@ -64,7 +64,7 @@ export class DsPortalService {
     await this.assertActive(partnerId, orgId);
     const validStatus = ['new', 'shipped_cn', 'in_de', 'delivered', 'on_hold'];
     const orders = await this.prisma.dsOrder.findMany({
-      where: { orgId, partnerId, ...(status && validStatus.includes(status) ? { status: status as any } : {}) },
+      where: { orgId, partners: { some: { partnerId } }, ...(status && validStatus.includes(status) ? { status: status as any } : {}) },
       select: {
         id: true, orderNumber: true, placedAt: true,
         customerName: true, customerPhone: true, shippingAddress: true, countryCode: true,
@@ -81,8 +81,8 @@ export class DsPortalService {
   /** Kurz-Infos fuer den Portal-Header: Anzahl Bestellungen + letzte Aktualisierung. */
   async summary(partnerId: string, orgId: string) {
     await this.assertActive(partnerId, orgId);
-    const total = await this.prisma.dsOrder.count({ where: { orgId, partnerId } });
-    const openCount = await this.prisma.dsOrder.count({ where: { orgId, partnerId, status: { in: ['new', 'shipped_cn'] } } });
+    const total = await this.prisma.dsOrder.count({ where: { orgId, partners: { some: { partnerId } } } });
+    const openCount = await this.prisma.dsOrder.count({ where: { orgId, partners: { some: { partnerId } }, status: { in: ['new', 'shipped_cn'] } } });
     const lastSync = await this.prisma.dsSyncLog.findFirst({
       where: { orgId, status: 'ok' },
       orderBy: { startedAt: 'desc' },
@@ -132,7 +132,7 @@ export class DsPortalService {
 
   private async loadOwnOrder(partnerId: string, orgId: string, dsOrderId: string) {
     const order = await this.prisma.dsOrder.findFirst({
-      where: { id: dsOrderId, orgId, partnerId },
+      where: { id: dsOrderId, orgId, partners: { some: { partnerId } } },
       include: { items: { select: { lineItemExternalId: true } } },
     });
     if (!order) throw new NotFoundException('Bestellung nicht gefunden');

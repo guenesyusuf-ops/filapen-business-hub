@@ -107,7 +107,7 @@ export class DropshippingController {
   @Post('rules')
   async createRule(
     @Headers('authorization') authHeader: string,
-    @Body() body: { name?: string; mode?: string; active?: boolean; skus?: DsRuleSkuInput[] },
+    @Body() body: { name?: string; mode?: string; active?: boolean; skus?: DsRuleSkuInput[]; partnerIds?: string[] },
   ) {
     const { orgId, role } = extractAuthContext(authHeader, this.auth);
     assertCanWrite(role);
@@ -119,7 +119,7 @@ export class DropshippingController {
   async updateRule(
     @Headers('authorization') authHeader: string,
     @Param('id') id: string,
-    @Body() body: { name?: string; mode?: string; active?: boolean; skus?: DsRuleSkuInput[] },
+    @Body() body: { name?: string; mode?: string; active?: boolean; skus?: DsRuleSkuInput[]; partnerIds?: string[] },
   ) {
     const { orgId, role } = extractAuthContext(authHeader, this.auth);
     assertCanWrite(role);

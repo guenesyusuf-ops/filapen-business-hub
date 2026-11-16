@@ -5312,8 +5312,10 @@ model DsPartner {
   createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz
   updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz
 
-  orders DsOrder[]
-  skus   DsSku[]
+  orders     DsOrder[]
+  skus       DsSku[]
+  orderLinks DsOrderPartner[]
+  ruleLinks  DsRulePartner[]
 
   @@unique([orgId, email], map: "uq_ds_partner_org_email")
   @@index([orgId])
@@ -5365,8 +5367,9 @@ model DsOrder {
   createdAt          DateTime      @default(now()) @map("created_at") @db.Timestamptz
   updatedAt          DateTime      @updatedAt @map("updated_at") @db.Timestamptz
 
-  partner DsPartner?    @relation(fields: [partnerId], references: [id], onDelete: SetNull)
-  items   DsOrderItem[]
+  partner  DsPartner?       @relation(fields: [partnerId], references: [id], onDelete: SetNull)
+  items    DsOrderItem[]
+  partners DsOrderPartner[]
 
   @@unique([orgId, orderExternalId], map: "uq_ds_order_org_external")
   @@index([orgId])
@@ -5438,7 +5441,8 @@ model DsRule {
   createdAt DateTime    @default(now()) @map("created_at") @db.Timestamptz
   updatedAt DateTime    @updatedAt @map("updated_at") @db.Timestamptz
 
-  skus DsRuleSku[]
+  skus     DsRuleSku[]
+  partners DsRulePartner[]
 
   @@index([orgId])
   @@index([orgId, active])
@@ -5460,4 +5464,40 @@ model DsRuleSku {
   @@index([orgId])
   @@index([ruleId])
   @@map("ds_rule_skus")
+}
+
+// Dropshipping — Zuordnung Regel → Partner (mehrere Dropshipper je Regel moeglich)
+model DsRulePartner {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId     String   @map("org_id") @db.Uuid
+  ruleId    String   @map("rule_id") @db.Uuid
+  partnerId String   @map("partner_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  rule    DsRule    @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+  partner DsPartner @relation(fields: [partnerId], references: [id], onDelete: Cascade)
+
+  @@unique([ruleId, partnerId], map: "uq_ds_rule_partner")
+  @@index([orgId])
+  @@index([ruleId])
+  @@index([partnerId])
+  @@map("ds_rule_partners")
+}
+
+// Dropshipping — Sichtbarkeit Bestellung → Partner (aus den Regel-Zuordnungen abgeleitet)
+model DsOrderPartner {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId     String   @map("org_id") @db.Uuid
+  dsOrderId String   @map("ds_order_id") @db.Uuid
+  partnerId String   @map("partner_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  dsOrder DsOrder   @relation(fields: [dsOrderId], references: [id], onDelete: Cascade)
+  partner DsPartner @relation(fields: [partnerId], references: [id], onDelete: Cascade)
+
+  @@unique([dsOrderId, partnerId], map: "uq_ds_order_partner")
+  @@index([orgId])
+  @@index([dsOrderId])
+  @@index([partnerId])
+  @@map("ds_order_partners")
 }

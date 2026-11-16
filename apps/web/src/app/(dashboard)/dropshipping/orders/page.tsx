@@ -114,6 +114,11 @@ export default function DropshippingOrdersPage() {
         ))}
       </div>
     ) },
+    { key: 'partners', header: 'Dropshipper', render: (o) => (
+      o.partners && o.partners.length > 0
+        ? <span className="text-[13px] text-[var(--text-secondary)]">{o.partners.map((p) => p.name).join(', ')}</span>
+        : <span className="text-[rgb(var(--color-warning))] text-[13px]">— keiner</span>
+    ) },
     { key: 'status', header: 'Status', width: '150px', render: (o) => <StatusPill tone={STATUS_TONE[o.status]}>{DS_STATUS_LABELS[o.status]}</StatusPill> },
     { key: 'cn', header: 'CN-Tracking', render: (o) => o.cnTracking ?? <span className="text-[var(--text-tertiary)]">—</span> },
     { key: 'de', header: 'DE-Tracking', render: (o) => o.deTracking ?? <span className="text-[var(--text-tertiary)]">—</span> },
@@ -185,7 +190,7 @@ export default function DropshippingOrdersPage() {
         columns={columns}
         rows={loading ? [] : orders}
         rowKey={(o) => o.id}
-        minWidth={1120}
+        minWidth={1260}
         empty={
           <EmptyState
             icon={<PackageOpen size={28} />}
