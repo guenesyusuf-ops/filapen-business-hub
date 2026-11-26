@@ -5,6 +5,7 @@ import { KcAuthContext } from './kc-auth-context';
 import { KcAuditService } from './kc-audit.service';
 import { KcArticleService } from './kc-article.service';
 import { parseMarkdownFile, isSafeRelativePath } from './kc-markdown.util';
+import { KcProductService } from './kc-product.service';
 
 const VALID_TYPES = new Set([
   'article', 'instruction', 'rule', 'guide', 'troubleshooting', 'faq',
@@ -24,6 +25,10 @@ export interface ImportPreviewEntry {
   existingId: string | null;
   tags: string[];
   content: string;
+  /** Erkannter Ordnerpfad (ohne Dateiname). */
+  folder: string;
+  /** Vorgeschlagenes Produkt (Name) — null = allgemeiner Wissenseintrag. */
+  suggestedProductName: string | null;
 }
 
 export interface CommitEntry {
@@ -33,6 +38,14 @@ export interface CommitEntry {
   tags?: string[];
   resolution: 'skip' | 'new';
   categoryId?: string | null;
+  /** Wenn gesetzt: Eintrag gehoert zu dieser Produktakte (wird bei Bedarf angelegt). */
+  productName?: string | null;
+}
+
+interface ProductLite {
+  id: string;
+  name: string;
+  sku: string | null;
 }
 
 @Injectable()
@@ -41,16 +54,61 @@ export class KcImportService {
     private readonly prisma: PrismaService,
     private readonly audit: KcAuditService,
     private readonly articles: KcArticleService,
+    private readonly products: KcProductService,
   ) {}
 
+  private norm(s: string): string {
+    return (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  }
+
+  private cleanFolderName(s: string): string {
+    return (s || '')
+      .replace(/^\d+[_-]/, '') // fuehrende Nummer wie "03_" entfernen
+      .replace(/[_-]+/g, ' ')
+      .trim();
+  }
+
+  /**
+   * Leitet aus dem Ordnerpfad ein Produkt ab:
+   * 1. Segment unter einem "Produkte"/"Products"-Ordner → das naechste Segment.
+   * 2. sonst: ein Segment, das zu einem vorhandenen Produkt (Name/SKU) passt.
+   * 3. sonst null (allgemeiner Wissenseintrag).
+   */
+  private detectProduct(path: string, products: ProductLite[]): string | null {
+    const segs = path.split('/').slice(0, -1).filter(Boolean); // nur Ordner
+    if (segs.length === 0) return null;
+
+    const prodParentIdx = segs.findIndex((d) => /^(\d+[_-])?produkte?s?$/i.test(d) || /^(\d+[_-])?products?$/i.test(d));
+    if (prodParentIdx >= 0 && segs[prodParentIdx + 1]) {
+      return this.cleanFolderName(segs[prodParentIdx + 1]);
+    }
+
+    // Treffer gegen vorhandene Produkte (Name oder SKU im Ordnernamen enthalten)
+    for (const seg of segs) {
+      const n = this.norm(seg);
+      for (const p of products) {
+        const pn = this.norm(p.name);
+        if (pn && (n.includes(pn) || pn.includes(n))) return p.name;
+        if (p.sku && this.norm(p.sku).length >= 2 && n.includes(this.norm(p.sku))) return p.name;
+      }
+    }
+    return null;
+  }
+
   /** Eine Markdown-Quelle (Datei oder ZIP-Eintrag) zu einem Vorschau-Eintrag verarbeiten. */
-  private async buildEntry(orgId: string, fileName: string, raw: string): Promise<ImportPreviewEntry> {
+  private async buildEntry(
+    orgId: string,
+    fileName: string,
+    raw: string,
+    suggestedProductName: string | null,
+  ): Promise<ImportPreviewEntry> {
     const { frontMatter, content } = parseMarkdownFile(raw);
     const fmType = typeof frontMatter.type === 'string' && VALID_TYPES.has(frontMatter.type) ? frontMatter.type : 'article';
     const base = fileName.split('/').pop() || fileName;
     const title = (frontMatter.title as string) || base.replace(MD_RE, '');
     const knowledgeId = (frontMatter.id as string) || null;
     const tags = Array.isArray(frontMatter.tags) ? frontMatter.tags : [];
+    const folder = fileName.split('/').slice(0, -1).join('/');
 
     let existingId: string | null = null;
     if (knowledgeId) {
@@ -60,7 +118,18 @@ export class KcImportService {
       });
       existingId = existing?.id ?? null;
     }
-    return { fileName, title, knowledgeId, contentType: fmType, isNew: !existingId, existingId, tags, content };
+    return {
+      fileName,
+      title,
+      knowledgeId,
+      contentType: fmType,
+      isNew: !existingId,
+      existingId,
+      tags,
+      content,
+      folder,
+      suggestedProductName,
+    };
   }
 
   /** Entpackt ein ZIP sicher und liefert die enthaltenen Markdown-Dateien als {pfad: text}. */
@@ -95,6 +164,12 @@ export class KcImportService {
     if (!files?.length) throw new BadRequestException('Keine Dateien empfangen');
     const out: ImportPreviewEntry[] = [];
 
+    // Vorhandene Produkte einmal laden (fuer die Produkt-Erkennung).
+    const existingProducts: ProductLite[] = (await this.prisma.kcProduct.findMany({
+      where: { orgId, status: 'active' },
+      select: { id: true, name: true, sku: true },
+    })) as ProductLite[];
+
     for (const f of files) {
       const name = f.originalname || 'datei';
       const isZip = /\.zip$/i.test(name) || f.mimetype === 'application/zip' || f.mimetype === 'application/x-zip-compressed';
@@ -102,11 +177,13 @@ export class KcImportService {
       if (isZip) {
         for (const entry of this.extractZip(f.buffer)) {
           if (out.length >= MAX_ENTRIES) break;
-          out.push(await this.buildEntry(orgId, entry.path, entry.text));
+          const suggested = this.detectProduct(entry.path, existingProducts);
+          out.push(await this.buildEntry(orgId, entry.path, entry.text, suggested));
         }
       } else if (MD_RE.test(name)) {
         if (f.size > MAX_ENTRY_BYTES) continue;
-        out.push(await this.buildEntry(orgId, name, f.buffer.toString('utf-8')));
+        const suggested = this.detectProduct(name, existingProducts);
+        out.push(await this.buildEntry(orgId, name, f.buffer.toString('utf-8'), suggested));
       }
     }
 
@@ -119,32 +196,72 @@ export class KcImportService {
    * eine Datei kann sich NICHT selbst ueber Front Matter als freigegeben deklarieren.
    * Bestehende Eintraege werden nie ueberschrieben (nur 'new' oder 'skip').
    */
+  /** Produkt per Name finden oder anlegen (cached pro Commit). */
+  private async resolveProduct(
+    ctx: KcAuthContext,
+    name: string,
+    cache: Map<string, { id: string; categoryId: string | null }>,
+  ): Promise<{ id: string; categoryId: string | null }> {
+    const key = this.norm(name);
+    const hit = cache.get(key);
+    if (hit) return hit;
+    const existing = await this.prisma.kcProduct.findFirst({
+      where: { orgId: ctx.orgId, name: { equals: name, mode: 'insensitive' } },
+      select: { id: true, categoryId: true },
+    });
+    let resolved: { id: string; categoryId: string | null };
+    if (existing) {
+      resolved = { id: existing.id, categoryId: existing.categoryId };
+    } else {
+      const created = await this.products.create(ctx, { name, createStandardSections: false });
+      resolved = { id: created.id, categoryId: created.categoryId };
+    }
+    cache.set(key, resolved);
+    return resolved;
+  }
+
   async commit(ctx: KcAuthContext, entries: CommitEntry[]) {
     if (!entries?.length) throw new BadRequestException('Nichts zu importieren');
     let created = 0;
     let skipped = 0;
+    let products = 0;
+    const productCache = new Map<string, { id: string; categoryId: string | null }>();
+
     for (const e of entries) {
       if (e.resolution === 'skip' || !e.title?.trim()) {
         skipped++;
         continue;
       }
       const contentType = e.contentType && VALID_TYPES.has(e.contentType) ? e.contentType : 'article';
+
+      // Produkt-Ziel: Eintrag in die Produktakte (Ordner + Verknuepfung).
+      let categoryId = e.categoryId ?? null;
+      let productIds: string[] | undefined;
+      if (e.productName?.trim()) {
+        const before = productCache.size;
+        const prod = await this.resolveProduct(ctx, e.productName.trim(), productCache);
+        if (productCache.size > before) products++;
+        categoryId = prod.categoryId ?? categoryId;
+        productIds = [prod.id];
+      }
+
       await this.articles.create(ctx, {
         title: e.title.trim(),
         contentMarkdown: e.content ?? '',
         contentType,
         status: 'draft', // erzwungen
         tags: e.tags ?? [],
-        categoryId: e.categoryId ?? null,
+        categoryId,
+        productIds,
       });
       created++;
     }
     await this.audit.log(ctx, {
       action: 'import.committed',
       entityType: 'import',
-      summary: `${created} importiert, ${skipped} übersprungen`,
-      metadata: { created, skipped },
+      summary: `${created} importiert, ${skipped} übersprungen${products ? `, ${products} Produkt(e) angelegt` : ''}`,
+      metadata: { created, skipped, products },
     });
-    return { created, skipped };
+    return { created, skipped, products };
   }
 }

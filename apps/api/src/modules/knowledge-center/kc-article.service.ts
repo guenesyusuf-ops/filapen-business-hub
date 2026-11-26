@@ -318,6 +318,24 @@ export class KcArticleService {
     return updated;
   }
 
+  /** Mehrere Eintraege gleichzeitig auf einen Status setzen (Sammelaktion). */
+  async bulkSetStatus(ctx: KcAuthContext, ids: string[], status: KcStatus) {
+    const clean = (ids ?? []).filter((x) => typeof x === 'string' && x.length > 0).slice(0, 500);
+    if (clean.length === 0) throw new BadRequestException('Keine Eintraege ausgewaehlt');
+    if (!['draft', 'active', 'archived'].includes(status)) throw new BadRequestException('Ungueltiger Status');
+    const res = await this.prisma.kcArticle.updateMany({
+      where: { id: { in: clean }, orgId: ctx.orgId },
+      data: { status, archivedAt: status === 'archived' ? new Date() : null },
+    });
+    await this.audit.log(ctx, {
+      action: `article.bulk_${status}`,
+      entityType: 'article',
+      summary: `${res.count} Eintraege → ${status}`,
+      metadata: { count: res.count, status },
+    });
+    return { updated: res.count };
+  }
+
   async listVersions(orgId: string, articleId: string) {
     await this.getOwned(orgId, articleId);
     return this.prisma.kcArticleVersion.findMany({

@@ -186,6 +186,16 @@ export class KnowledgeCenterController {
     return this.articles.update(ctx, id, body);
   }
 
+  @Post('articles/bulk-status')
+  async bulkArticleStatus(
+    @Headers('authorization') authHeader: string,
+    @Body() body: { ids: string[]; status: 'draft' | 'active' | 'archived' },
+  ) {
+    const ctx = extractAuthContext(authHeader, this.auth);
+    assertCanWrite(ctx.role);
+    return this.articles.bulkSetStatus(ctx, body?.ids ?? [], body?.status);
+  }
+
   @Post('articles/:id/status')
   async setArticleStatus(
     @Headers('authorization') authHeader: string,

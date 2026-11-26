@@ -142,9 +142,22 @@ export default function KnowledgeBotsPage() {
                   </Select>
                 )}
               </Field>
-              <div className="flex flex-col gap-2">
-                <Toggle checked={canRead} onChange={setCanRead} label="Lesen (freigegebenes Wissen)" />
-                <Toggle checked={canSuggest} onChange={setCanSuggest} label="Vorschläge einreichen (Grokbot)" />
+              <div className="flex flex-col gap-3">
+                <span className="text-[13px] font-semibold text-[var(--text-primary)]">Berechtigungen</span>
+                <div className="flex items-start gap-3">
+                  <Toggle checked={canRead} onChange={setCanRead} label="Lesen" />
+                  <div className="flex flex-col">
+                    <span className="text-[14px] text-[var(--text-primary)]">Lesen</span>
+                    <span className="text-[12px] text-[var(--text-secondary)]">Freigegebenes Wissen abrufen — für jeden Bot nötig.</span>
+                  </div>
+                </div>
+                <div className="flex items-start gap-3">
+                  <Toggle checked={canSuggest} onChange={setCanSuggest} label="Vorschläge einreichen" />
+                  <div className="flex flex-col">
+                    <span className="text-[14px] text-[var(--text-primary)]">Vorschläge einreichen</span>
+                    <span className="text-[12px] text-[var(--text-secondary)]">Regelvorschläge ins Lernsystem schreiben (z. B. Grokbot). Veröffentlichen kann der Bot nie.</span>
+                  </div>
+                </div>
               </div>
             </div>
             <div className="flex gap-2 mt-4">

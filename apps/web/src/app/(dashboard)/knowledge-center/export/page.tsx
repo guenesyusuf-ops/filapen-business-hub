@@ -1,10 +1,10 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Download, Upload, FileArchive, FileText, CheckCircle2 } from 'lucide-react';
 import { PageHeader, Button, Card, CardBody, CardHeader, StatusPill, buttonClass } from '@/components/ds';
 import { useAuthStore } from '@/stores/auth';
-import { knowledgeApi, ImportPreviewEntry, ImportCommitEntry } from '@/lib/knowledge';
+import { knowledgeApi, ImportPreviewEntry, ImportCommitEntry, KcProduct } from '@/lib/knowledge';
 
 export default function KnowledgeExportImportPage() {
   const user = useAuthStore((s) => s.user);
@@ -17,7 +17,13 @@ export default function KnowledgeExportImportPage() {
   // Import-State
   const [preview, setPreview] = useState<ImportPreviewEntry[] | null>(null);
   const [resolutions, setResolutions] = useState<Record<number, 'new' | 'skip'>>({});
+  const [targets, setTargets] = useState<Record<number, string>>({}); // '' = allgemein, sonst Produktname
+  const [products, setProducts] = useState<KcProduct[]>([]);
   const [importing, setImporting] = useState(false);
+
+  useEffect(() => {
+    knowledgeApi.listProducts().then(setProducts).catch(() => undefined);
+  }, []);
 
   const doExport = async (profile: 'full' | 'active') => {
     setBusy(profile);
@@ -40,8 +46,13 @@ export default function KnowledgeExportImportPage() {
       const entries = await knowledgeApi.importPreview(Array.from(files));
       setPreview(entries);
       const res: Record<number, 'new' | 'skip'> = {};
-      entries.forEach((e, i) => (res[i] = e.isNew ? 'new' : 'skip'));
+      const tg: Record<number, string> = {};
+      entries.forEach((e, i) => {
+        res[i] = e.isNew ? 'new' : 'skip';
+        tg[i] = e.suggestedProductName ?? '';
+      });
       setResolutions(res);
+      setTargets(tg);
     } catch (e: any) {
       setError(e.message ?? 'Vorschau fehlgeschlagen');
     }
@@ -58,9 +69,12 @@ export default function KnowledgeExportImportPage() {
         contentType: e.contentType,
         tags: e.tags,
         resolution: resolutions[i] ?? 'skip',
+        productName: targets[i] || null,
       }));
       const r = await knowledgeApi.importCommit(entries);
-      setInfo(`${r.created} Einträge als Entwurf importiert, ${r.skipped} übersprungen.`);
+      setInfo(
+        `${r.created} Einträge als Entwurf importiert, ${r.skipped} übersprungen${r.products ? `, ${r.products} Produkt(e) angelegt` : ''}.`,
+      );
       setPreview(null);
     } catch (e: any) {
       setError(e.message ?? 'Import fehlgeschlagen');
@@ -149,6 +163,24 @@ export default function KnowledgeExportImportPage() {
                       ) : (
                         <StatusPill tone="warn">Existiert ({e.knowledgeId})</StatusPill>
                       )}
+                      {(() => {
+                        const sug = e.suggestedProductName;
+                        const extraNew = sug && !products.some((p) => p.name.toLowerCase() === sug.toLowerCase()) ? sug : null;
+                        return (
+                          <select
+                            value={targets[i] ?? ''}
+                            onChange={(ev) => setTargets((t) => ({ ...t, [i]: ev.target.value }))}
+                            title="Ziel: Wissenseintrag oder Produktakte"
+                            className="text-[13px] px-2 py-1 rounded-md border border-[var(--border-color)] bg-[var(--card-bg)] text-[var(--text-primary)] max-w-[200px]"
+                          >
+                            <option value="">Allgemein (Wissenseintrag)</option>
+                            {extraNew && <option value={extraNew}>Produkt (neu): {extraNew}</option>}
+                            {products.map((p) => (
+                              <option key={p.id} value={p.name}>Produkt: {p.name}</option>
+                            ))}
+                          </select>
+                        );
+                      })()}
                       <select
                         value={resolutions[i] ?? 'skip'}
                         onChange={(ev) => setResolutions((r) => ({ ...r, [i]: ev.target.value as 'new' | 'skip' }))}

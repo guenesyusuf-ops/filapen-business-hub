@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { FilePlus2, Search, FileText } from 'lucide-react';
+import { FilePlus2, Search, FileText, CheckCircle2, Archive, PencilLine, X } from 'lucide-react';
 import { PageHeader, Button, Input, DataTable, StatusPill, EmptyState, buttonClass, type Column } from '@/components/ds';
 import { useAuthStore } from '@/stores/auth';
 import { CategoryTree } from '@/components/knowledge/CategoryTree';
@@ -37,6 +37,8 @@ export default function KnowledgeArticlesPage() {
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
 
   const loadCategories = useCallback(async () => {
     try {
@@ -50,14 +52,14 @@ export default function KnowledgeArticlesPage() {
     setLoading(true);
     try {
       setError(null);
-      setArticles(
-        await knowledgeApi.listArticles({
-          status: status || undefined,
-          categoryId: selectedCat || undefined,
-          q: search || undefined,
-          includeArchived: status === 'archived' || undefined,
-        }),
-      );
+      const rows = await knowledgeApi.listArticles({
+        status: status || undefined,
+        categoryId: selectedCat || undefined,
+        q: search || undefined,
+        includeArchived: status === 'archived' || undefined,
+      });
+      setArticles(rows);
+      setSelected(new Set()); // Auswahl bei neuer Liste zuruecksetzen
     } catch (e: any) {
       setError(e.message ?? 'Fehler beim Laden');
     } finally {
@@ -81,7 +83,56 @@ export default function KnowledgeArticlesPage() {
     }
   };
 
+  const allSelected = articles.length > 0 && articles.every((a) => selected.has(a.id));
+  const toggleOne = (id: string) =>
+    setSelected((prev) => {
+      const n = new Set(prev);
+      n.has(id) ? n.delete(id) : n.add(id);
+      return n;
+    });
+  const toggleAll = () => setSelected(allSelected ? new Set() : new Set(articles.map((a) => a.id)));
+  const clearSel = () => setSelected(new Set());
+  const bulkStatus = async (s: KcStatus) => {
+    if (selected.size === 0) return;
+    setBulkBusy(true);
+    setError(null);
+    try {
+      await knowledgeApi.bulkSetStatus([...selected], s);
+      await loadArticles();
+    } catch (e: any) {
+      setError(e.message ?? 'Sammelaktion fehlgeschlagen');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const selectColumn: Column<KcArticleListItem> = {
+    key: 'select',
+    header: (
+      <input
+        type="checkbox"
+        aria-label="Alle auswählen"
+        checked={allSelected}
+        onChange={toggleAll}
+        className="w-4 h-4 accent-[rgb(var(--accent-1))] cursor-pointer"
+      />
+    ),
+    width: '40px',
+    render: (a) => (
+      <span onClick={(e) => e.stopPropagation()} className="inline-flex">
+        <input
+          type="checkbox"
+          aria-label="Eintrag auswählen"
+          checked={selected.has(a.id)}
+          onChange={() => toggleOne(a.id)}
+          className="w-4 h-4 accent-[rgb(var(--accent-1))] cursor-pointer"
+        />
+      </span>
+    ),
+  };
+
   const columns: Column<KcArticleListItem>[] = [
+    ...(canWrite ? [selectColumn] : []),
     { key: 'kid', header: 'ID', width: '110px', render: (a) => <span className="font-mono text-[12px] text-[var(--text-secondary)]">{a.knowledgeId}</span> },
     {
       key: 'title',
@@ -169,11 +220,30 @@ export default function KnowledgeArticlesPage() {
             ))}
           </div>
 
+          {canWrite && selected.size > 0 && (
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-primary-500/30 bg-primary-500/5 px-4 py-2.5">
+              <span className="text-[13px] font-medium text-[var(--text-primary)]">{selected.size} ausgewählt</span>
+              <span className="text-[13px] text-[var(--text-tertiary)]">→</span>
+              <Button variant="secondary" size="sm" leftIcon={<CheckCircle2 size={14} />} loading={bulkBusy} onClick={() => bulkStatus('active')}>
+                Aktiv
+              </Button>
+              <Button variant="secondary" size="sm" leftIcon={<PencilLine size={14} />} loading={bulkBusy} onClick={() => bulkStatus('draft')}>
+                Entwurf
+              </Button>
+              <Button variant="secondary" size="sm" leftIcon={<Archive size={14} />} loading={bulkBusy} onClick={() => bulkStatus('archived')}>
+                Archivieren
+              </Button>
+              <button onClick={clearSel} className="ml-1 inline-flex items-center gap-1 text-[13px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]">
+                <X size={14} /> Auswahl aufheben
+              </button>
+            </div>
+          )}
+
           <DataTable
             columns={columns}
             rows={loading ? [] : articles}
             rowKey={(a) => a.id}
-            minWidth={720}
+            minWidth={canWrite ? 760 : 720}
             onRowClick={(a) => router.push(`/knowledge-center/articles/${a.id}`)}
             empty={
               <EmptyState

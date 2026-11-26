@@ -88,8 +88,9 @@ export default function KnowledgeProductsPage() {
               <Field label="Verantwortlich (optional)">
                 {(id) => <Input id={id} value={responsible} onChange={(e) => setResponsible(e.target.value)} />}
               </Field>
-              <div className="flex items-end">
+              <div className="flex items-center gap-3 md:col-span-2">
                 <Toggle checked={standardSections} onChange={setStandardSections} label="Standard-Wissensbereiche als Entwürfe anlegen" />
+                <span className="text-[14px] text-[var(--text-primary)]">Standard-Wissensbereiche als Entwürfe anlegen</span>
               </div>
             </div>
             <div className="flex gap-2 mt-4">

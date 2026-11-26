@@ -261,6 +261,8 @@ export interface ImportPreviewEntry {
   existingId: string | null;
   tags: string[];
   content: string;
+  folder: string;
+  suggestedProductName: string | null;
 }
 
 export interface ImportCommitEntry {
@@ -269,6 +271,7 @@ export interface ImportCommitEntry {
   contentType?: string;
   tags?: string[];
   resolution: 'skip' | 'new';
+  productName?: string | null;
 }
 
 export interface KcBotCredential {
@@ -367,6 +370,8 @@ export const knowledgeApi = {
     call<KcArticleDetail>(`/articles/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   setArticleStatus: (id: string, status: KcStatus) =>
     call(`/articles/${id}/status`, { method: 'POST', body: JSON.stringify({ status }) }),
+  bulkSetStatus: (ids: string[], status: KcStatus) =>
+    call<{ updated: number }>('/articles/bulk-status', { method: 'POST', body: JSON.stringify({ ids, status }) }),
   listVersions: (id: string) => call<KcVersion[]>(`/articles/${id}/versions`),
   restoreVersion: (id: string, versionId: string) =>
     call<KcArticleDetail>(`/articles/${id}/restore-version`, {
@@ -419,7 +424,7 @@ export const knowledgeApi = {
     return postForm<ImportPreviewEntry[]>('/import/preview', form);
   },
   importCommit: (entries: ImportCommitEntry[]) =>
-    call<{ created: number; skipped: number }>('/import/commit', {
+    call<{ created: number; skipped: number; products?: number }>('/import/commit', {
       method: 'POST',
       body: JSON.stringify({ entries }),
     }),
