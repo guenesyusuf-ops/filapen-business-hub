@@ -5,6 +5,7 @@ import { KnowledgeCenterService } from './knowledge-center.service';
 import { KcCategoryService } from './kc-category.service';
 import { KcProductService } from './kc-product.service';
 import { KcArticleService } from './kc-article.service';
+import { KcSuggestionService } from './kc-suggestion.service';
 import { KcAuditService } from './kc-audit.service';
 
 /**
@@ -20,6 +21,7 @@ export class KnowledgeCenterController {
     private readonly categories: KcCategoryService,
     private readonly products: KcProductService,
     private readonly articles: KcArticleService,
+    private readonly suggestions: KcSuggestionService,
     private readonly audit: KcAuditService,
   ) {}
 
@@ -201,6 +203,42 @@ export class KnowledgeCenterController {
     const { orgId } = extractAuthContext(authHeader, this.auth);
     if (!q?.trim()) return [];
     return this.articles.list(orgId, { q, limit: 50 });
+  }
+
+  // --- Lernsystem / Regelvorschläge ---------------------------------------
+  @Get('suggestions')
+  async listSuggestions(@Headers('authorization') authHeader: string, @Query('status') status?: string) {
+    const { orgId } = extractAuthContext(authHeader, this.auth);
+    return this.suggestions.list(orgId, status);
+  }
+
+  @Post('suggestions')
+  async createSuggestion(@Headers('authorization') authHeader: string, @Body() body: any) {
+    const ctx = extractAuthContext(authHeader, this.auth);
+    assertCanWrite(ctx.role);
+    return this.suggestions.create(ctx, body);
+  }
+
+  @Post('suggestions/:id/status')
+  async setSuggestionStatus(
+    @Headers('authorization') authHeader: string,
+    @Param('id') id: string,
+    @Body() body: { status: 'new' | 'reviewing' | 'approved' | 'rejected' | 'deferred' | 'converted' },
+  ) {
+    const ctx = extractAuthContext(authHeader, this.auth);
+    assertCanWrite(ctx.role);
+    return this.suggestions.updateStatus(ctx, id, body.status);
+  }
+
+  @Post('suggestions/:id/convert')
+  async convertSuggestion(
+    @Headers('authorization') authHeader: string,
+    @Param('id') id: string,
+    @Body() body: { categoryId?: string | null; contentType?: string },
+  ) {
+    const ctx = extractAuthContext(authHeader, this.auth);
+    assertCanWrite(ctx.role);
+    return this.suggestions.convertToArticle(ctx, id, body ?? {});
   }
 
   // --- Audit ---------------------------------------------------------------

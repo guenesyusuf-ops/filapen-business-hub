@@ -5,6 +5,7 @@ import { KnowledgeCenterService } from './knowledge-center.service';
 import { KcCategoryService } from './kc-category.service';
 import { KcProductService } from './kc-product.service';
 import { KcArticleService } from './kc-article.service';
+import { KcSuggestionService } from './kc-suggestion.service';
 import { KcAuditService } from './kc-audit.service';
 
 /**
@@ -25,6 +26,7 @@ import { KcAuditService } from './kc-audit.service';
     KcCategoryService,
     KcProductService,
     KcArticleService,
+    KcSuggestionService,
     KcAuditService,
   ],
   exports: [KnowledgeCenterService],

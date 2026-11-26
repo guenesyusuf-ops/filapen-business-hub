@@ -5690,3 +5690,40 @@ model KcAuditLog {
   @@index([orgId, createdAt])
   @@map("kc_audit_logs")
 }
+
+enum KcSuggestionStatus {
+  new
+  reviewing
+  approved
+  rejected
+  deferred
+  converted
+
+  @@map("kc_suggestion_status")
+}
+
+// Lernsystem: Regelvorschlaege. Spaeter kann Grokbot diese per API einreichen.
+// Bewusst ohne Genehmigungs-Workflow — Status dient nur der Nachverfolgung;
+// "uebernehmen" erzeugt daraus einen (Entwurfs-)Wissenseintrag.
+model KcSuggestion {
+  id                 String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId              String             @map("org_id") @db.Uuid
+  title              String             @db.VarChar(500)
+  problem            String?            @db.Text
+  productId          String?            @map("product_id") @db.Uuid
+  proposedSolution   String?            @map("proposed_solution") @db.Text
+  rationale          String?            @db.Text
+  source             String?            @db.Text
+  linkedArticleId    String?            @map("linked_article_id") @db.Uuid
+  status             KcSuggestionStatus @default(new)
+  actorType          String             @default("user") @map("actor_type") @db.VarChar(20)
+  createdById        String?            @map("created_by") @db.Uuid
+  createdByName      String?            @map("created_by_name") @db.VarChar(255)
+  convertedArticleId String?            @map("converted_article_id") @db.Uuid
+  createdAt          DateTime           @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime           @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@index([orgId])
+  @@index([orgId, status])
+  @@map("kc_suggestions")
+}

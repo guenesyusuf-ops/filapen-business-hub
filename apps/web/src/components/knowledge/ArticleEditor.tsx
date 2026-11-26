@@ -6,6 +6,7 @@ import { Save, History, RotateCcw, ArrowLeft, Archive, CheckCircle2, Eye } from 
 import { PageHeader, Button, Card, CardBody, CardHeader, Field, Input, Select, Textarea, StatusPill, buttonClass } from '@/components/ds';
 import { useAuthStore } from '@/stores/auth';
 import { MarkdownEditor, MarkdownPreview } from './MarkdownEditor';
+import { RuleFields } from './RuleFields';
 import {
   knowledgeApi,
   KcArticleDetail,
@@ -15,6 +16,8 @@ import {
   KC_STATUS_LABELS,
   KC_CONTENT_TYPE_LABELS,
   KcContentType,
+  KcRuleStructured,
+  renderRuleMarkdown,
 } from '@/lib/knowledge';
 
 const STATUS_TONE: Record<KcStatus, 'ok' | 'warn' | 'neutral'> = { active: 'ok', draft: 'warn', archived: 'neutral' };
@@ -70,6 +73,7 @@ export function ArticleEditor({ articleId, initialCategoryId }: { articleId?: st
   const isNew = !articleId;
 
   const [form, setForm] = useState<FormState>({ ...EMPTY, categoryId: initialCategoryId ?? '' });
+  const [rule, setRule] = useState<KcRuleStructured>({});
   const [article, setArticle] = useState<KcArticleDetail | null>(null);
   const [categories, setCategories] = useState<KcCategory[]>([]);
   const [loading, setLoading] = useState(!isNew);
@@ -104,6 +108,9 @@ export function ArticleEditor({ articleId, initialCategoryId }: { articleId?: st
         content: art.content ?? '',
         changeReason: '',
       });
+      if (art.contentType === 'rule' && art.structured) {
+        setRule(art.structured as KcRuleStructured);
+      }
     }
     setDirty(false);
   }, [articleId]);
@@ -142,7 +149,8 @@ export function ArticleEditor({ articleId, initialCategoryId }: { articleId?: st
     setSaving(true);
     setError(null);
     setInfo(null);
-    const payload = {
+    const isRule = form.contentType === 'rule';
+    const payload: any = {
       title: form.title.trim(),
       contentType: form.contentType,
       status: form.status,
@@ -150,9 +158,10 @@ export function ArticleEditor({ articleId, initialCategoryId }: { articleId?: st
       summary: form.summary || null,
       tags: form.tags.split(',').map((t) => t.trim()).filter(Boolean),
       source: form.source || null,
-      contentMarkdown: form.content,
+      contentMarkdown: isRule ? renderRuleMarkdown(rule) : form.content,
       changeReason: form.changeReason || undefined,
     };
+    if (isRule) payload.structured = rule;
     try {
       if (isNew) {
         const created = await knowledgeApi.createArticle(payload);
@@ -276,17 +285,42 @@ export function ArticleEditor({ articleId, initialCategoryId }: { articleId?: st
               <Input id={id} value={form.title} onChange={(e) => set('title', e.target.value)} placeholder="Titel des Wissenseintrags" disabled={!canWrite} />
             )}
           </Field>
-          <Field label="Inhalt (Markdown)">
-            {() =>
-              canWrite ? (
-                <MarkdownEditor value={form.content} onChange={(v) => set('content', v)} />
-              ) : (
-                <div className="rounded-xl border border-[var(--border-color)] bg-[var(--card-bg)] p-4">
-                  <MarkdownPreview value={form.content} />
+          {form.contentType === 'rule' ? (
+            <Field label="Regel (strukturiert)">
+              {() => (
+                <div className="flex flex-col gap-3">
+                  <RuleFields
+                    value={rule}
+                    onChange={(next) => {
+                      setRule(next);
+                      setDirty(true);
+                    }}
+                    canWrite={canWrite}
+                  />
+                  <details className="rounded-xl border border-[var(--border-color)] bg-[var(--card-bg)] p-4">
+                    <summary className="text-[13px] font-medium text-[var(--text-secondary)] cursor-pointer">
+                      Markdown-Vorschau
+                    </summary>
+                    <div className="mt-3">
+                      <MarkdownPreview value={renderRuleMarkdown(rule)} />
+                    </div>
+                  </details>
                 </div>
-              )
-            }
-          </Field>
+              )}
+            </Field>
+          ) : (
+            <Field label="Inhalt (Markdown)">
+              {() =>
+                canWrite ? (
+                  <MarkdownEditor value={form.content} onChange={(v) => set('content', v)} />
+                ) : (
+                  <div className="rounded-xl border border-[var(--border-color)] bg-[var(--card-bg)] p-4">
+                    <MarkdownPreview value={form.content} />
+                  </div>
+                )
+              }
+            </Field>
+          )}
           {!isNew && canWrite && (
             <Field label="Änderungsgrund (optional)" hint="Wird in der Versionshistorie gespeichert.">
               {(id) => (

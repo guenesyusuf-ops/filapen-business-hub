@@ -430,6 +430,7 @@ const NAV_ITEMS: NavItem[] = [
       { labelKey: 'nav.kcOverview', href: '/knowledge-center', icon: BarChart3 },
       { labelKey: 'nav.kcArticles', href: '/knowledge-center/articles', icon: FileText },
       { labelKey: 'nav.kcProducts', href: '/knowledge-center/products', icon: Boxes },
+      { labelKey: 'nav.kcSuggestions', href: '/knowledge-center/suggestions', icon: Lightbulb },
       { labelKey: 'nav.kcAudit', href: '/knowledge-center/audit', icon: Clock },
     ],
   },

@@ -165,6 +165,67 @@ export interface KcDashboard {
   lastUpdatedAt: string | null;
 }
 
+// Strukturierte Wenn-dann-Regel (liegt im structured-Feld der Artikel-Version)
+export interface KcRuleStructured {
+  problem?: string;
+  trigger?: string;
+  conditions?: string;
+  checks?: string;
+  solution?: string;
+  allowedActions?: string;
+  forbiddenActions?: string;
+  exceptions?: string;
+  escalation?: string;
+  priority?: string;
+}
+
+/** Erzeugt eine gut lesbare Markdown-Darstellung aus einer strukturierten Regel. */
+export function renderRuleMarkdown(r: KcRuleStructured): string {
+  const s: string[] = [];
+  const add = (heading: string, val?: string) => {
+    if (val?.trim()) s.push(`## ${heading}\n\n${val.trim()}`);
+  };
+  add('Problemstellung', r.problem);
+  add('WENN (Auslöser)', r.trigger);
+  add('UND (Voraussetzungen)', r.conditions);
+  add('Notwendige Prüfungen', r.checks);
+  add('DANN (Lösung)', r.solution);
+  add('Erlaubte Maßnahmen', r.allowedActions);
+  add('Nicht erlaubt', r.forbiddenActions);
+  add('Ausnahmen', r.exceptions);
+  add('Eskalation', r.escalation);
+  if (r.priority?.trim()) s.push(`**Priorität:** ${r.priority.trim()}`);
+  return s.join('\n\n');
+}
+
+export type KcSuggestionStatus = 'new' | 'reviewing' | 'approved' | 'rejected' | 'deferred' | 'converted';
+
+export const KC_SUGGESTION_STATUS_LABELS: Record<KcSuggestionStatus, string> = {
+  new: 'Neu',
+  reviewing: 'In Prüfung',
+  approved: 'Genehmigt',
+  rejected: 'Abgelehnt',
+  deferred: 'Zurückgestellt',
+  converted: 'Übernommen',
+};
+
+export interface KcSuggestion {
+  id: string;
+  title: string;
+  problem: string | null;
+  productId: string | null;
+  proposedSolution: string | null;
+  rationale: string | null;
+  source: string | null;
+  linkedArticleId: string | null;
+  status: KcSuggestionStatus;
+  actorType: string;
+  createdByName: string | null;
+  convertedArticleId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ArticleListFilter {
   status?: string;
   categoryId?: string;
@@ -237,6 +298,18 @@ export const knowledgeApi = {
 
   // Suche
   search: (q: string) => call<KcArticleListItem[]>(`/search${qs({ q })}`),
+
+  // Lernsystem / Regelvorschläge
+  listSuggestions: (status?: string) => call<KcSuggestion[]>(`/suggestions${qs({ status })}`),
+  createSuggestion: (body: Partial<KcSuggestion>) =>
+    call<KcSuggestion>('/suggestions', { method: 'POST', body: JSON.stringify(body) }),
+  setSuggestionStatus: (id: string, status: KcSuggestionStatus) =>
+    call(`/suggestions/${id}/status`, { method: 'POST', body: JSON.stringify({ status }) }),
+  convertSuggestion: (id: string, body: { categoryId?: string | null; contentType?: string } = {}) =>
+    call<{ article: KcArticleDetail; suggestionId: string }>(`/suggestions/${id}/convert`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 
   // Audit
   listAudit: (filter: { entityType?: string; entityId?: string; action?: string } = {}) =>
