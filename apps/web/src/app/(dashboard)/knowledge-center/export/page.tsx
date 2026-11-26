@@ -117,13 +117,18 @@ export default function KnowledgeExportImportPage() {
       {/* Import */}
       {canWrite && (
         <Card>
-          <CardHeader title="Import" meta="Markdown-Dateien (.md) — importierte Inhalte sind immer Entwürfe" />
+          <CardHeader title="Import" meta="Markdown (.md) oder ZIP mit Ordnerstruktur — importierte Inhalte sind immer Entwürfe" />
           <CardBody>
             {!preview ? (
-              <label className={buttonClass('primary', 'md') + ' cursor-pointer w-fit'}>
-                <Upload size={16} /> Markdown-Dateien wählen
-                <input type="file" multiple accept=".md,.markdown,.txt" className="hidden" onChange={(e) => onFiles(e.target.files)} />
-              </label>
+              <div className="flex flex-col">
+                <label className={buttonClass('primary', 'md') + ' cursor-pointer w-fit'}>
+                  <Upload size={16} /> Markdown- oder ZIP-Datei wählen
+                  <input type="file" multiple accept=".md,.markdown,.txt,.zip" className="hidden" onChange={(e) => onFiles(e.target.files)} />
+                </label>
+                <p className="text-[12px] text-[var(--text-tertiary)] mt-2">
+                  ZIP-Archive (z. B. ein früherer Export) werden entpackt; nur enthaltene .md/.txt-Dateien werden gelesen.
+                </p>
+              </div>
             ) : (
               <div className="flex flex-col gap-3">
                 <p className="text-[13px] text-[var(--text-secondary)]">

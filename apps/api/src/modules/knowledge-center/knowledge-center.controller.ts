@@ -321,7 +321,7 @@ export class KnowledgeCenterController {
 
   // --- Import --------------------------------------------------------------
   @Post('import/preview')
-  @UseInterceptors(FilesInterceptor('files', 50, { limits: { fileSize: 5 * 1024 * 1024 } }))
+  @UseInterceptors(FilesInterceptor('files', 50, { limits: { fileSize: 30 * 1024 * 1024 } }))
   async importPreview(
     @Headers('authorization') authHeader: string,
     @UploadedFiles() files: Express.Multer.File[],
