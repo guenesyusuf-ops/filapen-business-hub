@@ -5619,9 +5619,10 @@ model KcArticle {
   createdAt        DateTime        @default(now()) @map("created_at") @db.Timestamptz
   updatedAt        DateTime        @updatedAt @map("updated_at") @db.Timestamptz
 
-  category KcCategory?        @relation(fields: [categoryId], references: [id], onDelete: SetNull)
-  versions KcArticleVersion[]
-  products KcArticleProduct[]
+  category    KcCategory?        @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  versions    KcArticleVersion[]
+  products    KcArticleProduct[]
+  attachments KcAttachment[]
 
   @@unique([orgId, knowledgeId], map: "uq_kc_article_org_knowledge")
   @@index([orgId])
@@ -5726,4 +5727,38 @@ model KcSuggestion {
   @@index([orgId])
   @@index([orgId, status])
   @@map("kc_suggestions")
+}
+
+// Dokumentenanhaenge (PDF/Bilder/DOCX ...). Dateien liegen in Cloudflare R2
+// (ueber den gemeinsamen StorageService); Download laeuft ueber einen
+// authentifizierten Proxy-Stream, NICHT ueber die oeffentliche R2-URL.
+model KcAttachment {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId          String    @map("org_id") @db.Uuid
+  articleId      String?   @map("article_id") @db.Uuid
+  categoryId     String?   @map("category_id") @db.Uuid
+  productId      String?   @map("product_id") @db.Uuid
+  fileName       String    @map("file_name") @db.VarChar(500)
+  fileUrl        String    @map("file_url") @db.Text
+  storageKey     String    @map("storage_key") @db.Text
+  fileSize       Int       @map("file_size")
+  mimeType       String    @map("mime_type") @db.VarChar(150)
+  fileType       String    @default("other") @map("file_type") @db.VarChar(30)
+  title          String?   @db.VarChar(500)
+  description    String?   @db.Text
+  language       String?   @db.VarChar(10)
+  uploadedById   String?   @map("uploaded_by") @db.Uuid
+  uploadedByName String?   @map("uploaded_by_name") @db.VarChar(255)
+  metadata       Json?     @db.JsonB
+  archivedAt     DateTime? @map("archived_at") @db.Timestamptz
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  article KcArticle? @relation(fields: [articleId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+  @@index([orgId, articleId])
+  @@index([orgId, productId])
+  @@index([orgId, categoryId])
+  @@map("kc_attachments")
 }

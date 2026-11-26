@@ -1,11 +1,15 @@
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
+import { StorageModule } from '../../common/storage/storage.module';
 import { KnowledgeCenterController } from './knowledge-center.controller';
 import { KnowledgeCenterService } from './knowledge-center.service';
 import { KcCategoryService } from './kc-category.service';
 import { KcProductService } from './kc-product.service';
 import { KcArticleService } from './kc-article.service';
 import { KcSuggestionService } from './kc-suggestion.service';
+import { KcAttachmentService } from './kc-attachment.service';
+import { KcExportService } from './kc-export.service';
+import { KcImportService } from './kc-import.service';
 import { KcAuditService } from './kc-audit.service';
 
 /**
@@ -19,7 +23,7 @@ import { KcAuditService } from './kc-audit.service';
  * abgesicherte Bot-API.
  */
 @Module({
-  imports: [AuthModule],
+  imports: [AuthModule, StorageModule],
   controllers: [KnowledgeCenterController],
   providers: [
     KnowledgeCenterService,
@@ -27,6 +31,9 @@ import { KcAuditService } from './kc-audit.service';
     KcProductService,
     KcArticleService,
     KcSuggestionService,
+    KcAttachmentService,
+    KcExportService,
+    KcImportService,
     KcAuditService,
   ],
   exports: [KnowledgeCenterService],

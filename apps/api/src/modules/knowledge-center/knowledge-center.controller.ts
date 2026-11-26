@@ -1,4 +1,19 @@
-import { Body, Controller, Get, Headers, Param, Patch, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  Param,
+  Patch,
+  Post,
+  Query,
+  Res,
+  UploadedFile,
+  UploadedFiles,
+  UseInterceptors,
+} from '@nestjs/common';
+import { FileInterceptor, FilesInterceptor } from '@nestjs/platform-express';
+import type { Response } from 'express';
 import { AuthService } from '../auth/auth.service';
 import { extractAuthContext, assertCanWrite } from './kc-auth-context';
 import { KnowledgeCenterService } from './knowledge-center.service';
@@ -6,6 +21,9 @@ import { KcCategoryService } from './kc-category.service';
 import { KcProductService } from './kc-product.service';
 import { KcArticleService } from './kc-article.service';
 import { KcSuggestionService } from './kc-suggestion.service';
+import { KcAttachmentService } from './kc-attachment.service';
+import { KcExportService } from './kc-export.service';
+import { KcImportService } from './kc-import.service';
 import { KcAuditService } from './kc-audit.service';
 
 /**
@@ -22,6 +40,9 @@ export class KnowledgeCenterController {
     private readonly products: KcProductService,
     private readonly articles: KcArticleService,
     private readonly suggestions: KcSuggestionService,
+    private readonly attachments: KcAttachmentService,
+    private readonly exportSvc: KcExportService,
+    private readonly importSvc: KcImportService,
     private readonly audit: KcAuditService,
   ) {}
 
@@ -203,6 +224,115 @@ export class KnowledgeCenterController {
     const { orgId } = extractAuthContext(authHeader, this.auth);
     if (!q?.trim()) return [];
     return this.articles.list(orgId, { q, limit: 50 });
+  }
+
+  // --- Dokumente (Anhaenge) ------------------------------------------------
+  @Get('attachments')
+  async listAttachments(
+    @Headers('authorization') authHeader: string,
+    @Query('articleId') articleId?: string,
+    @Query('categoryId') categoryId?: string,
+    @Query('productId') productId?: string,
+  ) {
+    const { orgId } = extractAuthContext(authHeader, this.auth);
+    return this.attachments.list(orgId, { articleId, categoryId, productId });
+  }
+
+  @Post('attachments/upload')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 50 * 1024 * 1024 } }))
+  async uploadAttachment(
+    @Headers('authorization') authHeader: string,
+    @UploadedFile() file: Express.Multer.File,
+    @Body() body: { articleId?: string; categoryId?: string; productId?: string; title?: string; description?: string },
+  ) {
+    const ctx = extractAuthContext(authHeader, this.auth);
+    assertCanWrite(ctx.role);
+    return this.attachments.upload(ctx, file, {
+      articleId: body?.articleId || null,
+      categoryId: body?.categoryId || null,
+      productId: body?.productId || null,
+      title: body?.title || null,
+      description: body?.description || null,
+    });
+  }
+
+  @Get('attachments/:id/download')
+  async downloadAttachment(
+    @Headers('authorization') authHeader: string,
+    @Param('id') id: string,
+    @Query('inline') inline: string | undefined,
+    @Res() res: Response,
+  ) {
+    const { orgId } = extractAuthContext(authHeader, this.auth);
+    const { att, obj } = await this.attachments.getForDownload(orgId, id);
+    res.setHeader('Content-Type', att.mimeType || obj.contentType || 'application/octet-stream');
+    res.setHeader(
+      'Content-Disposition',
+      `${inline === '1' ? 'inline' : 'attachment'}; filename="${encodeURIComponent(att.fileName)}"`,
+    );
+    if (att.fileSize) res.setHeader('Content-Length', String(att.fileSize));
+    res.setHeader('Cache-Control', 'private, no-store');
+    obj.body.pipe(res);
+  }
+
+  @Post('attachments/:id/archive')
+  async archiveAttachment(@Headers('authorization') authHeader: string, @Param('id') id: string) {
+    const ctx = extractAuthContext(authHeader, this.auth);
+    assertCanWrite(ctx.role);
+    return this.attachments.archive(ctx, id);
+  }
+
+  // --- Export --------------------------------------------------------------
+  @Get('articles/:id/export')
+  async exportArticle(
+    @Headers('authorization') authHeader: string,
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const { orgId } = extractAuthContext(authHeader, this.auth);
+    const { fileName, content } = await this.exportSvc.exportArticle(orgId, id);
+    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(fileName)}"`);
+    res.send(content);
+  }
+
+  @Get('export')
+  async exportZip(
+    @Headers('authorization') authHeader: string,
+    @Query('profile') profile: string | undefined,
+    @Query('categoryId') categoryId: string | undefined,
+    @Query('productId') productId: string | undefined,
+    @Res() res: Response,
+  ) {
+    const { orgId } = extractAuthContext(authHeader, this.auth);
+    const archive = await this.exportSvc.buildZip(orgId, {
+      profile: profile === 'active' ? 'active' : 'full',
+      categoryId,
+      productId,
+    });
+    const date = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="filapen-knowledge-${date}.zip"`);
+    archive.pipe(res);
+    await archive.finalize();
+  }
+
+  // --- Import --------------------------------------------------------------
+  @Post('import/preview')
+  @UseInterceptors(FilesInterceptor('files', 50, { limits: { fileSize: 5 * 1024 * 1024 } }))
+  async importPreview(
+    @Headers('authorization') authHeader: string,
+    @UploadedFiles() files: Express.Multer.File[],
+  ) {
+    const { orgId } = extractAuthContext(authHeader, this.auth);
+    return this.importSvc.preview(orgId, files);
+  }
+
+  @Post('import/commit')
+  async importCommit(@Headers('authorization') authHeader: string, @Body() body: { entries: any[] }) {
+    const ctx = extractAuthContext(authHeader, this.auth);
+    assertCanWrite(ctx.role);
+    return this.importSvc.commit(ctx, body?.entries ?? []);
   }
 
   // --- Lernsystem / Regelvorschläge ---------------------------------------

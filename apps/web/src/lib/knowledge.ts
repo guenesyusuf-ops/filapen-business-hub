@@ -236,6 +236,72 @@ export interface ArticleListFilter {
   includeArchived?: boolean;
 }
 
+export interface KcAttachment {
+  id: string;
+  articleId: string | null;
+  categoryId: string | null;
+  productId: string | null;
+  fileName: string;
+  fileUrl: string;
+  fileSize: number;
+  mimeType: string;
+  fileType: string;
+  title: string | null;
+  description: string | null;
+  uploadedByName: string | null;
+  createdAt: string;
+}
+
+export interface ImportPreviewEntry {
+  fileName: string;
+  title: string;
+  knowledgeId: string | null;
+  contentType: string;
+  isNew: boolean;
+  existingId: string | null;
+  tags: string[];
+  content: string;
+}
+
+export interface ImportCommitEntry {
+  title: string;
+  content: string;
+  contentType?: string;
+  tags?: string[];
+  resolution: 'skip' | 'new';
+}
+
+async function postForm<T = any>(path: string, form: FormData): Promise<T> {
+  const res = await fetch(`${API_URL}/api/knowledge-center${path}`, {
+    method: 'POST',
+    headers: getAuthHeaders(), // KEIN Content-Type — Browser setzt multipart-boundary
+    body: form,
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const j = await res.json();
+      msg = j.message || j.error || msg;
+    } catch {}
+    throw new Error(msg);
+  }
+  return res.json();
+}
+
+async function downloadBlob(path: string, filename: string): Promise<void> {
+  const res = await fetch(`${API_URL}/api/knowledge-center${path}`, { headers: getAuthHeaders() });
+  if (!res.ok) throw new Error(`Download fehlgeschlagen (HTTP ${res.status})`);
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
 function qs(params: Record<string, any>): string {
   const sp = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
@@ -309,6 +375,40 @@ export const knowledgeApi = {
     call<{ article: KcArticleDetail; suggestionId: string }>(`/suggestions/${id}/convert`, {
       method: 'POST',
       body: JSON.stringify(body),
+    }),
+
+  // Dokumente (Anhänge)
+  listAttachments: (scope: { articleId?: string; categoryId?: string; productId?: string }) =>
+    call<KcAttachment[]>(`/attachments${qs(scope)}`),
+  uploadAttachment: (file: File, scope: { articleId?: string; categoryId?: string; productId?: string; title?: string }) => {
+    const form = new FormData();
+    form.append('file', file);
+    if (scope.articleId) form.append('articleId', scope.articleId);
+    if (scope.categoryId) form.append('categoryId', scope.categoryId);
+    if (scope.productId) form.append('productId', scope.productId);
+    if (scope.title) form.append('title', scope.title);
+    return postForm<KcAttachment>('/attachments/upload', form);
+  },
+  downloadAttachment: (id: string, fileName: string) => downloadBlob(`/attachments/${id}/download`, fileName),
+  archiveAttachment: (id: string) => call(`/attachments/${id}/archive`, { method: 'POST' }),
+
+  // Export
+  exportArticleMarkdown: (id: string, fileName: string) => downloadBlob(`/articles/${id}/export`, fileName),
+  exportZip: (opts: { profile?: 'full' | 'active'; categoryId?: string; productId?: string } = {}) => {
+    const date = new Date().toISOString().slice(0, 10);
+    return downloadBlob(`/export${qs(opts)}`, `filapen-knowledge-${date}.zip`);
+  },
+
+  // Import
+  importPreview: (files: File[]) => {
+    const form = new FormData();
+    files.forEach((f) => form.append('files', f));
+    return postForm<ImportPreviewEntry[]>('/import/preview', form);
+  },
+  importCommit: (entries: ImportCommitEntry[]) =>
+    call<{ created: number; skipped: number }>('/import/commit', {
+      method: 'POST',
+      body: JSON.stringify({ entries }),
     }),
 
   // Audit

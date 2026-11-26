@@ -1,0 +1,171 @@
+'use client';
+
+import { useState } from 'react';
+import { Download, Upload, FileArchive, FileText, CheckCircle2 } from 'lucide-react';
+import { PageHeader, Button, Card, CardBody, CardHeader, StatusPill, buttonClass } from '@/components/ds';
+import { useAuthStore } from '@/stores/auth';
+import { knowledgeApi, ImportPreviewEntry, ImportCommitEntry } from '@/lib/knowledge';
+
+export default function KnowledgeExportImportPage() {
+  const user = useAuthStore((s) => s.user);
+  const canWrite = user?.role !== 'viewer';
+
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
+
+  // Import-State
+  const [preview, setPreview] = useState<ImportPreviewEntry[] | null>(null);
+  const [resolutions, setResolutions] = useState<Record<number, 'new' | 'skip'>>({});
+  const [importing, setImporting] = useState(false);
+
+  const doExport = async (profile: 'full' | 'active') => {
+    setBusy(profile);
+    setError(null);
+    try {
+      await knowledgeApi.exportZip({ profile });
+    } catch (e: any) {
+      setError(e.message ?? 'Export fehlgeschlagen');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const onFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setError(null);
+    setInfo(null);
+    setPreview(null);
+    try {
+      const entries = await knowledgeApi.importPreview(Array.from(files));
+      setPreview(entries);
+      const res: Record<number, 'new' | 'skip'> = {};
+      entries.forEach((e, i) => (res[i] = e.isNew ? 'new' : 'skip'));
+      setResolutions(res);
+    } catch (e: any) {
+      setError(e.message ?? 'Vorschau fehlgeschlagen');
+    }
+  };
+
+  const commit = async () => {
+    if (!preview) return;
+    setImporting(true);
+    setError(null);
+    try {
+      const entries: ImportCommitEntry[] = preview.map((e, i) => ({
+        title: e.title,
+        content: e.content,
+        contentType: e.contentType,
+        tags: e.tags,
+        resolution: resolutions[i] ?? 'skip',
+      }));
+      const r = await knowledgeApi.importCommit(entries);
+      setInfo(`${r.created} Einträge als Entwurf importiert, ${r.skipped} übersprungen.`);
+      setPreview(null);
+    } catch (e: any) {
+      setError(e.message ?? 'Import fehlgeschlagen');
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  return (
+    <div className="max-w-4xl mx-auto px-4 py-6 flex flex-col gap-5">
+      <PageHeader
+        eyebrow="Knowledge Center"
+        title="Export & Import"
+        subtitle="Wissensdatenbank als Markdown/ZIP sichern oder bestehende Markdown-Dateien einlesen."
+      />
+
+      {error && (
+        <div className="rounded-xl border border-[rgb(var(--color-error))]/30 bg-[rgb(var(--color-error))]/10 px-4 py-3 text-[14px] text-[rgb(var(--color-error))]">{error}</div>
+      )}
+      {info && (
+        <div className="rounded-xl border border-[rgb(var(--color-success))]/30 bg-[rgb(var(--color-success))]/10 px-4 py-3 text-[14px] text-[rgb(var(--color-success))]">{info}</div>
+      )}
+
+      {/* Export */}
+      <Card>
+        <CardHeader title="Export" meta="ZIP mit Ordnerstruktur, Wissensindex & manifest.json" />
+        <CardBody>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <button
+              onClick={() => doExport('full')}
+              disabled={busy !== null}
+              className="text-left rounded-xl border border-[var(--border-color)] bg-[var(--card-bg)] p-4 hover:shadow-md transition-shadow disabled:opacity-60"
+            >
+              <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]"><FileArchive size={18} /> Vollständiger Export</div>
+              <p className="text-[13px] text-[var(--text-secondary)] mt-1">Alle Einträge (Entwürfe + aktiv), vollständige Ordnerstruktur.</p>
+              {busy === 'full' && <p className="text-[12px] text-primary-600 mt-2">Wird erstellt …</p>}
+            </button>
+            <button
+              onClick={() => doExport('active')}
+              disabled={busy !== null}
+              className="text-left rounded-xl border border-[var(--border-color)] bg-[var(--card-bg)] p-4 hover:shadow-md transition-shadow disabled:opacity-60"
+            >
+              <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]"><CheckCircle2 size={18} /> Nur freigegebenes Wissen</div>
+              <p className="text-[13px] text-[var(--text-secondary)] mt-1">Nur aktive Einträge — geeignet als Wissenspaket für Bots.</p>
+              {busy === 'active' && <p className="text-[12px] text-primary-600 mt-2">Wird erstellt …</p>}
+            </button>
+          </div>
+          <p className="text-[12px] text-[var(--text-tertiary)] mt-3">
+            Einzelne Einträge lassen sich direkt im jeweiligen Wissenseintrag über „Export .md" herunterladen.
+          </p>
+        </CardBody>
+      </Card>
+
+      {/* Import */}
+      {canWrite && (
+        <Card>
+          <CardHeader title="Import" meta="Markdown-Dateien (.md) — importierte Inhalte sind immer Entwürfe" />
+          <CardBody>
+            {!preview ? (
+              <label className={buttonClass('primary', 'md') + ' cursor-pointer w-fit'}>
+                <Upload size={16} /> Markdown-Dateien wählen
+                <input type="file" multiple accept=".md,.markdown,.txt" className="hidden" onChange={(e) => onFiles(e.target.files)} />
+              </label>
+            ) : (
+              <div className="flex flex-col gap-3">
+                <p className="text-[13px] text-[var(--text-secondary)]">
+                  {preview.length} Datei(en) erkannt. Bestehende Einträge werden standardmäßig übersprungen (kein Überschreiben).
+                </p>
+                <div className="flex flex-col divide-y divide-[var(--border-color)] rounded-xl border border-[var(--border-color)]">
+                  {preview.map((e, i) => (
+                    <div key={i} className="flex items-center gap-3 px-3 py-2.5">
+                      <FileText size={16} className="text-[var(--text-tertiary)] shrink-0" />
+                      <div className="flex flex-col min-w-0 flex-1">
+                        <span className="text-[14px] text-[var(--text-primary)] truncate">{e.title}</span>
+                        <span className="text-[12px] text-[var(--text-secondary)]">
+                          {e.fileName} · {e.contentType}
+                        </span>
+                      </div>
+                      {e.isNew ? (
+                        <StatusPill tone="ok">Neu</StatusPill>
+                      ) : (
+                        <StatusPill tone="warn">Existiert ({e.knowledgeId})</StatusPill>
+                      )}
+                      <select
+                        value={resolutions[i] ?? 'skip'}
+                        onChange={(ev) => setResolutions((r) => ({ ...r, [i]: ev.target.value as 'new' | 'skip' }))}
+                        className="text-[13px] px-2 py-1 rounded-md border border-[var(--border-color)] bg-[var(--card-bg)] text-[var(--text-primary)]"
+                      >
+                        <option value="new">Als neuen Entwurf</option>
+                        <option value="skip">Überspringen</option>
+                      </select>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex gap-2">
+                  <Button variant="primary" leftIcon={<Download size={16} />} loading={importing} onClick={commit}>
+                    Importieren
+                  </Button>
+                  <Button variant="ghost" onClick={() => setPreview(null)}>Abbrechen</Button>
+                </div>
+              </div>
+            )}
+          </CardBody>
+        </Card>
+      )}
+    </div>
+  );
+}

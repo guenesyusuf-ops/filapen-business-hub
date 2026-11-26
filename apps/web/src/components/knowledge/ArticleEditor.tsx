@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Save, History, RotateCcw, ArrowLeft, Archive, CheckCircle2, Eye } from 'lucide-react';
+import { Save, History, RotateCcw, ArrowLeft, Archive, CheckCircle2, Eye, Paperclip, Upload, Download, Trash2, FileDown } from 'lucide-react';
 import { PageHeader, Button, Card, CardBody, CardHeader, Field, Input, Select, Textarea, StatusPill, buttonClass } from '@/components/ds';
 import { useAuthStore } from '@/stores/auth';
 import { MarkdownEditor, MarkdownPreview } from './MarkdownEditor';
@@ -18,6 +18,7 @@ import {
   KcContentType,
   KcRuleStructured,
   renderRuleMarkdown,
+  KcAttachment,
 } from '@/lib/knowledge';
 
 const STATUS_TONE: Record<KcStatus, 'ok' | 'warn' | 'neutral'> = { active: 'ok', draft: 'warn', archived: 'neutral' };
@@ -83,6 +84,8 @@ export function ArticleEditor({ articleId, initialCategoryId }: { articleId?: st
   const [dirty, setDirty] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [previewVersion, setPreviewVersion] = useState<KcVersion | null>(null);
+  const [attachments, setAttachments] = useState<KcAttachment[]>([]);
+  const [uploading, setUploading] = useState(false);
 
   const set = <K extends keyof FormState>(key: K, val: FormState[K]) => {
     setForm((f) => ({ ...f, [key]: val }));
@@ -110,6 +113,13 @@ export function ArticleEditor({ articleId, initialCategoryId }: { articleId?: st
       });
       if (art.contentType === 'rule' && art.structured) {
         setRule(art.structured as KcRuleStructured);
+      }
+    }
+    if (articleId) {
+      try {
+        setAttachments(await knowledgeApi.listAttachments({ articleId }));
+      } catch {
+        /* Anhänge sind nicht kritisch fürs Laden */
       }
     }
     setDirty(false);
@@ -219,6 +229,47 @@ export function ArticleEditor({ articleId, initialCategoryId }: { articleId?: st
     }
   };
 
+  const uploadFiles = async (files: FileList | null) => {
+    if (!files || !articleId) return;
+    setUploading(true);
+    setError(null);
+    try {
+      for (const file of Array.from(files)) {
+        await knowledgeApi.uploadAttachment(file, { articleId });
+      }
+      setAttachments(await knowledgeApi.listAttachments({ articleId }));
+    } catch (e: any) {
+      setError(e.message ?? 'Upload fehlgeschlagen');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const removeAttachment = async (att: KcAttachment) => {
+    if (!window.confirm(`Dokument „${att.fileName}" archivieren?`)) return;
+    try {
+      await knowledgeApi.archiveAttachment(att.id);
+      setAttachments((prev) => prev.filter((a) => a.id !== att.id));
+    } catch (e: any) {
+      setError(e.message ?? 'Konnte nicht archiviert werden');
+    }
+  };
+
+  const exportMd = async () => {
+    if (!article) return;
+    try {
+      await knowledgeApi.exportArticleMarkdown(article.id, `${article.knowledgeId}.md`);
+    } catch (e: any) {
+      setError(e.message ?? 'Export fehlgeschlagen');
+    }
+  };
+
+  const formatSize = (bytes: number) => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+    return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  };
+
   if (loading) {
     return <div className="max-w-5xl mx-auto px-4 py-10 text-[14px] text-[var(--text-tertiary)]">Lädt …</div>;
   }
@@ -233,6 +284,11 @@ export function ArticleEditor({ articleId, initialCategoryId }: { articleId?: st
             <button onClick={() => router.push('/knowledge-center/articles')} className={buttonClass('ghost', 'md')}>
               <ArrowLeft size={16} /> Zurück
             </button>
+            {!isNew && (
+              <Button variant="ghost" leftIcon={<FileDown size={16} />} onClick={exportMd}>
+                Export .md
+              </Button>
+            )}
             {!isNew && (
               <Button variant="secondary" leftIcon={<History size={16} />} onClick={() => setShowHistory((v) => !v)}>
                 Versionen ({article?.versions.length ?? 0})
@@ -377,6 +433,59 @@ export function ArticleEditor({ articleId, initialCategoryId }: { articleId?: st
           </Field>
         </div>
       </div>
+
+      {/* Dokumente / Anhänge */}
+      {!isNew && (
+        <Card>
+          <CardHeader
+            title="Dokumente"
+            meta={`${attachments.length} Dateien`}
+            actions={
+              canWrite && (
+                <label className={buttonClass('secondary', 'sm') + ' cursor-pointer'}>
+                  <Upload size={14} /> {uploading ? 'Lädt hoch …' : 'Hochladen'}
+                  <input
+                    type="file"
+                    multiple
+                    className="hidden"
+                    disabled={uploading}
+                    onChange={(e) => uploadFiles(e.target.files)}
+                  />
+                </label>
+              )
+            }
+          />
+          <CardBody>
+            {attachments.length === 0 ? (
+              <p className="text-[13px] text-[var(--text-tertiary)]">
+                Noch keine Dokumente. Erlaubt: PDF, Bilder, TXT/MD/CSV, DOC/DOCX (max. 50 MB).
+              </p>
+            ) : (
+              <div className="flex flex-col divide-y divide-[var(--border-color)]">
+                {attachments.map((att) => (
+                  <div key={att.id} className="flex items-center gap-3 py-2.5">
+                    <Paperclip size={15} className="text-[var(--text-tertiary)] shrink-0" />
+                    <div className="flex flex-col min-w-0 flex-1">
+                      <span className="text-[14px] text-[var(--text-primary)] truncate">{att.fileName}</span>
+                      <span className="text-[12px] text-[var(--text-secondary)]">
+                        {att.fileType} · {formatSize(att.fileSize)} · {att.uploadedByName ?? '—'}
+                      </span>
+                    </div>
+                    <Button variant="ghost" size="sm" leftIcon={<Download size={14} />} onClick={() => knowledgeApi.downloadAttachment(att.id, att.fileName)}>
+                      Download
+                    </Button>
+                    {canWrite && (
+                      <Button variant="ghost" size="sm" leftIcon={<Trash2 size={14} />} onClick={() => removeAttachment(att)}>
+                        Entfernen
+                      </Button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </CardBody>
+        </Card>
+      )}
 
       {/* Versionshistorie */}
       {showHistory && article && (
