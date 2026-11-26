@@ -88,6 +88,7 @@ import {
   Lightbulb,
   Sparkles,
   Ship,
+  Bot,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useFinanceUI } from '@/stores/finance-ui';
@@ -432,6 +433,7 @@ const NAV_ITEMS: NavItem[] = [
       { labelKey: 'nav.kcProducts', href: '/knowledge-center/products', icon: Boxes },
       { labelKey: 'nav.kcSuggestions', href: '/knowledge-center/suggestions', icon: Lightbulb },
       { labelKey: 'nav.kcExport', href: '/knowledge-center/export', icon: Download },
+      { labelKey: 'nav.kcBots', href: '/knowledge-center/bots', icon: Bot },
       { labelKey: 'nav.kcAudit', href: '/knowledge-center/audit', icon: Clock },
     ],
   },

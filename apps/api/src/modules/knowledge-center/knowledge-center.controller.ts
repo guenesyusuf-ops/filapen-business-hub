@@ -15,7 +15,7 @@ import {
 import { FileInterceptor, FilesInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { AuthService } from '../auth/auth.service';
-import { extractAuthContext, assertCanWrite } from './kc-auth-context';
+import { extractAuthContext, assertCanWrite, assertOwnerOrAdmin } from './kc-auth-context';
 import { KnowledgeCenterService } from './knowledge-center.service';
 import { KcCategoryService } from './kc-category.service';
 import { KcProductService } from './kc-product.service';
@@ -24,6 +24,7 @@ import { KcSuggestionService } from './kc-suggestion.service';
 import { KcAttachmentService } from './kc-attachment.service';
 import { KcExportService } from './kc-export.service';
 import { KcImportService } from './kc-import.service';
+import { KcBotService } from './kc-bot.service';
 import { KcAuditService } from './kc-audit.service';
 
 /**
@@ -43,6 +44,7 @@ export class KnowledgeCenterController {
     private readonly attachments: KcAttachmentService,
     private readonly exportSvc: KcExportService,
     private readonly importSvc: KcImportService,
+    private readonly bot: KcBotService,
     private readonly audit: KcAuditService,
   ) {}
 
@@ -369,6 +371,31 @@ export class KnowledgeCenterController {
     const ctx = extractAuthContext(authHeader, this.auth);
     assertCanWrite(ctx.role);
     return this.suggestions.convertToArticle(ctx, id, body ?? {});
+  }
+
+  // --- Bot-Zugaenge (nur Owner/Admin) -------------------------------------
+  @Get('bot-credentials')
+  async listBotCredentials(@Headers('authorization') authHeader: string) {
+    const { orgId, role } = extractAuthContext(authHeader, this.auth);
+    assertOwnerOrAdmin(role);
+    return this.bot.listCredentials(orgId);
+  }
+
+  @Post('bot-credentials')
+  async createBotCredential(
+    @Headers('authorization') authHeader: string,
+    @Body() body: { name: string; scopes?: string[]; expiresInDays?: number | null },
+  ) {
+    const ctx = extractAuthContext(authHeader, this.auth);
+    assertOwnerOrAdmin(ctx.role);
+    return this.bot.createCredential(ctx, body);
+  }
+
+  @Post('bot-credentials/:id/revoke')
+  async revokeBotCredential(@Headers('authorization') authHeader: string, @Param('id') id: string) {
+    const ctx = extractAuthContext(authHeader, this.auth);
+    assertOwnerOrAdmin(ctx.role);
+    return this.bot.revokeCredential(ctx, id);
   }
 
   // --- Audit ---------------------------------------------------------------

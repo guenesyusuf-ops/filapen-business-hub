@@ -10,6 +10,9 @@ import { KcSuggestionService } from './kc-suggestion.service';
 import { KcAttachmentService } from './kc-attachment.service';
 import { KcExportService } from './kc-export.service';
 import { KcImportService } from './kc-import.service';
+import { KcBotAuthService } from './kc-bot-auth.service';
+import { KcBotService } from './kc-bot.service';
+import { KcBotController } from './kc-bot.controller';
 import { KcAuditService } from './kc-audit.service';
 
 /**
@@ -24,7 +27,7 @@ import { KcAuditService } from './kc-audit.service';
  */
 @Module({
   imports: [AuthModule, StorageModule],
-  controllers: [KnowledgeCenterController],
+  controllers: [KnowledgeCenterController, KcBotController],
   providers: [
     KnowledgeCenterService,
     KcCategoryService,
@@ -34,6 +37,8 @@ import { KcAuditService } from './kc-audit.service';
     KcAttachmentService,
     KcExportService,
     KcImportService,
+    KcBotAuthService,
+    KcBotService,
     KcAuditService,
   ],
   exports: [KnowledgeCenterService],

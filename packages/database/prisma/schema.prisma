@@ -5762,3 +5762,27 @@ model KcAttachment {
   @@index([orgId, categoryId])
   @@map("kc_attachments")
 }
+
+// Bot-Zugaenge fuer externe KI-Assistenten (Grokbot/CS-Bot). Eigene Tokens
+// (kind:'bot'), NICHT der Hub-Login. Es wird nur der Hash gespeichert, nie der
+// Klartext. Scopes: 'read' (freigegebenes Wissen lesen), 'suggest' (Vorschlaege
+// einreichen). Keiner darf Regeln veroeffentlichen oder Rechte erweitern.
+model KcBotCredential {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId         String    @map("org_id") @db.Uuid
+  name          String    @db.VarChar(255)
+  tokenHash     String    @unique @map("token_hash") @db.VarChar(128)
+  tokenPrefix   String    @map("token_prefix") @db.VarChar(16)
+  scopes        String[]  @default([])
+  active        Boolean   @default(true)
+  expiresAt     DateTime? @map("expires_at") @db.Timestamptz
+  lastUsedAt    DateTime? @map("last_used_at") @db.Timestamptz
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz
+  createdById   String?   @map("created_by") @db.Uuid
+  createdByName String?   @map("created_by_name") @db.VarChar(255)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@index([orgId])
+  @@map("kc_bot_credentials")
+}

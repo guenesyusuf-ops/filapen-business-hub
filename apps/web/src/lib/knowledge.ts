@@ -271,6 +271,19 @@ export interface ImportCommitEntry {
   resolution: 'skip' | 'new';
 }
 
+export interface KcBotCredential {
+  id: string;
+  name: string;
+  tokenPrefix: string;
+  scopes: string[];
+  active: boolean;
+  expiresAt: string | null;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+  createdByName: string | null;
+  createdAt: string;
+}
+
 async function postForm<T = any>(path: string, form: FormData): Promise<T> {
   const res = await fetch(`${API_URL}/api/knowledge-center${path}`, {
     method: 'POST',
@@ -410,6 +423,15 @@ export const knowledgeApi = {
       method: 'POST',
       body: JSON.stringify({ entries }),
     }),
+
+  // Bot-Zugänge (nur Owner/Admin)
+  listBotCredentials: () => call<KcBotCredential[]>('/bot-credentials'),
+  createBotCredential: (body: { name: string; scopes?: string[]; expiresInDays?: number | null }) =>
+    call<{ token: string; credential: { id: string; name: string; tokenPrefix: string; scopes: string[]; expiresAt: string | null } }>(
+      '/bot-credentials',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  revokeBotCredential: (id: string) => call(`/bot-credentials/${id}/revoke`, { method: 'POST' }),
 
   // Audit
   listAudit: (filter: { entityType?: string; entityId?: string; action?: string } = {}) =>

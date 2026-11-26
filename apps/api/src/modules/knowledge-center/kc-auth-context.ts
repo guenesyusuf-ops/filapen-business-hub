@@ -42,3 +42,10 @@ export function assertCanWrite(role: string) {
     );
   }
 }
+
+/** Sensible Aktionen (z. B. Bot-Zugaenge) nur fuer Owner/Admin. */
+export function assertOwnerOrAdmin(role: string) {
+  if (role !== 'owner' && role !== 'admin') {
+    throw new HttpException('Nur Owner/Admin erlaubt', HttpStatus.FORBIDDEN);
+  }
+}
