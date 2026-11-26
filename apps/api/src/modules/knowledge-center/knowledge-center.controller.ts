@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Headers,
   Param,
@@ -194,6 +195,23 @@ export class KnowledgeCenterController {
     const ctx = extractAuthContext(authHeader, this.auth);
     assertCanWrite(ctx.role);
     return this.articles.bulkSetStatus(ctx, body?.ids ?? [], body?.status);
+  }
+
+  @Post('articles/bulk-delete')
+  async bulkDeleteArticles(
+    @Headers('authorization') authHeader: string,
+    @Body() body: { ids: string[] },
+  ) {
+    const ctx = extractAuthContext(authHeader, this.auth);
+    assertCanWrite(ctx.role);
+    return this.articles.bulkDelete(ctx, body?.ids ?? []);
+  }
+
+  @Delete('articles/:id')
+  async deleteArticle(@Headers('authorization') authHeader: string, @Param('id') id: string) {
+    const ctx = extractAuthContext(authHeader, this.auth);
+    assertCanWrite(ctx.role);
+    return this.articles.delete(ctx, id);
   }
 
   @Post('articles/:id/status')

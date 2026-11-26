@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { FilePlus2, Search, FileText, CheckCircle2, Archive, PencilLine, X } from 'lucide-react';
+import { FilePlus2, Search, FileText, CheckCircle2, Archive, PencilLine, X, Trash2 } from 'lucide-react';
 import { PageHeader, Button, Input, DataTable, StatusPill, EmptyState, buttonClass, type Column } from '@/components/ds';
 import { useAuthStore } from '@/stores/auth';
 import { CategoryTree } from '@/components/knowledge/CategoryTree';
@@ -101,6 +101,25 @@ export default function KnowledgeArticlesPage() {
       await loadArticles();
     } catch (e: any) {
       setError(e.message ?? 'Sammelaktion fehlgeschlagen');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+  const bulkDelete = async () => {
+    if (selected.size === 0) return;
+    if (
+      !window.confirm(
+        `${selected.size} Eintrag/Einträge endgültig löschen? Das kann nicht rückgängig gemacht werden — inklusive Versionshistorie und Dokumenten. Tipp: Zum vorübergehenden Ausblenden lieber „Archivieren" nutzen.`,
+      )
+    )
+      return;
+    setBulkBusy(true);
+    setError(null);
+    try {
+      await knowledgeApi.bulkDelete([...selected]);
+      await loadArticles();
+    } catch (e: any) {
+      setError(e.message ?? 'Löschen fehlgeschlagen');
     } finally {
       setBulkBusy(false);
     }
@@ -232,6 +251,10 @@ export default function KnowledgeArticlesPage() {
               </Button>
               <Button variant="secondary" size="sm" leftIcon={<Archive size={14} />} loading={bulkBusy} onClick={() => bulkStatus('archived')}>
                 Archivieren
+              </Button>
+              <span className="mx-1 h-5 w-px bg-[var(--border-color)]" aria-hidden />
+              <Button variant="danger" size="sm" leftIcon={<Trash2 size={14} />} loading={bulkBusy} onClick={bulkDelete}>
+                Löschen
               </Button>
               <button onClick={clearSel} className="ml-1 inline-flex items-center gap-1 text-[13px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]">
                 <X size={14} /> Auswahl aufheben

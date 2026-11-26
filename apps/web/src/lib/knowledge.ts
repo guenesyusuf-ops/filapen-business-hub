@@ -372,6 +372,9 @@ export const knowledgeApi = {
     call(`/articles/${id}/status`, { method: 'POST', body: JSON.stringify({ status }) }),
   bulkSetStatus: (ids: string[], status: KcStatus) =>
     call<{ updated: number }>('/articles/bulk-status', { method: 'POST', body: JSON.stringify({ ids, status }) }),
+  deleteArticle: (id: string) => call<{ ok: boolean }>(`/articles/${id}`, { method: 'DELETE' }),
+  bulkDelete: (ids: string[]) =>
+    call<{ deleted: number }>('/articles/bulk-delete', { method: 'POST', body: JSON.stringify({ ids }) }),
   listVersions: (id: string) => call<KcVersion[]>(`/articles/${id}/versions`),
   restoreVersion: (id: string, versionId: string) =>
     call<KcArticleDetail>(`/articles/${id}/restore-version`, {

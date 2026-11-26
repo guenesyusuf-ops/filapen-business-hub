@@ -255,6 +255,27 @@ export function ArticleEditor({ articleId, initialCategoryId }: { articleId?: st
     }
   };
 
+  const [deleting, setDeleting] = useState(false);
+  const deleteArticle = async () => {
+    if (!articleId || !article) return;
+    if (
+      !window.confirm(
+        `Wissenseintrag „${article.knowledgeId} · ${article.title}" endgültig löschen? Das kann nicht rückgängig gemacht werden — inklusive Versionshistorie und Dokumenten. Tipp: Zum vorübergehenden Ausblenden lieber „Archivieren" nutzen.`,
+      )
+    )
+      return;
+    setDeleting(true);
+    setError(null);
+    try {
+      await knowledgeApi.deleteArticle(articleId);
+      setDirty(false);
+      router.push('/knowledge-center/articles');
+    } catch (e: any) {
+      setError(e.message ?? 'Löschen fehlgeschlagen');
+      setDeleting(false);
+    }
+  };
+
   const exportMd = async () => {
     if (!article) return;
     try {
@@ -330,6 +351,11 @@ export function ArticleEditor({ articleId, initialCategoryId }: { articleId?: st
               Archivieren
             </Button>
           )}
+          <div className="ml-auto">
+            <Button variant="danger" size="sm" leftIcon={<Trash2 size={14} />} loading={deleting} onClick={deleteArticle}>
+              Löschen
+            </Button>
+          </div>
         </div>
       )}
 

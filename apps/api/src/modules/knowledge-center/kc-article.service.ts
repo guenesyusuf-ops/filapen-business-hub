@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { StorageService } from '../../common/storage/storage.service';
 import { KcAuthContext } from './kc-auth-context';
 import { KcAuditService } from './kc-audit.service';
 
@@ -62,6 +63,7 @@ export class KcArticleService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: KcAuditService,
+    private readonly storage: StorageService,
   ) {}
 
   /** Eindeutige, lesbare Wissens-ID je Org erzeugen (KC-0001, KC-0002, ...). */
@@ -334,6 +336,66 @@ export class KcArticleService {
       metadata: { count: res.count, status },
     });
     return { updated: res.count };
+  }
+
+  /**
+   * Löscht einen Wissenseintrag endgültig. Versionen, Produkt-Verknüpfungen und
+   * Anhang-Datensätze verschwinden per DB-Cascade; die zugehörigen R2-Objekte
+   * räumen wir zusätzlich auf (kein automatisches Cascade im Objektspeicher).
+   */
+  async delete(ctx: KcAuthContext, id: string) {
+    const article = await this.getOwned(ctx.orgId, id);
+    const atts = await this.prisma.kcAttachment.findMany({
+      where: { articleId: id, orgId: ctx.orgId },
+      select: { storageKey: true },
+    });
+    await this.prisma.kcArticle.delete({ where: { id } });
+    for (const a of atts) {
+      try {
+        await this.storage.delete(a.storageKey);
+      } catch {
+        /* Datei evtl. schon weg — Löschen des Eintrags soll nicht scheitern */
+      }
+    }
+    await this.audit.log(ctx, {
+      action: 'article.deleted',
+      entityType: 'article',
+      entityId: id,
+      summary: `${article.knowledgeId} · ${article.title}`,
+    });
+    return { ok: true, deleted: 1 };
+  }
+
+  /** Mehrere Einträge endgültig löschen (Sammelaktion). */
+  async bulkDelete(ctx: KcAuthContext, ids: string[]) {
+    const clean = (ids ?? []).filter((x) => typeof x === 'string' && x.length > 0).slice(0, 500);
+    if (clean.length === 0) throw new BadRequestException('Keine Eintraege ausgewaehlt');
+    // Nur Einträge der eigenen Org berücksichtigen.
+    const owned = await this.prisma.kcArticle.findMany({
+      where: { id: { in: clean }, orgId: ctx.orgId },
+      select: { id: true },
+    });
+    const ownedIds = owned.map((o) => o.id);
+    if (ownedIds.length === 0) return { deleted: 0 };
+    const atts = await this.prisma.kcAttachment.findMany({
+      where: { articleId: { in: ownedIds }, orgId: ctx.orgId },
+      select: { storageKey: true },
+    });
+    const res = await this.prisma.kcArticle.deleteMany({ where: { id: { in: ownedIds }, orgId: ctx.orgId } });
+    for (const a of atts) {
+      try {
+        await this.storage.delete(a.storageKey);
+      } catch {
+        /* siehe delete() */
+      }
+    }
+    await this.audit.log(ctx, {
+      action: 'article.bulk_deleted',
+      entityType: 'article',
+      summary: `${res.count} Eintraege geloescht`,
+      metadata: { count: res.count },
+    });
+    return { deleted: res.count };
   }
 
   async listVersions(orgId: string, articleId: string) {
