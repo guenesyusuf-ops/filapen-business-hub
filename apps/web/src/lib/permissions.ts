@@ -35,6 +35,11 @@ export const MENU_PERMISSIONS = [
   { key: 'profit-analysis.import',             label: 'Gewinnanalyse: Import', description: 'CSV-Import mit Vorschau.' },
   { key: 'profit-analysis.close-month',        label: 'Gewinnanalyse: Monat abschliessen', description: 'Monat als "abgeschlossen" markieren + Snapshot einfrieren.' },
   { key: 'profit-analysis.view-audit',         label: 'Gewinnanalyse: Audit ansehen', description: 'Aenderungs-Historie einsehen.' },
+  { key: 'knowledge-center', label: 'Knowledge Center', description: 'Zentrale Unternehmenswissensdatenbank: Ordner, Produktakten, Wissenseintraege, Regeln, Dokumente. Markdown-Import/-Export.' },
+  { key: 'knowledge-center.export', label: 'Knowledge Center: Export', description: 'Wissenseintraege/Ordner als Markdown/ZIP exportieren.' },
+  { key: 'knowledge-center.import', label: 'Knowledge Center: Import', description: 'Markdown-Dateien/ZIP importieren.' },
+  { key: 'knowledge-center.manage-bots', label: 'Knowledge Center: Bot-Zugaenge', description: 'API-Zugaenge fuer KI-Assistenten (Grokbot/CS-Bot) verwalten.' },
+  { key: 'knowledge-center.view-audit', label: 'Knowledge Center: Audit ansehen', description: 'Aenderungs-Historie einsehen.' },
 ] as const;
 
 export type MenuPermissionKey = (typeof MENU_PERMISSIONS)[number]['key'];
@@ -64,6 +69,7 @@ export function pathToPermission(pathname: string): MenuPermissionKey | null {
   if (pathname.startsWith('/send')) return 'send';
   if (pathname.startsWith('/passwords')) return 'passwords';
   if (pathname.startsWith('/profit-analysis')) return 'profit-analysis';
+  if (pathname.startsWith('/knowledge-center')) return 'knowledge-center';
   return null;
 }
 

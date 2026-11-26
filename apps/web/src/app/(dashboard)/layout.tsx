@@ -419,6 +419,20 @@ const NAV_ITEMS: NavItem[] = [
       { labelKey: 'nav.paAudit',        href: '/profit-analysis/audit',          icon: FileText },
     ],
   },
+  {
+    // Knowledge Center — zentrale Unternehmenswissensdatenbank (Markdown-basiert)
+    labelKey: 'nav.knowledgeCenter',
+    href: '/knowledge-center',
+    icon: BookOpen,
+    permissionKey: 'knowledge-center',
+    accent: 'text-accent-work',
+    children: [
+      { labelKey: 'nav.kcOverview', href: '/knowledge-center', icon: BarChart3 },
+      { labelKey: 'nav.kcArticles', href: '/knowledge-center/articles', icon: FileText },
+      { labelKey: 'nav.kcProducts', href: '/knowledge-center/products', icon: Boxes },
+      { labelKey: 'nav.kcAudit', href: '/knowledge-center/audit', icon: Clock },
+    ],
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -460,6 +474,7 @@ const NAV_ITEM_SECTION: Record<string, NavSection> = {
   'nav.screenShare': 'operations',
   'nav.filapenSend': 'operations',
   'nav.passwords': 'operations',
+  'nav.knowledgeCenter': 'operations',
   'nav.settings': 'system',
 };
 function navSectionIndex(labelKey: string): number {
@@ -524,6 +539,9 @@ function Sidebar({ collapsed, user, pendingApprovalCount, toggleSidebar }: { col
     }
     if (pathname.startsWith('/nfc')) {
       initial.add('nav.nfc');
+    }
+    if (pathname.startsWith('/knowledge-center')) {
+      initial.add('nav.knowledgeCenter');
     }
     if (pathname.startsWith('/settings') || pathname.startsWith('/finance/integrations')) {
       initial.add('nav.settings');

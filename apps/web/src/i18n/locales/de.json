@@ -152,7 +152,12 @@
     "dsOverview": "Übersicht",
     "dsOrders": "Bestellungen",
     "dsProducts": "Regeln",
-    "dsAccess": "Zugang"
+    "dsAccess": "Zugang",
+    "knowledgeCenter": "Knowledge Center",
+    "kcOverview": "Übersicht",
+    "kcArticles": "Wissenseinträge",
+    "kcProducts": "Produkte",
+    "kcAudit": "Änderungsverlauf"
   },
   "finance": {
     "grossRevenue": "Bruttoumsatz",

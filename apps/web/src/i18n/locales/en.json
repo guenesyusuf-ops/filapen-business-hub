@@ -152,7 +152,12 @@
     "dsOverview": "Overview",
     "dsOrders": "Orders",
     "dsProducts": "Rules",
-    "dsAccess": "Access"
+    "dsAccess": "Access",
+    "knowledgeCenter": "Knowledge Center",
+    "kcOverview": "Overview",
+    "kcArticles": "Knowledge Entries",
+    "kcProducts": "Products",
+    "kcAudit": "Change History"
   },
   "finance": {
     "grossRevenue": "Gross Revenue",

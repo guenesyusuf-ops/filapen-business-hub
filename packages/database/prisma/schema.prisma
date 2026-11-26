@@ -1046,25 +1046,25 @@ model OrderLineItem {
 }
 
 model Refund {
-  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  orgId           String   @map("org_id") @db.Uuid
-  orderId         String   @map("order_id") @db.Uuid
-  externalId      String   @map("external_id") @db.VarChar(255)
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId           String    @map("org_id") @db.Uuid
+  orderId         String    @map("order_id") @db.Uuid
+  externalId      String    @map("external_id") @db.VarChar(255)
   /// Brutto-Erstattung aus den Erstattungs-Transaktionen (inkl. Steuer).
-  amount          Decimal  @db.Decimal(12, 2)
+  amount          Decimal   @db.Decimal(12, 2)
   /// Netto-Anteil ohne Steuer. Das ist Shopifys Zeile "Verkaufsstornierungen".
-  netAmount       Decimal  @default(0) @map("net_amount") @db.Decimal(12, 2)
+  netAmount       Decimal   @default(0) @map("net_amount") @db.Decimal(12, 2)
   /// Steueranteil der Erstattung. Wird von der Steuerzeile abgezogen.
-  taxAmount       Decimal  @default(0) @map("tax_amount") @db.Decimal(12, 2)
-  reason          String?  @db.VarChar(255)
-  note            String?  @db.Text
-  refundLineItems Json[]   @default([]) @map("refund_line_items")
+  taxAmount       Decimal   @default(0) @map("tax_amount") @db.Decimal(12, 2)
+  reason          String?   @db.VarChar(255)
+  note            String?   @db.Text
+  refundLineItems Json[]    @default([]) @map("refund_line_items")
   /// Shopifys Zeitpunkt der Erstattung. Shopify datiert Erstattungen auf den
   /// Tag der Ausfuehrung, nicht auf den Tag der Bestellung — die Auswertung
   /// richtet sich danach. Bewusst nullable und ohne Standardwert, damit ein
   /// fehlender Wert auffaellt statt still den Einfuegezeitpunkt zu nehmen.
   processedAt     DateTime? @map("processed_at") @db.Timestamptz
-  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
   organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
   order        Order        @relation(fields: [orderId], references: [id], onDelete: Cascade)
@@ -4125,19 +4125,19 @@ enum PaMonthStatus {
 ///   closed — abgeschlossen, nur Admin/Owner koennen wieder oeffnen
 ///   locked — gesperrt, nur Owner kann entsperren (Master-Prompt §42)
 model PaMonth {
-  id         String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  orgId      String        @map("org_id") @db.Uuid
-  year       Int
-  month      Int
-  status     PaMonthStatus @default(open)
-  closedAt   DateTime?     @map("closed_at") @db.Timestamptz
-  closedById String?       @map("closed_by_id") @db.Uuid
-  createdAt  DateTime      @default(now()) @map("created_at") @db.Timestamptz
-  updatedAt  DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+  id                       String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId                    String        @map("org_id") @db.Uuid
+  year                     Int
+  month                    Int
+  status                   PaMonthStatus @default(open)
+  closedAt                 DateTime?     @map("closed_at") @db.Timestamptz
+  closedById               String?       @map("closed_by_id") @db.Uuid
+  createdAt                DateTime      @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt                DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
   /// Wann wurden Recurrence-Entries fuer diesen Monat materialisiert?
   /// NULL = noch nie → beim naechsten listEntries wird nachgezogen.
   /// Datum = schon einmal durchgelaufen; Master's Loeschungen bleiben respektiert.
-  recurrenceMaterializedAt DateTime? @map("recurrence_materialized_at") @db.Timestamptz
+  recurrenceMaterializedAt DateTime?     @map("recurrence_materialized_at") @db.Timestamptz
 
   organization    Organization      @relation(fields: [orgId], references: [id], onDelete: Cascade)
   closedBy        User?             @relation("PaMonthCloser", fields: [closedById], references: [id], onDelete: SetNull)
@@ -4497,25 +4497,25 @@ model PaOverheadEntry {
   /// Wiederkehr-Muster: 'none' = einmalig; 'monthly'/'quarterly'/'yearly' =
   /// wird in zukuenftige Monate automatisch kopiert (bei First-Visit des
   /// Zielmonats — siehe PaMonth.recurrenceMaterializedAt).
-  recurrence     PaOverheadRecurrence @default(none)
+  recurrence         PaOverheadRecurrence @default(none)
   /// Verweis auf den Origin-Entry bei automatischer Kopie. NULL = eigenstaendig.
-  sourceEntryId  String?              @map("source_entry_id") @db.Uuid
-  sourceEntry    PaOverheadEntry?     @relation("PaOverheadEntryRecurrence", fields: [sourceEntryId], references: [id], onDelete: SetNull)
-  materializedCopies PaOverheadEntry[] @relation("PaOverheadEntryRecurrence")
+  sourceEntryId      String?              @map("source_entry_id") @db.Uuid
+  sourceEntry        PaOverheadEntry?     @relation("PaOverheadEntryRecurrence", fields: [sourceEntryId], references: [id], onDelete: SetNull)
+  materializedCopies PaOverheadEntry[]    @relation("PaOverheadEntryRecurrence")
 
   organization Organization        @relation(fields: [orgId], references: [id], onDelete: Cascade)
   month        PaMonth             @relation(fields: [monthId], references: [id], onDelete: Cascade)
   template     PaOverheadTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull)
 
-  @@index([monthId], map: "idx_pa_oe_month")
-  @@index([orgId, monthId], map: "idx_pa_oe_org")
-  @@index([sourceEntryId], map: "idx_pa_oe_source")
   /// Eine Wiederkehr-Kopie pro (Zielmonat, Origin). Verhindert doppelte
   /// Gemeinkosten, wenn zwei parallele Aufrufe denselben Monat materialisieren
   /// — der Check-then-Act in materializeRecurrencesIfNeeded ist ohne diesen
   /// Constraint nicht abgesichert. Als partieller Index ausgefuehrt, damit
   /// normale Eintraege (sourceEntryId IS NULL) unberuehrt bleiben.
   @@unique([monthId, sourceEntryId], map: "uq_pa_oe_month_source")
+  @@index([monthId], map: "idx_pa_oe_month")
+  @@index([orgId, monthId], map: "idx_pa_oe_org")
+  @@index([sourceEntryId], map: "idx_pa_oe_source")
   @@map("pa_overhead_entry")
 }
 
@@ -4709,7 +4709,7 @@ model MaAngle {
   name      String   @db.VarChar(120)
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
 
-  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  organization Organization          @relation(fields: [orgId], references: [id], onDelete: Cascade)
   ads          MaAd[]
   components   MaCreativeComponent[]
   recipes      MaCreativeRecipe[]
@@ -4726,7 +4726,7 @@ model MaOffer {
   name      String   @db.VarChar(120)
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
 
-  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  organization Organization       @relation(fields: [orgId], references: [id], onDelete: Cascade)
   ads          MaAd[]
   recipes      MaCreativeRecipe[]
   ideas        MaIdea[]
@@ -4759,14 +4759,14 @@ model MaAd {
   createdAt          DateTime     @default(now()) @map("created_at") @db.Timestamptz
   updatedAt          DateTime     @updatedAt @map("updated_at") @db.Timestamptz
 
-  organization Organization      @relation(fields: [orgId], references: [id], onDelete: Cascade)
-  product      Product?          @relation(fields: [productId], references: [id], onDelete: SetNull)
-  productGroup MaProductGroup?   @relation(fields: [productGroupId], references: [id], onDelete: SetNull)
-  angle        MaAngle?          @relation(fields: [angleId], references: [id], onDelete: SetNull)
-  offer        MaOffer?          @relation(fields: [offerId], references: [id], onDelete: SetNull)
-  parentAd     MaAd?             @relation("MaAdLineage", fields: [parentAdId], references: [id], onDelete: SetNull)
-  childAds     MaAd[]            @relation("MaAdLineage")
-  dailyMetrics MaAdDailyMetric[]
+  organization     Organization          @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  product          Product?              @relation(fields: [productId], references: [id], onDelete: SetNull)
+  productGroup     MaProductGroup?       @relation(fields: [productGroupId], references: [id], onDelete: SetNull)
+  angle            MaAngle?              @relation(fields: [angleId], references: [id], onDelete: SetNull)
+  offer            MaOffer?              @relation(fields: [offerId], references: [id], onDelete: SetNull)
+  parentAd         MaAd?                 @relation("MaAdLineage", fields: [parentAdId], references: [id], onDelete: SetNull)
+  childAds         MaAd[]                @relation("MaAdLineage")
+  dailyMetrics     MaAdDailyMetric[]
   adComponents     MaAdComponent[]
   sourceComponents MaCreativeComponent[] @relation("MaComponentSource")
   ideaIterations   MaIdea[]              @relation("MaIdeaBasedOnAd")
@@ -4784,14 +4784,14 @@ model MaAd {
 }
 
 model MaAdDailyMetric {
-  id                      String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  orgId                   String   @map("org_id") @db.Uuid
-  adId                    String   @map("ad_id") @db.Uuid
-  date                    DateTime @db.Date
+  id    String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId String   @map("org_id") @db.Uuid
+  adId  String   @map("ad_id") @db.Uuid
+  date  DateTime @db.Date
 
   // Meta — Delivery
-  spend                   Decimal? @db.Decimal(12, 2)
-  impressions             Int?
+  spend       Decimal? @db.Decimal(12, 2)
+  impressions Int?
 
   // Meta — Attention / Retention (Raten als Prozent 0–100; absolute View-Zahlen bevorzugt)
   hookRate                Decimal? @map("hook_rate") @db.Decimal(8, 4)
@@ -4806,18 +4806,18 @@ model MaAdDailyMetric {
   averageWatchTimeSeconds Decimal? @map("average_watch_time_seconds") @db.Decimal(10, 3)
 
   // Meta — Traffic
-  cpcAll                  Decimal? @map("cpc_all") @db.Decimal(12, 4)
-  ctrAll                  Decimal? @map("ctr_all") @db.Decimal(8, 4)
-  outboundCtr             Decimal? @map("outbound_ctr") @db.Decimal(8, 4)
+  cpcAll      Decimal? @map("cpc_all") @db.Decimal(12, 4)
+  ctrAll      Decimal? @map("ctr_all") @db.Decimal(8, 4)
+  outboundCtr Decimal? @map("outbound_ctr") @db.Decimal(8, 4)
 
   // Hyros (führende Conversion-/Revenue-Werte; Hyros ROAS ist der primäre ROAS)
-  totalSales              Int?     @map("total_sales")
-  uniqueSales             Int?     @map("unique_sales")
-  hyrosRoas               Decimal? @map("hyros_roas") @db.Decimal(10, 4)
-  revenue                 Decimal? @db.Decimal(12, 2)
+  totalSales  Int?     @map("total_sales")
+  uniqueSales Int?     @map("unique_sales")
+  hyrosRoas   Decimal? @map("hyros_roas") @db.Decimal(10, 4)
+  revenue     Decimal? @db.Decimal(12, 2)
 
-  createdAt               DateTime @default(now()) @map("created_at") @db.Timestamptz
-  updatedAt               DateTime @updatedAt @map("updated_at") @db.Timestamptz
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
 
   organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
   ad           MaAd         @relation(fields: [adId], references: [id], onDelete: Cascade)
@@ -4890,13 +4890,13 @@ model MaProductGroup {
   createdAt DateTime           @default(now()) @map("created_at") @db.Timestamptz
   updatedAt DateTime           @updatedAt @map("updated_at") @db.Timestamptz
 
-  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
-  product      Product?     @relation(fields: [productId], references: [id], onDelete: SetNull)
-  ads          MaAd[]
-  components   MaCreativeComponent[]
-  recipes      MaCreativeRecipe[]
-  ideas        MaIdea[]
-  aiAnalyses   MaAiAnalysis[]
+  organization    Organization          @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  product         Product?              @relation(fields: [productId], references: [id], onDelete: SetNull)
+  ads             MaAd[]
+  components      MaCreativeComponent[]
+  recipes         MaCreativeRecipe[]
+  ideas           MaIdea[]
+  aiAnalyses      MaAiAnalysis[]
   longTermReviews MaLongTermReview[]
 
   @@unique([orgId, name], map: "uq_ma_product_group_org_name")
@@ -4938,31 +4938,31 @@ enum MaRecipeStatus {
 }
 
 model MaCreativeComponent {
-  id                String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  orgId             String          @map("org_id") @db.Uuid
-  productGroupId    String?         @map("product_group_id") @db.Uuid
-  type              MaComponentType
-  code              String          @db.VarChar(20)
-  name              String          @db.VarChar(300)
-  text              String?         @db.Text
-  sourceAdId        String?         @map("source_ad_id") @db.Uuid
-  startTimeSeconds  Int?            @map("start_time_seconds")
-  endTimeSeconds    Int?            @map("end_time_seconds")
-  angleId           String?         @map("angle_id") @db.Uuid
-  awareness         MaAwareness?
-  notes             String?         @db.Text
-  transcript        String?         @db.Text
-  tags              String[]        @default([])
-  active            Boolean         @default(true)
-  createdById       String?         @map("created_by_id") @db.Uuid
-  createdAt         DateTime        @default(now()) @map("created_at") @db.Timestamptz
-  updatedAt         DateTime        @updatedAt @map("updated_at") @db.Timestamptz
+  id               String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId            String          @map("org_id") @db.Uuid
+  productGroupId   String?         @map("product_group_id") @db.Uuid
+  type             MaComponentType
+  code             String          @db.VarChar(20)
+  name             String          @db.VarChar(300)
+  text             String?         @db.Text
+  sourceAdId       String?         @map("source_ad_id") @db.Uuid
+  startTimeSeconds Int?            @map("start_time_seconds")
+  endTimeSeconds   Int?            @map("end_time_seconds")
+  angleId          String?         @map("angle_id") @db.Uuid
+  awareness        MaAwareness?
+  notes            String?         @db.Text
+  transcript       String?         @db.Text
+  tags             String[]        @default([])
+  active           Boolean         @default(true)
+  createdById      String?         @map("created_by_id") @db.Uuid
+  createdAt        DateTime        @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime        @updatedAt @map("updated_at") @db.Timestamptz
 
-  organization Organization        @relation(fields: [orgId], references: [id], onDelete: Cascade)
-  productGroup MaProductGroup?     @relation(fields: [productGroupId], references: [id], onDelete: SetNull)
-  sourceAd     MaAd?               @relation("MaComponentSource", fields: [sourceAdId], references: [id], onDelete: SetNull)
-  angle        MaAngle?            @relation(fields: [angleId], references: [id], onDelete: SetNull)
-  adComponents    MaAdComponent[]
+  organization     Organization        @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  productGroup     MaProductGroup?     @relation(fields: [productGroupId], references: [id], onDelete: SetNull)
+  sourceAd         MaAd?               @relation("MaComponentSource", fields: [sourceAdId], references: [id], onDelete: SetNull)
+  angle            MaAngle?            @relation(fields: [angleId], references: [id], onDelete: SetNull)
+  adComponents     MaAdComponent[]
   recipeComponents MaRecipeComponent[]
   ideaComponents   MaIdeaComponent[]
 
@@ -5070,27 +5070,27 @@ enum MaIdeaStatus {
 }
 
 model MaIdea {
-  id              String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  orgId           String        @map("org_id") @db.Uuid
-  productGroupId  String?       @map("product_group_id") @db.Uuid
-  title           String        @db.VarChar(300)
-  body            String?       @db.Text
-  ideaType        MaIdeaType    @default(new) @map("idea_type")
-  source          MaIdeaSource  @default(manual)
-  status          MaIdeaStatus  @default(draft)
-  angleId         String?       @map("angle_id") @db.Uuid
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId           String       @map("org_id") @db.Uuid
+  productGroupId  String?      @map("product_group_id") @db.Uuid
+  title           String       @db.VarChar(300)
+  body            String?      @db.Text
+  ideaType        MaIdeaType   @default(new) @map("idea_type")
+  source          MaIdeaSource @default(manual)
+  status          MaIdeaStatus @default(draft)
+  angleId         String?      @map("angle_id") @db.Uuid
   awareness       MaAwareness?
-  offerId         String?       @map("offer_id") @db.Uuid
-  basedOnAdId     String?       @map("based_on_ad_id") @db.Uuid
-  recipeId        String?       @map("recipe_id") @db.Uuid
-  opportunityType String?       @map("opportunity_type") @db.VarChar(40)
-  rationale       String?       @db.Text
-  aiModel         String?       @map("ai_model") @db.VarChar(60)
-  aiPrompt        String?       @map("ai_prompt") @db.Text
-  aiMeta          Json?         @map("ai_meta") @db.JsonB
-  createdById     String?       @map("created_by_id") @db.Uuid
-  createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz
-  updatedAt       DateTime      @updatedAt @map("updated_at") @db.Timestamptz
+  offerId         String?      @map("offer_id") @db.Uuid
+  basedOnAdId     String?      @map("based_on_ad_id") @db.Uuid
+  recipeId        String?      @map("recipe_id") @db.Uuid
+  opportunityType String?      @map("opportunity_type") @db.VarChar(40)
+  rationale       String?      @db.Text
+  aiModel         String?      @map("ai_model") @db.VarChar(60)
+  aiPrompt        String?      @map("ai_prompt") @db.Text
+  aiMeta          Json?        @map("ai_meta") @db.JsonB
+  createdById     String?      @map("created_by_id") @db.Uuid
+  createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime     @updatedAt @map("updated_at") @db.Timestamptz
 
   organization Organization      @relation(fields: [orgId], references: [id], onDelete: Cascade)
   productGroup MaProductGroup?   @relation(fields: [productGroupId], references: [id], onDelete: SetNull)
@@ -5160,33 +5160,33 @@ model MaTaskLink {
 // ===========================================================================
 
 model MaAiAnalysis {
-  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  orgId          String   @map("org_id") @db.Uuid
-  scopeType      String   @map("scope_type") @db.VarChar(20)
-  productGroupId String?  @map("product_group_id") @db.Uuid
-  adId           String?  @map("ad_id") @db.Uuid
-  periodFrom     DateTime? @map("period_from") @db.Date
-  periodTo       DateTime? @map("period_to") @db.Date
-  rangeLabel     String?  @map("range_label") @db.VarChar(40)
-  provider       String?  @db.VarChar(20)
-  model          String?  @db.VarChar(60)
-  status         String   @default("ok") @db.VarChar(20)
-  confidence     String?  @db.VarChar(10)
-  facts          Json     @db.JsonB
-  result         Json?    @db.JsonB
-  error          String?  @db.Text
-  reasoningEffort          String? @map("reasoning_effort") @db.VarChar(10)
-  promptVersion            String? @map("prompt_version") @db.VarChar(20)
-  strategyVersion          String? @map("strategy_version") @db.VarChar(20)
-  inputTokens              Int?    @map("input_tokens")
-  outputTokens             Int?    @map("output_tokens")
-  reasoningTokens          Int?    @map("reasoning_tokens")
-  latencyMs                Int?    @map("latency_ms")
-  retryCount               Int?    @map("retry_count")
-  dataConfidence           String? @map("data_confidence") @db.VarChar(10)
-  recommendationConfidence String? @map("recommendation_confidence") @db.VarChar(10)
-  createdById    String?  @map("created_by_id") @db.Uuid
-  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+  id                       String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId                    String    @map("org_id") @db.Uuid
+  scopeType                String    @map("scope_type") @db.VarChar(20)
+  productGroupId           String?   @map("product_group_id") @db.Uuid
+  adId                     String?   @map("ad_id") @db.Uuid
+  periodFrom               DateTime? @map("period_from") @db.Date
+  periodTo                 DateTime? @map("period_to") @db.Date
+  rangeLabel               String?   @map("range_label") @db.VarChar(40)
+  provider                 String?   @db.VarChar(20)
+  model                    String?   @db.VarChar(60)
+  status                   String    @default("ok") @db.VarChar(20)
+  confidence               String?   @db.VarChar(10)
+  facts                    Json      @db.JsonB
+  result                   Json?     @db.JsonB
+  error                    String?   @db.Text
+  reasoningEffort          String?   @map("reasoning_effort") @db.VarChar(10)
+  promptVersion            String?   @map("prompt_version") @db.VarChar(20)
+  strategyVersion          String?   @map("strategy_version") @db.VarChar(20)
+  inputTokens              Int?      @map("input_tokens")
+  outputTokens             Int?      @map("output_tokens")
+  reasoningTokens          Int?      @map("reasoning_tokens")
+  latencyMs                Int?      @map("latency_ms")
+  retryCount               Int?      @map("retry_count")
+  dataConfidence           String?   @map("data_confidence") @db.VarChar(10)
+  recommendationConfidence String?   @map("recommendation_confidence") @db.VarChar(10)
+  createdById              String?   @map("created_by_id") @db.Uuid
+  createdAt                DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
   organization Organization    @relation(fields: [orgId], references: [id], onDelete: Cascade)
   productGroup MaProductGroup? @relation(fields: [productGroupId], references: [id], onDelete: SetNull)
@@ -5205,34 +5205,34 @@ model MaAiAnalysis {
 // getrennt von Tageswerten (ma_ad_daily_metric wird NICHT berührt/erzeugt).
 // ===========================================================================
 model MaLongTermReview {
-  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  orgId          String   @map("org_id") @db.Uuid
-  productGroupId String?  @map("product_group_id") @db.Uuid
-  periodStart    DateTime? @map("period_start") @db.Date
-  periodEnd      DateTime? @map("period_end") @db.Date
-  sourceFilename String?  @map("source_filename") @db.VarChar(300)
-  sourceType     String?  @map("source_type") @db.VarChar(20)
-  provider       String?  @db.VarChar(20)
-  model          String?  @db.VarChar(60)
-  status         String   @default("ok") @db.VarChar(20)
-  confidence     String?  @db.VarChar(10)
-  error          String?  @db.Text
-  facts          Json     @db.JsonB
-  result         Json?    @db.JsonB
-  reasoningEffort          String? @map("reasoning_effort") @db.VarChar(10)
-  promptVersion            String? @map("prompt_version") @db.VarChar(20)
-  strategyVersion          String? @map("strategy_version") @db.VarChar(20)
-  inputTokens              Int?    @map("input_tokens")
-  outputTokens             Int?    @map("output_tokens")
-  reasoningTokens          Int?    @map("reasoning_tokens")
-  latencyMs                Int?    @map("latency_ms")
-  retryCount               Int?    @map("retry_count")
-  adCount        Int?     @map("ad_count")
-  createdById    String?  @map("created_by_id") @db.Uuid
-  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId           String    @map("org_id") @db.Uuid
+  productGroupId  String?   @map("product_group_id") @db.Uuid
+  periodStart     DateTime? @map("period_start") @db.Date
+  periodEnd       DateTime? @map("period_end") @db.Date
+  sourceFilename  String?   @map("source_filename") @db.VarChar(300)
+  sourceType      String?   @map("source_type") @db.VarChar(20)
+  provider        String?   @db.VarChar(20)
+  model           String?   @db.VarChar(60)
+  status          String    @default("ok") @db.VarChar(20)
+  confidence      String?   @db.VarChar(10)
+  error           String?   @db.Text
+  facts           Json      @db.JsonB
+  result          Json?     @db.JsonB
+  reasoningEffort String?   @map("reasoning_effort") @db.VarChar(10)
+  promptVersion   String?   @map("prompt_version") @db.VarChar(20)
+  strategyVersion String?   @map("strategy_version") @db.VarChar(20)
+  inputTokens     Int?      @map("input_tokens")
+  outputTokens    Int?      @map("output_tokens")
+  reasoningTokens Int?      @map("reasoning_tokens")
+  latencyMs       Int?      @map("latency_ms")
+  retryCount      Int?      @map("retry_count")
+  adCount         Int?      @map("ad_count")
+  createdById     String?   @map("created_by_id") @db.Uuid
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
-  organization Organization    @relation(fields: [orgId], references: [id], onDelete: Cascade)
-  productGroup MaProductGroup? @relation(fields: [productGroupId], references: [id], onDelete: SetNull)
+  organization Organization           @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  productGroup MaProductGroup?        @relation(fields: [productGroupId], references: [id], onDelete: SetNull)
   snapshots    MaLongTermAdSnapshot[]
 
   @@index([orgId], map: "idx_ma_ltr_org")
@@ -5241,35 +5241,35 @@ model MaLongTermReview {
 }
 
 model MaLongTermAdSnapshot {
-  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  reviewId         String   @map("review_id") @db.Uuid
-  orgId            String   @map("org_id") @db.Uuid
-  metaAdId         String?  @map("meta_ad_id") @db.VarChar(255)
-  adName           String   @map("ad_name") @db.VarChar(500)
-  matchedAdId      String?  @map("matched_ad_id") @db.Uuid
-  spend            Decimal? @db.Decimal(14, 2)
-  impressions      Int?
-  reach            Int?
-  hookRate         Decimal? @map("hook_rate") @db.Decimal(7, 3)
-  holdRate         Decimal? @map("hold_rate") @db.Decimal(7, 3)
-  purchases        Int?
-  websitePurchases Int?     @map("website_purchases")
-  metaRoas         Decimal? @map("meta_roas") @db.Decimal(10, 3)
-  outboundCtr      Decimal? @map("outbound_ctr") @db.Decimal(7, 3)
-  ctrAll           Decimal? @map("ctr_all") @db.Decimal(7, 3)
-  cpcAll           Decimal? @map("cpc_all") @db.Decimal(10, 3)
-  conversionValue  Decimal? @map("conversion_value") @db.Decimal(14, 2)
-  costPerPurchase  Decimal? @map("cost_per_purchase") @db.Decimal(10, 2)
-  avgWatchTime     Decimal? @map("avg_watch_time") @db.Decimal(10, 3)
-  thruplays        Int?
-  views3s          Int?     @map("views_3s")
-  views25          Int?     @map("views_25")
-  views50          Int?     @map("views_50")
-  views75          Int?     @map("views_75")
-  views95          Int?     @map("views_95")
-  views100         Int?     @map("views_100")
-  videoLengthSeconds Int?   @map("video_length_seconds")
-  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
+  id                 String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  reviewId           String   @map("review_id") @db.Uuid
+  orgId              String   @map("org_id") @db.Uuid
+  metaAdId           String?  @map("meta_ad_id") @db.VarChar(255)
+  adName             String   @map("ad_name") @db.VarChar(500)
+  matchedAdId        String?  @map("matched_ad_id") @db.Uuid
+  spend              Decimal? @db.Decimal(14, 2)
+  impressions        Int?
+  reach              Int?
+  hookRate           Decimal? @map("hook_rate") @db.Decimal(7, 3)
+  holdRate           Decimal? @map("hold_rate") @db.Decimal(7, 3)
+  purchases          Int?
+  websitePurchases   Int?     @map("website_purchases")
+  metaRoas           Decimal? @map("meta_roas") @db.Decimal(10, 3)
+  outboundCtr        Decimal? @map("outbound_ctr") @db.Decimal(7, 3)
+  ctrAll             Decimal? @map("ctr_all") @db.Decimal(7, 3)
+  cpcAll             Decimal? @map("cpc_all") @db.Decimal(10, 3)
+  conversionValue    Decimal? @map("conversion_value") @db.Decimal(14, 2)
+  costPerPurchase    Decimal? @map("cost_per_purchase") @db.Decimal(10, 2)
+  avgWatchTime       Decimal? @map("avg_watch_time") @db.Decimal(10, 3)
+  thruplays          Int?
+  views3s            Int?     @map("views_3s")
+  views25            Int?     @map("views_25")
+  views50            Int?     @map("views_50")
+  views75            Int?     @map("views_75")
+  views95            Int?     @map("views_95")
+  views100           Int?     @map("views_100")
+  videoLengthSeconds Int?     @map("video_length_seconds")
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz
 
   review MaLongTermReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
 
@@ -5323,15 +5323,15 @@ model DsPartner {
 }
 
 model DsSku {
-  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  orgId             String    @map("org_id") @db.Uuid
-  sku               String    @db.VarChar(255)
-  title             String?   @db.VarChar(500)
-  variantExternalId String?   @map("variant_external_id") @db.VarChar(255)
-  partnerId         String?   @map("partner_id") @db.Uuid
-  active            Boolean   @default(true)
-  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
-  updatedAt         DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId             String   @map("org_id") @db.Uuid
+  sku               String   @db.VarChar(255)
+  title             String?  @db.VarChar(500)
+  variantExternalId String?  @map("variant_external_id") @db.VarChar(255)
+  partnerId         String?  @map("partner_id") @db.Uuid
+  active            Boolean  @default(true)
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz
 
   partner DsPartner? @relation(fields: [partnerId], references: [id], onDelete: SetNull)
 
@@ -5431,15 +5431,15 @@ model DsAuditLog {
 
 // Dropshipping Phase 1.5 — Regeln (Einzel-SKU oder Kombination, je Regel ein Modus)
 model DsRule {
-  id        String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  orgId     String      @map("org_id") @db.Uuid
-  name      String      @default("") @db.VarChar(200)
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId     String   @map("org_id") @db.Uuid
+  name      String   @default("") @db.VarChar(200)
   // 'subset' = Bestellung passt, wenn ALLE Produkte aus der SKU-Menge stammen.
   // 'exact'  = Bestellung passt nur bei exakt dieser SKU-Menge.
-  mode      String      @default("subset") @db.VarChar(10)
-  active    Boolean     @default(true)
-  createdAt DateTime    @default(now()) @map("created_at") @db.Timestamptz
-  updatedAt DateTime    @updatedAt @map("updated_at") @db.Timestamptz
+  mode      String   @default("subset") @db.VarChar(10)
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
 
   skus     DsRuleSku[]
   partners DsRulePartner[]
@@ -5500,4 +5500,193 @@ model DsOrderPartner {
   @@index([dsOrderId])
   @@index([partnerId])
   @@map("ds_order_partners")
+}
+
+// ===========================================================================
+// Filapen Knowledge Center (kc_*) — zentrale Unternehmenswissensdatenbank.
+// Bewusst isoliert wie das Dropshipping-Modul: org_id / product_id / author_id
+// sind reine Spalten OHNE Fremdschluessel-Rueckrelationen in organizations /
+// users / products. Dadurch werden keine bestehenden Kern-Tabellen veraendert.
+// Status bewusst schlank: draft -> active -> archived (keine mehrstufige Freigabe).
+// Kanonischer Inhalt = Markdown (KcArticleVersion.contentMarkdown).
+// ===========================================================================
+
+enum KcArticleStatus {
+  draft
+  active
+  archived
+
+  @@map("kc_article_status")
+}
+
+enum KcContentType {
+  article // Allgemeiner Wissensartikel
+  instruction // Arbeitsanweisung
+  rule // Verbindliche Regel (Wenn-dann)
+  guide // Technische Anleitung
+  troubleshooting // Fehlerdiagnose / Problemloesung
+  faq // Haeufig gestellte Frage
+  product_info // Produktinformation
+  replacement // Ersatzprozess
+  discount // Rabattcode-Hinweis
+  answer_example // Antwortbeispiel
+  checklist // Checkliste
+  decision_tree // Entscheidungsbaum
+
+  @@map("kc_content_type")
+}
+
+// Flexible, beliebig tiefe Ordnerstruktur (self-referencing tree).
+model KcCategory {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId         String    @map("org_id") @db.Uuid
+  parentId      String?   @map("parent_id") @db.Uuid
+  name          String    @db.VarChar(255)
+  description   String?   @db.Text
+  icon          String?   @db.VarChar(60)
+  kind          String    @default("folder") @db.VarChar(30) // folder | product | system
+  productId     String?   @map("product_id") @db.Uuid // falls der Ordner ein Produkt repraesentiert
+  sortOrder     Int       @default(0) @map("sort_order")
+  createdById   String?   @map("created_by") @db.Uuid
+  createdByName String?   @map("created_by_name") @db.VarChar(255)
+  archivedAt    DateTime? @map("archived_at") @db.Timestamptz
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  parent   KcCategory?  @relation("KcCategoryTree", fields: [parentId], references: [id], onDelete: Cascade)
+  children KcCategory[] @relation("KcCategoryTree")
+  articles KcArticle[]
+
+  @@index([orgId])
+  @@index([orgId, parentId])
+  @@index([orgId, productId])
+  @@map("kc_categories")
+}
+
+// Produktwissensakte. Verknuepft (ohne FK) die bestehende products.id, ohne den
+// Katalog zu duplizieren. Optionale Stammdaten liegen in metadata (JsonB).
+model KcProduct {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId             String    @map("org_id") @db.Uuid
+  productId         String?   @map("product_id") @db.Uuid // Verweis auf products.id (kein FK)
+  categoryId        String?   @map("category_id") @db.Uuid // der Ordner dieser Produktakte
+  name              String    @db.VarChar(255)
+  sku               String?   @db.VarChar(120)
+  imageUrl          String?   @map("image_url") @db.Text
+  status            String    @default("active") @db.VarChar(20) // active | archived
+  responsibleUserId String?   @map("responsible_user_id") @db.Uuid
+  responsibleName   String?   @map("responsible_name") @db.VarChar(255)
+  lastReviewedAt    DateTime? @map("last_reviewed_at") @db.Timestamptz
+  metadata          Json?     @db.JsonB
+  createdById       String?   @map("created_by") @db.Uuid
+  createdByName     String?   @map("created_by_name") @db.VarChar(255)
+  archivedAt        DateTime? @map("archived_at") @db.Timestamptz
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  articleLinks KcArticleProduct[]
+
+  @@index([orgId])
+  @@index([orgId, productId])
+  @@index([orgId, categoryId])
+  @@map("kc_products")
+}
+
+// Wissenseintrag. Kopf-/Metadaten; der eigentliche (versionierte) Inhalt liegt
+// in KcArticleVersion. currentVersionId zeigt auf die aktuell gueltige Version.
+model KcArticle {
+  id               String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId            String          @map("org_id") @db.Uuid
+  categoryId       String?         @map("category_id") @db.Uuid
+  knowledgeId      String          @map("knowledge_id") @db.VarChar(60) // stabile Wissens-ID, z. B. FP-CS-3D-001
+  title            String          @db.VarChar(500)
+  summary          String?         @db.Text
+  contentType      KcContentType   @default(article) @map("content_type")
+  status           KcArticleStatus @default(draft)
+  language         String          @default("de-DE") @db.VarChar(10)
+  tags             String[]        @default([])
+  source           String?         @db.Text // Informationsquelle
+  authorId         String?         @map("author_id") @db.Uuid
+  authorName       String?         @map("author_name") @db.VarChar(255)
+  ownerId          String?         @map("owner_id") @db.Uuid // Verantwortlicher
+  ownerName        String?         @map("owner_name") @db.VarChar(255)
+  currentVersionId String?         @map("current_version_id") @db.Uuid
+  validFrom        DateTime?       @map("valid_from") @db.Timestamptz
+  validUntil       DateTime?       @map("valid_until") @db.Timestamptz
+  nextReviewAt     DateTime?       @map("next_review_at") @db.Timestamptz
+  sortOrder        Int             @default(0) @map("sort_order")
+  archivedAt       DateTime?       @map("archived_at") @db.Timestamptz
+  createdAt        DateTime        @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime        @updatedAt @map("updated_at") @db.Timestamptz
+
+  category KcCategory?        @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  versions KcArticleVersion[]
+  products KcArticleProduct[]
+
+  @@unique([orgId, knowledgeId], map: "uq_kc_article_org_knowledge")
+  @@index([orgId])
+  @@index([orgId, status])
+  @@index([orgId, categoryId])
+  @@index([orgId, contentType])
+  @@map("kc_articles")
+}
+
+// Unveraenderliche Versions-Snapshots eines Wissenseintrags (Historie).
+model KcArticleVersion {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId           String   @map("org_id") @db.Uuid
+  articleId       String   @map("article_id") @db.Uuid
+  versionNum      Int      @map("version_num")
+  title           String   @db.VarChar(500)
+  contentMarkdown String   @map("content_markdown") @db.Text // kanonischer Inhalt
+  structured      Json?    @db.JsonB // optionale strukturierte Felder (z. B. Wenn-dann-Regel)
+  changeReason    String?  @map("change_reason") @db.Text
+  createdById     String?  @map("created_by") @db.Uuid
+  createdByName   String?  @map("created_by_name") @db.VarChar(255)
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  article KcArticle @relation(fields: [articleId], references: [id], onDelete: Cascade)
+
+  @@unique([articleId, versionNum], map: "uq_kc_article_version")
+  @@index([orgId])
+  @@index([articleId])
+  @@map("kc_article_versions")
+}
+
+// Viele-zu-viele: Wissenseintrag <-> Produktakte (Querverweise ohne Duplizierung).
+model KcArticleProduct {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId     String   @map("org_id") @db.Uuid
+  articleId String   @map("article_id") @db.Uuid
+  productId String   @map("product_id") @db.Uuid // verweist auf kc_products.id
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  article KcArticle @relation(fields: [articleId], references: [id], onDelete: Cascade)
+  product KcProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([articleId, productId], map: "uq_kc_article_product")
+  @@index([orgId])
+  @@index([articleId])
+  @@index([productId])
+  @@map("kc_article_products")
+}
+
+// Aenderungsprotokoll (Audit). Protokolliert Benutzer- UND Bot-Aktionen.
+model KcAuditLog {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId      String   @map("org_id") @db.Uuid
+  actorType  String   @default("user") @map("actor_type") @db.VarChar(20) // user | bot | system
+  actorId    String?  @map("actor_id") @db.Uuid
+  actorName  String?  @map("actor_name") @db.VarChar(255)
+  action     String   @db.VarChar(60) // z. B. article.created, article.updated, category.moved
+  entityType String   @map("entity_type") @db.VarChar(40)
+  entityId   String?  @map("entity_id") @db.Uuid
+  summary    String?  @db.Text
+  metadata   Json?    @db.JsonB
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([orgId])
+  @@index([orgId, entityType, entityId])
+  @@index([orgId, createdAt])
+  @@map("kc_audit_logs")
 }
