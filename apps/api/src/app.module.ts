@@ -32,6 +32,7 @@ import { ProfitAnalysisModule } from './modules/profit-analysis/profit-analysis.
 import { MetaAdsModule } from './modules/meta-ads/meta-ads.module';
 import { DropshippingModule } from './modules/dropshipping/dropshipping.module';
 import { KnowledgeCenterModule } from './modules/knowledge-center/knowledge-center.module';
+import { CustomerServiceModule } from './modules/customer-service/customer-service.module';
 import { HealthController } from './health.controller';
 import { TelemetryModule } from './common/telemetry/telemetry.module';
 
@@ -109,6 +110,7 @@ import { TelemetryModule } from './common/telemetry/telemetry.module';
     MetaAdsModule,
     DropshippingModule,
     KnowledgeCenterModule,
+    CustomerServiceModule,
   ],
   controllers: [HealthController],
   providers: [],

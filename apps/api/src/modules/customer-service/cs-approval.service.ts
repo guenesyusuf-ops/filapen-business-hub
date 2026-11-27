@@ -1,0 +1,229 @@
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { PrismaService } from '../../prisma/prisma.service';
+import { CsAuditService } from './cs-audit.service';
+import { CsBotContext } from './cs-auth';
+import { CsDraftService } from './cs-draft.service';
+
+const DECISIONS = ['approved', 'revision_required', 'escalate_kris', 'escalate_yusuf', 'blocked'];
+const ACTION_INTEGRATION: Record<string, string> = {
+  send_email: 'email',
+  shopify_update: 'shopify',
+  dhl_label: 'dhl',
+  tiktok_update: 'tiktok',
+};
+
+@Injectable()
+export class CsApprovalService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: CsAuditService,
+    private readonly drafts: CsDraftService,
+  ) {}
+
+  /**
+   * Grokbot reicht eine Prüfentscheidung ein. Identität kommt aus dem Token.
+   * SELBSTFREIGABE-SPERRE: der prüfende Bot darf nicht der Ersteller des Entwurfs
+   * sein und muss Rolle "grokbot" haben. Prüfsumme wird serverseitig berechnet.
+   */
+  async submitDecision(
+    bot: CsBotContext,
+    input: { draftId: string; decision: string; correctionNotes?: string; approvedActions?: Array<{ type: string; params?: any }>; reviewedKnowledge?: any },
+  ) {
+    if (bot.role !== 'grokbot') throw new ForbiddenException('Nur Grokbot darf Entwürfe prüfen/freigeben');
+    if (!DECISIONS.includes(input.decision)) throw new BadRequestException('Ungültige Entscheidung');
+
+    const draft = await this.prisma.csDraft.findFirst({ where: { id: input.draftId, orgId: bot.orgId } });
+    if (!draft) throw new NotFoundException('Entwurf nicht gefunden');
+    if (draft.createdByBotId === bot.botId) throw new ForbiddenException('Selbstfreigabe ist nicht erlaubt');
+    if (draft.status !== 'submitted') throw new BadRequestException('Nur der aktuelle eingereichte Entwurf kann geprüft werden');
+
+    if (input.decision !== 'approved' && !input.correctionNotes?.trim()) {
+      throw new BadRequestException('Bei Ablehnung/Eskalation sind Korrekturhinweise erforderlich');
+    }
+
+    // Prüfsumme serverseitig aus den gespeicherten Entwurfsinhalten neu berechnen.
+    const serverChecksum = this.drafts.computeChecksum({
+      subject: draft.subject,
+      body: draft.body,
+      recipients: draft.recipients,
+      attachments: draft.attachments,
+      plannedActions: draft.plannedActions,
+      customerMessageId: draft.customerMessageId,
+    });
+
+    const approval = await this.prisma.$transaction(async (tx) => {
+      // frühere Freigaben dieses Entwurfs-Satzes entwerten
+      await tx.csApproval.updateMany({ where: { orgId: bot.orgId, draftGroupId: draft.draftGroupId, valid: true, usedAt: null }, data: { valid: false, invalidatedReason: 'superseded_by_new_decision' } });
+      const created = await tx.csApproval.create({
+        data: {
+          orgId: bot.orgId,
+          ticketId: draft.ticketId,
+          draftId: draft.id,
+          draftGroupId: draft.draftGroupId,
+          draftVersionNum: draft.versionNum,
+          decision: input.decision,
+          checksum: serverChecksum,
+          customerMessageId: draft.customerMessageId,
+          approvedActions: input.decision === 'approved' ? input.approvedActions ?? [] : undefined,
+          reviewedKnowledge: input.reviewedKnowledge ?? draft.knowledgeRefs ?? undefined,
+          reviewerBotId: bot.botId,
+          reviewerBotRole: bot.role,
+          correctionNotes: input.correctionNotes ?? null,
+          valid: input.decision === 'approved',
+        },
+      });
+      // Entwurf + Ticketstatus anpassen
+      const statusByDecision: Record<string, string> = {
+        approved: 'approved',
+        revision_required: 'revision_required',
+        escalate_kris: 'waiting_for_kris',
+        escalate_yusuf: 'waiting_for_yusuf',
+        blocked: 'blocked',
+      };
+      if (input.decision === 'approved') {
+        await tx.csDraft.update({ where: { id: draft.id }, data: { status: 'approved' } });
+      } else if (input.decision === 'revision_required') {
+        await tx.csDraft.update({ where: { id: draft.id }, data: { status: 'rejected' } });
+      }
+      await tx.csTicket.update({
+        where: { id: draft.ticketId },
+        data: {
+          status: statusByDecision[input.decision],
+          assignee: input.decision === 'escalate_kris' ? 'kris' : input.decision === 'escalate_yusuf' ? 'yusuf' : undefined,
+        },
+      });
+      return created;
+    });
+
+    await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: `approval.${input.decision}`, entityType: 'approval', entityId: approval.id, ticketId: draft.ticketId, summary: `Entwurf v${draft.versionNum} → ${input.decision}`, metadata: { draftId: draft.id, checksum: serverChecksum } });
+    return { id: approval.id, decision: approval.decision, draftId: draft.id, checksum: serverChecksum, valid: approval.valid };
+  }
+
+  /** Geprüft, ob relevante Wissensversionen unverändert sind (read-only auf kc_*). */
+  private async knowledgeUnchanged(orgId: string, refs: any): Promise<boolean> {
+    if (!Array.isArray(refs) || refs.length === 0) return true;
+    for (const r of refs) {
+      if (!r?.knowledgeId || r?.versionNum == null) continue;
+      const art = await this.prisma.kcArticle.findFirst({ where: { orgId, knowledgeId: r.knowledgeId }, select: { id: true, status: true } });
+      if (!art || art.status !== 'active') return false;
+      const max = await this.prisma.kcArticleVersion.aggregate({ where: { articleId: art.id }, _max: { versionNum: true } });
+      if ((max._max.versionNum ?? 0) !== r.versionNum) return false;
+    }
+    return true;
+  }
+
+  /**
+   * SERVERSEITIGE FREIGABEKONTROLLE. Prüft vor jeder externen Aktion 11 Bedingungen,
+   * erzwingt Idempotenz und verhindert doppelte/parallele Ausführung. Lea-only.
+   * In Phase 1A (Einrichtung/Test, keine Integrationen) ist jede Ausführung simuliert.
+   */
+  async requestExecution(
+    bot: CsBotContext,
+    input: { ticketId: string; draftId: string; approvalId?: string; actionType: string; idempotencyKey: string },
+  ) {
+    if (!input.idempotencyKey?.trim()) throw new BadRequestException('idempotencyKey erforderlich');
+    if (!input.actionType?.trim()) throw new BadRequestException('actionType erforderlich');
+
+    // Idempotenz: bereits bekannte Ausführung → gespeichertes Ergebnis zurückgeben (keine Wiederholung).
+    const prior = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, idempotencyKey: input.idempotencyKey } });
+    if (prior) {
+      return { idempotent: true, status: prior.status, simulated: prior.simulated, detail: prior.detail, executionId: prior.id };
+    }
+
+    // Ausführungs-Slot atomar belegen (Schutz gegen parallele Anfragen mit gleichem Key).
+    let execId: string;
+    try {
+      const exec = await this.prisma.csExecution.create({
+        data: { orgId: bot.orgId, ticketId: input.ticketId, approvalId: input.approvalId ?? null, idempotencyKey: input.idempotencyKey, actionType: input.actionType, status: 'pending' },
+      });
+      execId = exec.id;
+    } catch {
+      const now = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, idempotencyKey: input.idempotencyKey } });
+      return { idempotent: true, status: now?.status ?? 'pending', simulated: now?.simulated ?? true, detail: now?.detail ?? null, executionId: now?.id };
+    }
+
+    const block = async (reason: string, checks: any) => {
+      await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'blocked', simulated: true, detail: { reason, checks }, completedAt: new Date() } });
+      await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.blocked', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: reason });
+      return { allowed: false, reason, checks, executionId: execId };
+    };
+
+    const settings = await this.prisma.csSettings.findUnique({ where: { orgId: bot.orgId } });
+    const ticket = await this.prisma.csTicket.findFirst({ where: { id: input.ticketId, orgId: bot.orgId } });
+    const draft = await this.prisma.csDraft.findFirst({ where: { id: input.draftId, orgId: bot.orgId } });
+    const approval = draft
+      ? await this.prisma.csApproval.findFirst({ where: { orgId: bot.orgId, draftId: draft.id, decision: 'approved' }, orderBy: { createdAt: 'desc' } })
+      : null;
+
+    const checks: Record<string, boolean> = {};
+    // Not-Aus zuerst
+    checks.killSwitchOff = !!settings && !settings.killSwitch;
+    if (!checks.killSwitchOff) return block('not_aus_aktiv', checks);
+
+    // 1. Ticket & Entwurf vorhanden und zusammengehörig
+    checks.ticketExists = !!ticket;
+    checks.draftExists = !!draft;
+    checks.ticketDraftMatch = !!draft && draft.ticketId === input.ticketId;
+    if (!checks.ticketExists || !checks.draftExists || !checks.ticketDraftMatch) return block('ticket_draft_mismatch', checks);
+
+    // 4. Authentifizierte, gültige Grokbot-Freigabe (keine Selbstfreigabe)
+    checks.approvalExists = !!approval;
+    checks.approvalValid = !!approval && approval.valid && approval.usedAt === null;
+    checks.reviewerIsGrokbot = !!approval && approval.reviewerBotRole === 'grokbot' && approval.reviewerBotId !== draft!.createdByBotId;
+    if (!checks.approvalExists || !checks.approvalValid || !checks.reviewerIsGrokbot) return block('keine_gueltige_grokbot_freigabe', checks);
+
+    // 3. Entwurfsversion unverändert (freigegebener Entwurf ist noch der aktuelle)
+    checks.draftVersionUnchanged = draft!.status === 'approved' && approval!.draftId === draft!.id;
+    if (!checks.draftVersionUnchanged) return block('entwurf_veraendert', checks);
+
+    // 2. Prüfsumme stimmt (Entwurf jetzt == Freigabe-Prüfsumme)
+    const current = this.drafts.computeChecksum({ subject: draft!.subject, body: draft!.body, recipients: draft!.recipients, attachments: draft!.attachments, plannedActions: draft!.plannedActions, customerMessageId: draft!.customerMessageId });
+    checks.checksumMatches = current === draft!.checksum && current === approval!.checksum;
+    if (!checks.checksumMatches) return block('pruefsumme_abweichung', checks);
+
+    // 5. Keine neue Kundennachricht seit der Freigabe
+    const newerMsg = await this.prisma.csTicketMessage.findFirst({ where: { orgId: bot.orgId, ticketId: input.ticketId, direction: 'inbound', createdAt: { gt: approval!.createdAt } }, select: { id: true } });
+    checks.noNewerCustomerMessage = !newerMsg;
+    if (!checks.noNewerCustomerMessage) return block('neue_kundennachricht', checks);
+
+    // 6. Relevante Wissensversionen unverändert
+    checks.knowledgeUnchanged = await this.knowledgeUnchanged(bot.orgId, approval!.reviewedKnowledge);
+    if (!checks.knowledgeUnchanged) return block('wissen_geaendert', checks);
+
+    // 9. Aktion ausdrücklich freigegeben (nur geprüfte Aktionstypen)
+    const approvedTypes = Array.isArray(approval!.approvedActions) ? (approval!.approvedActions as any[]).map((a) => a?.type) : [];
+    checks.actionApproved = approvedTypes.includes(input.actionType);
+    if (!checks.actionApproved) return block('aktion_nicht_freigegeben', checks);
+
+    // 11. Wartezeit abgelaufen (serverseitig anhand tatsächlichem Eingang)
+    const waitMin = settings?.waitMinutes ?? 60;
+    const refTime = ticket!.firstMessageAt ?? ticket!.createdAt;
+    checks.waitElapsed = Date.now() - new Date(refTime).getTime() >= waitMin * 60 * 1000;
+    if (!checks.waitElapsed) return block('wartezeit_nicht_abgelaufen', checks);
+
+    // 10. Produktivbetrieb aktiv? setup → blockiert. test/production → (simulierte) Ausführung erlaubt.
+    checks.operatingModeAllows = settings?.mode === 'test' || settings?.mode === 'production';
+    if (!checks.operatingModeAllows) return block('einrichtungsmodus_kein_versand', checks);
+
+    // In Phase 1A keine echten Integrationen → immer simuliert (nie echter externer Effekt).
+    const integrationKey = ACTION_INTEGRATION[input.actionType];
+    const integration = integrationKey ? await this.prisma.csIntegration.findFirst({ where: { orgId: bot.orgId, key: integrationKey } }) : null;
+    const realEffect = settings?.mode === 'production' && !!integration && integration.status === 'connected' && (integrationKey !== 'email' || settings?.emailSendEnabled);
+    // Phase 1A: externe Aktionen sind NICHT implementiert → niemals echter Effekt.
+    const simulated = true;
+
+    // 7./8. Freigabe noch gültig und NICHT verwendet → atomar verbrauchen (Compare-and-Set).
+    const consume = await this.prisma.csApproval.updateMany({ where: { id: approval!.id, valid: true, usedAt: null }, data: { usedAt: new Date() } });
+    checks.approvalNotUsed = consume.count === 1;
+    if (!checks.approvalNotUsed) return block('freigabe_bereits_verwendet', checks);
+
+    // Simulierte Ausführung erfolgreich abschließen.
+    await this.prisma.$transaction([
+      this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated, approvalId: approval!.id, detail: { reason: 'simulated', realEffect, checks }, completedAt: new Date() } }),
+      this.prisma.csDraft.update({ where: { id: draft!.id }, data: { status: 'sent' } }),
+      this.prisma.csTicket.update({ where: { id: input.ticketId }, data: { status: 'waiting_for_customer' } }),
+    ]);
+    await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.simulated', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: `${input.actionType} simuliert ausgeführt (Freigabe ${approval!.id})`, metadata: { simulated, realEffect } });
+    return { allowed: true, simulated, executionId: execId, checks };
+  }
+}

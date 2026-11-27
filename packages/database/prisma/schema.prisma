@@ -5794,3 +5794,263 @@ model KcBotCredential {
   @@index([orgId])
   @@map("kc_bot_credentials")
 }
+
+// =====================================================================
+// KI-Kundenservice-Leitstelle (cs_*) — isoliert, keine FK in Kern-Tabellen
+// =====================================================================
+
+model CsSettings {
+  id                       String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId                    String   @unique @map("org_id") @db.Uuid
+  mode                     String   @default("setup") @db.VarChar(20)
+  killSwitch               Boolean  @default(false) @map("kill_switch")
+  emailSendEnabled         Boolean  @default(false) @map("email_send_enabled")
+  waitMinutes              Int      @default(60) @map("wait_minutes")
+  firstReminderHours       Int      @default(48) @map("first_reminder_hours")
+  reminderIntervalsEnabled Boolean  @default(false) @map("reminder_intervals_enabled")
+  config                   Json?    @db.JsonB
+  updatedBy                String?  @map("updated_by") @db.Uuid
+  updatedByName            String?  @map("updated_by_name") @db.VarChar(255)
+  createdAt                DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt                DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@map("cs_settings")
+}
+
+model CsBotCredential {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId         String    @map("org_id") @db.Uuid
+  name          String    @db.VarChar(255)
+  botRole       String    @default("other") @map("bot_role") @db.VarChar(20)
+  tokenHash     String    @unique @map("token_hash") @db.VarChar(128)
+  tokenPrefix   String    @map("token_prefix") @db.VarChar(16)
+  scopes        String[]  @default([])
+  active        Boolean   @default(true)
+  expiresAt     DateTime? @map("expires_at") @db.Timestamptz
+  lastUsedAt    DateTime? @map("last_used_at") @db.Timestamptz
+  requestCount  Int       @default(0) @map("request_count")
+  lastError     String?   @map("last_error") @db.VarChar(500)
+  lastErrorAt   DateTime? @map("last_error_at") @db.Timestamptz
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz
+  createdById   String?   @map("created_by") @db.Uuid
+  createdByName String?   @map("created_by_name") @db.VarChar(255)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@index([orgId])
+  @@map("cs_bot_credentials")
+}
+
+model CsTicket {
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId           String    @map("org_id") @db.Uuid
+  ticketNo        String    @map("ticket_no") @db.VarChar(30)
+  channel         String?   @db.VarChar(40)
+  customerName    String?   @map("customer_name") @db.VarChar(255)
+  customerEmail   String?   @map("customer_email") @db.VarChar(320)
+  customerContact Json?     @map("customer_contact") @db.JsonB
+  orderNumber     String?   @map("order_number") @db.VarChar(120)
+  product         String?   @db.VarChar(255)
+  subject         String?   @db.VarChar(500)
+  status          String    @default("new") @db.VarChar(30)
+  priority        String    @default("normal") @db.VarChar(20)
+  assignee        String?   @db.VarChar(30)
+  externalThreadId String?  @map("external_thread_id") @db.VarChar(255)
+  dedupKey        String?   @map("dedup_key") @db.VarChar(400)
+  simulated       Boolean   @default(true)
+  firstMessageAt  DateTime? @map("first_message_at") @db.Timestamptz
+  resolvedAt      DateTime? @map("resolved_at") @db.Timestamptz
+  metadata        Json?     @db.JsonB
+  createdByName   String?   @map("created_by_name") @db.VarChar(255)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  messages      CsTicketMessage[]
+  drafts        CsDraft[]
+  approvals     CsApproval[]
+  staffRequests CsStaffRequest[]
+  followups     CsFollowup[]
+
+  @@unique([orgId, ticketNo], map: "uq_cs_ticket_no")
+  @@index([orgId, status])
+  @@map("cs_tickets")
+}
+
+model CsTicketMessage {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId             String    @map("org_id") @db.Uuid
+  ticketId          String    @map("ticket_id") @db.Uuid
+  direction         String    @default("inbound") @db.VarChar(20)
+  author            String    @default("customer") @db.VarChar(30)
+  externalMessageId String?   @map("external_message_id") @db.VarChar(255)
+  subject           String?   @db.VarChar(500)
+  body              String?   @db.Text
+  attachments       Json?     @db.JsonB
+  receivedAt        DateTime? @map("received_at") @db.Timestamptz
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  ticket CsTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, ticketId])
+  @@map("cs_ticket_messages")
+}
+
+model CsDraft {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId             String   @map("org_id") @db.Uuid
+  ticketId          String   @map("ticket_id") @db.Uuid
+  draftGroupId      String   @map("draft_group_id") @db.Uuid
+  versionNum        Int      @default(1) @map("version_num")
+  customerMessageId String?  @map("customer_message_id") @db.VarChar(255)
+  subject           String?  @db.VarChar(500)
+  body              String?  @db.Text
+  recipients        Json?    @db.JsonB
+  attachments       Json?    @db.JsonB
+  plannedActions    Json?    @map("planned_actions") @db.JsonB
+  knowledgeRefs     Json?    @map("knowledge_refs") @db.JsonB
+  kcRelease         Json?    @map("kc_release") @db.JsonB
+  checksum          String   @db.VarChar(64)
+  status            String   @default("submitted") @db.VarChar(20)
+  createdByBotId    String?  @map("created_by_bot_id") @db.Uuid
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  ticket CsTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@unique([draftGroupId, versionNum], map: "uq_cs_draft_version")
+  @@index([orgId, ticketId])
+  @@map("cs_drafts")
+}
+
+model CsApproval {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId             String    @map("org_id") @db.Uuid
+  ticketId          String    @map("ticket_id") @db.Uuid
+  draftId           String    @map("draft_id") @db.Uuid
+  draftGroupId      String    @map("draft_group_id") @db.Uuid
+  draftVersionNum   Int       @map("draft_version_num")
+  decision          String    @db.VarChar(20)
+  checksum          String?   @db.VarChar(64)
+  customerMessageId String?   @map("customer_message_id") @db.VarChar(255)
+  approvedActions   Json?     @map("approved_actions") @db.JsonB
+  reviewedKnowledge Json?     @map("reviewed_knowledge") @db.JsonB
+  reviewerBotId     String?   @map("reviewer_bot_id") @db.Uuid
+  reviewerBotRole   String?   @map("reviewer_bot_role") @db.VarChar(20)
+  correctionNotes   String?   @map("correction_notes") @db.Text
+  valid             Boolean   @default(true)
+  invalidatedReason String?   @map("invalidated_reason") @db.VarChar(120)
+  usedAt            DateTime? @map("used_at") @db.Timestamptz
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  ticket CsTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, ticketId])
+  @@index([draftId])
+  @@map("cs_approvals")
+}
+
+model CsExecution {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId          String    @map("org_id") @db.Uuid
+  ticketId       String?   @map("ticket_id") @db.Uuid
+  approvalId     String?   @map("approval_id") @db.Uuid
+  idempotencyKey String    @map("idempotency_key") @db.VarChar(200)
+  actionType     String    @map("action_type") @db.VarChar(60)
+  status         String    @default("pending") @db.VarChar(20)
+  simulated      Boolean   @default(true)
+  detail         Json?     @db.JsonB
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  completedAt    DateTime? @map("completed_at") @db.Timestamptz
+
+  @@unique([orgId, idempotencyKey], map: "uq_cs_exec_idem")
+  @@map("cs_executions")
+}
+
+model CsStaffRequest {
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId           String    @map("org_id") @db.Uuid
+  ticketId        String    @map("ticket_id") @db.Uuid
+  assignee        String    @db.VarChar(30)
+  reason          String?   @db.VarChar(255)
+  summary         String?   @db.Text
+  customerHistory String?   @map("customer_history") @db.Text
+  question        String?   @db.Text
+  urgency         String    @default("normal") @db.VarChar(20)
+  status          String    @default("open") @db.VarChar(20)
+  answer          String?   @db.Text
+  answeredBy      String?   @map("answered_by") @db.VarChar(255)
+  answeredAt      DateTime? @map("answered_at") @db.Timestamptz
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  ticket CsTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, status])
+  @@map("cs_staff_requests")
+}
+
+model CsFollowup {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId          String    @map("org_id") @db.Uuid
+  ticketId       String?   @map("ticket_id") @db.Uuid
+  staffRequestId String?   @map("staff_request_id") @db.Uuid
+  kind           String    @default("staff_reminder") @db.VarChar(40)
+  dueAt          DateTime  @map("due_at") @db.Timestamptz
+  sentAt         DateTime? @map("sent_at") @db.Timestamptz
+  status         String    @default("pending") @db.VarChar(20)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  ticket CsTicket? @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, status, dueAt])
+  @@map("cs_followups")
+}
+
+model CsDailyReport {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId          String   @map("org_id") @db.Uuid
+  reportDate     DateTime @map("report_date") @db.Date
+  content        Json?    @db.JsonB
+  markdown       String?  @db.Text
+  recipients     Json?    @db.JsonB
+  emailSent      Boolean  @default(false) @map("email_sent")
+  createdByBotId String?  @map("created_by_bot_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@unique([orgId, reportDate], map: "uq_cs_report_date")
+  @@map("cs_daily_reports")
+}
+
+model CsIntegration {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId         String    @map("org_id") @db.Uuid
+  key           String    @db.VarChar(40)
+  status        String    @default("not_connected") @db.VarChar(20)
+  permissions   Json?     @db.JsonB
+  lastSuccessAt DateTime? @map("last_success_at") @db.Timestamptz
+  lastError     String?   @map("last_error") @db.VarChar(500)
+  lastErrorAt   DateTime? @map("last_error_at") @db.Timestamptz
+  updatedAt     DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  @@unique([orgId, key], map: "uq_cs_integration_key")
+  @@map("cs_integrations")
+}
+
+model CsAuditLog {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId      String   @map("org_id") @db.Uuid
+  actorType  String   @default("user") @map("actor_type") @db.VarChar(20)
+  actorId    String?  @map("actor_id") @db.Uuid
+  actorName  String?  @map("actor_name") @db.VarChar(255)
+  action     String   @db.VarChar(80)
+  entityType String?  @map("entity_type") @db.VarChar(40)
+  entityId   String?  @map("entity_id") @db.Uuid
+  ticketId   String?  @map("ticket_id") @db.Uuid
+  summary    String?  @db.Text
+  metadata   Json?    @db.JsonB
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([orgId, createdAt])
+  @@index([orgId, ticketId])
+  @@map("cs_audit_logs")
+}

@@ -1,0 +1,77 @@
+import { Body, Controller, Get, Headers, Param, Post, Query } from '@nestjs/common';
+import { CsBotAuthService } from './cs-auth';
+import { CsDraftService } from './cs-draft.service';
+import { CsApprovalService } from './cs-approval.service';
+import { CsTicketService } from './cs-ticket.service';
+import { CsReportService } from './cs-report.service';
+
+/**
+ * Grokbot (unabhängige Qualitätskontrolle + Berichte). Rolle "grokbot".
+ * Darf Entwürfe abrufen, Prüfentscheidungen/Freigaben einreichen und Berichte
+ * erstellen — darf aber NIEMALS Kunden-E-Mails versenden (kein action:request,
+ * die Lea-Execute-Route lehnt Rolle grokbot ab).
+ */
+@Controller('customer-service/grokbot')
+export class CsGrokbotController {
+  constructor(
+    private readonly botAuth: CsBotAuthService,
+    private readonly drafts: CsDraftService,
+    private readonly approvals: CsApprovalService,
+    private readonly tickets: CsTicketService,
+    private readonly reports: CsReportService,
+  ) {}
+
+  private async ctx(authHeader: string) {
+    const c = await this.botAuth.extractContext(authHeader);
+    this.botAuth.assertRole(c, 'grokbot');
+    return c;
+  }
+
+  @Get()
+  async ping(@Headers('authorization') a: string) {
+    const c = await this.ctx(a);
+    return { ok: true, bot: { name: c.name, role: c.role, scopes: c.scopes } };
+  }
+
+  @Get('drafts')
+  async listDrafts(@Headers('authorization') a: string, @Query('ticketId') ticketId?: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'draft:read');
+    return this.drafts.listForReview(c.orgId, { ticketId });
+  }
+
+  @Get('drafts/:id')
+  async getDraft(@Headers('authorization') a: string, @Param('id') id: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'draft:read');
+    return this.drafts.get(c.orgId, id);
+  }
+
+  @Get('tickets/:id')
+  async getTicket(@Headers('authorization') a: string, @Param('id') id: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'draft:read');
+    return this.tickets.get(c.orgId, id);
+  }
+
+  @Post('decisions')
+  async decide(@Headers('authorization') a: string, @Body() body: any) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'approve');
+    return this.approvals.submitDecision(c, body);
+  }
+
+  @Post('reports')
+  async buildReport(@Headers('authorization') a: string, @Body() body: { date?: string }) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'report:write');
+    return this.reports.build(c, body?.date);
+  }
+
+  @Get('reports')
+  async listReports(@Headers('authorization') a: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'report:write');
+    return this.reports.list(c.orgId);
+  }
+}
