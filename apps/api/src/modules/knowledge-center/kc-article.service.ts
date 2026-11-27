@@ -83,6 +83,29 @@ export class KcArticleService {
     return `KC-${Date.now()}`;
   }
 
+  /**
+   * Reserviert n eindeutige Wissens-IDs in einem Rutsch (eine DB-Abfrage statt
+   * count+Suche pro Eintrag). Für Massen-Importe, damit kein Timeout entsteht.
+   */
+  async reserveKnowledgeIds(orgId: string, n: number): Promise<string[]> {
+    if (n <= 0) return [];
+    const existing = await this.prisma.kcArticle.findMany({ where: { orgId }, select: { knowledgeId: true } });
+    const taken = new Set(existing.map((e) => e.knowledgeId));
+    const ids: string[] = [];
+    let num = existing.length + 1;
+    while (ids.length < n && num < existing.length + n + 10000) {
+      const candidate = `KC-${String(num).padStart(4, '0')}`;
+      if (!taken.has(candidate)) {
+        ids.push(candidate);
+        taken.add(candidate);
+      }
+      num++;
+    }
+    // Fallback (sollte nie eintreten): mit Zeitstempel auffuellen.
+    while (ids.length < n) ids.push(`KC-${Date.now()}-${ids.length}`);
+    return ids;
+  }
+
   async list(orgId: string, filter: ListArticlesFilter = {}) {
     const where: Prisma.KcArticleWhereInput = { orgId };
     if (!filter.includeArchived) where.archivedAt = null;

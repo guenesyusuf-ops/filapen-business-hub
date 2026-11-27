@@ -20,6 +20,7 @@ export default function KnowledgeExportImportPage() {
   const [targets, setTargets] = useState<Record<number, string>>({}); // '' = allgemein, sonst Produktname
   const [products, setProducts] = useState<KcProduct[]>([]);
   const [importing, setImporting] = useState(false);
+  const [progress, setProgress] = useState<string | null>(null);
 
   useEffect(() => {
     knowledgeApi.listProducts().then(setProducts).catch(() => undefined);
@@ -62,6 +63,7 @@ export default function KnowledgeExportImportPage() {
     if (!preview) return;
     setImporting(true);
     setError(null);
+    setProgress(null);
     try {
       const entries: ImportCommitEntry[] = preview.map((e, i) => ({
         title: e.title,
@@ -71,13 +73,32 @@ export default function KnowledgeExportImportPage() {
         resolution: resolutions[i] ?? 'skip',
         productName: targets[i] || null,
       }));
-      const r = await knowledgeApi.importCommit(entries);
+
+      // In Häppchen senden, damit grosse Importe (viele Dateien) nicht in einen
+      // Gateway-Timeout laufen ("failed to fetch"). Jeder Batch ist ein eigener Request.
+      const CHUNK = 20;
+      let created = 0;
+      let skipped = 0;
+      let products = 0;
+      for (let i = 0; i < entries.length; i += CHUNK) {
+        const batch = entries.slice(i, i + CHUNK);
+        setProgress(`Importiere ${Math.min(i + batch.length, entries.length)} / ${entries.length} …`);
+        const r = await knowledgeApi.importCommit(batch);
+        created += r.created;
+        skipped += r.skipped;
+        products += r.products ?? 0;
+      }
+      setProgress(null);
       setInfo(
-        `${r.created} Einträge als Entwurf importiert, ${r.skipped} übersprungen${r.products ? `, ${r.products} Produkt(e) angelegt` : ''}.`,
+        `${created} Einträge als Entwurf importiert, ${skipped} übersprungen${products ? `, ${products} Produkt(e) angelegt` : ''}.`,
       );
       setPreview(null);
     } catch (e: any) {
-      setError(e.message ?? 'Import fehlgeschlagen');
+      setError(
+        (e.message ?? 'Import fehlgeschlagen') +
+          ' — bereits importierte Häppchen bleiben erhalten; du kannst den Rest erneut importieren (bestehende Einträge werden nicht doppelt angelegt).',
+      );
+      setProgress(null);
     } finally {
       setImporting(false);
     }
@@ -192,11 +213,12 @@ export default function KnowledgeExportImportPage() {
                     </div>
                   ))}
                 </div>
-                <div className="flex gap-2">
+                <div className="flex items-center gap-3">
                   <Button variant="primary" leftIcon={<Download size={16} />} loading={importing} onClick={commit}>
                     Importieren
                   </Button>
-                  <Button variant="ghost" onClick={() => setPreview(null)}>Abbrechen</Button>
+                  <Button variant="ghost" disabled={importing} onClick={() => setPreview(null)}>Abbrechen</Button>
+                  {progress && <span className="text-[13px] text-[var(--text-secondary)]">{progress}</span>}
                 </div>
               </div>
             )}

@@ -95,13 +95,12 @@ export class KcImportService {
     return null;
   }
 
-  /** Eine Markdown-Quelle (Datei oder ZIP-Eintrag) zu einem Vorschau-Eintrag verarbeiten. */
-  private async buildEntry(
-    orgId: string,
-    fileName: string,
-    raw: string,
-    suggestedProductName: string | null,
-  ): Promise<ImportPreviewEntry> {
+  /**
+   * Eine Markdown-Quelle (Datei oder ZIP-Eintrag) zu einem Vorschau-Eintrag
+   * verarbeiten. Ohne DB-Zugriff — die Existenzpruefung erfolgt gesammelt in
+   * preview() (vermeidet N+1-Abfragen bei Massen-Importen).
+   */
+  private buildEntry(fileName: string, raw: string, suggestedProductName: string | null): ImportPreviewEntry {
     const { frontMatter, content } = parseMarkdownFile(raw);
     const fmType = typeof frontMatter.type === 'string' && VALID_TYPES.has(frontMatter.type) ? frontMatter.type : 'article';
     const base = fileName.split('/').pop() || fileName;
@@ -110,21 +109,13 @@ export class KcImportService {
     const tags = Array.isArray(frontMatter.tags) ? frontMatter.tags : [];
     const folder = fileName.split('/').slice(0, -1).join('/');
 
-    let existingId: string | null = null;
-    if (knowledgeId) {
-      const existing = await this.prisma.kcArticle.findFirst({
-        where: { orgId, knowledgeId },
-        select: { id: true },
-      });
-      existingId = existing?.id ?? null;
-    }
     return {
       fileName,
       title,
       knowledgeId,
       contentType: fmType,
-      isNew: !existingId,
-      existingId,
+      isNew: true, // wird in preview() gesammelt korrigiert
+      existingId: null,
       tags,
       content,
       folder,
@@ -178,16 +169,31 @@ export class KcImportService {
         for (const entry of this.extractZip(f.buffer)) {
           if (out.length >= MAX_ENTRIES) break;
           const suggested = this.detectProduct(entry.path, existingProducts);
-          out.push(await this.buildEntry(orgId, entry.path, entry.text, suggested));
+          out.push(this.buildEntry(entry.path, entry.text, suggested));
         }
       } else if (MD_RE.test(name)) {
         if (f.size > MAX_ENTRY_BYTES) continue;
         const suggested = this.detectProduct(name, existingProducts);
-        out.push(await this.buildEntry(orgId, name, f.buffer.toString('utf-8'), suggested));
+        out.push(this.buildEntry(name, f.buffer.toString('utf-8'), suggested));
       }
     }
 
     if (!out.length) throw new BadRequestException('Keine gültigen Markdown-Dateien gefunden (.md/.markdown/.txt oder ZIP mit solchen Dateien).');
+
+    // Existenzpruefung gesammelt: eine Abfrage fuer alle Eintraege mit Front-Matter-ID.
+    const knowledgeIds = [...new Set(out.map((e) => e.knowledgeId).filter((x): x is string => !!x))];
+    if (knowledgeIds.length) {
+      const existing = await this.prisma.kcArticle.findMany({
+        where: { orgId, knowledgeId: { in: knowledgeIds } },
+        select: { id: true, knowledgeId: true },
+      });
+      const byKid = new Map(existing.map((a) => [a.knowledgeId, a.id]));
+      for (const e of out) {
+        const hit = e.knowledgeId ? byKid.get(e.knowledgeId) : undefined;
+        e.existingId = hit ?? null;
+        e.isNew = !hit;
+      }
+    }
     return out;
   }
 
@@ -227,6 +233,12 @@ export class KcImportService {
     let products = 0;
     const productCache = new Map<string, { id: string; categoryId: string | null }>();
 
+    // Zu erstellende Eintraege bestimmen und Wissens-IDs in EINEM Rutsch reservieren
+    // (statt count+Suche pro Eintrag) — verhindert Timeouts bei grossen Importen.
+    const toCreate = entries.filter((e) => e.resolution !== 'skip' && !!e.title?.trim());
+    const reservedIds = await this.articles.reserveKnowledgeIds(ctx.orgId, toCreate.length);
+    let idIdx = 0;
+
     for (const e of entries) {
       if (e.resolution === 'skip' || !e.title?.trim()) {
         skipped++;
@@ -253,6 +265,7 @@ export class KcImportService {
         tags: e.tags ?? [],
         categoryId,
         productIds,
+        knowledgeId: reservedIds[idIdx++],
       });
       created++;
     }
