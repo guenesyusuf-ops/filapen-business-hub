@@ -3,12 +3,13 @@ import type { Response } from 'express';
 import { KcBotAuthService } from './kc-bot-auth.service';
 import { KcBotService } from './kc-bot.service';
 import { KcExportService } from './kc-export.service';
+import { buildBotOpenApi } from './kc-bot-openapi';
 
 /**
- * Externe Bot-API fuer KI-Assistenten (Grokbot/CS-Bot).
+ * Externe Bot-API fuer KI-Assistenten (Grokbot/CS-Bot „Lea").
  * Unter /api/knowledge-center/bot. Eigene Token-Authentifizierung (kein Hub-Login).
  * Liefert ausschliesslich AKTIVES, freigegebenes Wissen. Scopes: 'read' / 'suggest'.
- * Keine echte Bot-Anbindung — nur die abgesicherte Grundlage.
+ * Bots koennen Wissen niemals veroeffentlichen, aendern oder loeschen.
  */
 @Controller('knowledge-center/bot')
 export class KcBotController {
@@ -17,6 +18,25 @@ export class KcBotController {
     private readonly bot: KcBotService,
     private readonly exportSvc: KcExportService,
   ) {}
+
+  /** OpenAPI-3.1-Spezifikation (ohne Token — reine Dokumentation). */
+  @Get('openapi.json')
+  openapi() {
+    return buildBotOpenApi();
+  }
+
+  /** Verbindung & Token pruefen (Basis-Endpunkt). Jeder gueltige Token genuegt. */
+  @Get()
+  async root(@Headers('authorization') authHeader: string) {
+    const ctx = await this.botAuth.extractContext(authHeader);
+    return this.bot.ping(ctx);
+  }
+
+  @Get('ping')
+  async ping(@Headers('authorization') authHeader: string) {
+    const ctx = await this.botAuth.extractContext(authHeader);
+    return this.bot.ping(ctx);
+  }
 
   @Get('release')
   async release(@Headers('authorization') authHeader: string) {
@@ -51,11 +71,23 @@ export class KcBotController {
     @Headers('authorization') authHeader: string,
     @Query('q') q?: string,
     @Query('productId') productId?: string,
+    @Query('categoryId') categoryId?: string,
     @Query('type') type?: string,
+    @Query('since') since?: string,
+    @Query('limit') limit?: string,
+    @Query('offset') offset?: string,
   ) {
     const ctx = await this.botAuth.extractContext(authHeader);
     this.botAuth.assertScope(ctx, 'read');
-    return this.bot.listEntries(ctx.orgId, { q, productId, type });
+    return this.bot.listEntries(ctx.orgId, {
+      q,
+      productId,
+      categoryId,
+      type,
+      since,
+      limit: limit ? parseInt(limit, 10) : undefined,
+      offset: offset ? parseInt(offset, 10) : undefined,
+    });
   }
 
   @Get('entries/:id')
@@ -66,11 +98,20 @@ export class KcBotController {
   }
 
   @Get('search')
-  async search(@Headers('authorization') authHeader: string, @Query('q') q?: string) {
+  async search(
+    @Headers('authorization') authHeader: string,
+    @Query('q') q?: string,
+    @Query('limit') limit?: string,
+    @Query('offset') offset?: string,
+  ) {
     const ctx = await this.botAuth.extractContext(authHeader);
     this.botAuth.assertScope(ctx, 'read');
-    if (!q?.trim()) return [];
-    return this.bot.listEntries(ctx.orgId, { q });
+    if (!q?.trim()) return { items: [], total: 0, limit: 0, offset: 0, hasMore: false };
+    return this.bot.listEntries(ctx.orgId, {
+      q,
+      limit: limit ? parseInt(limit, 10) : undefined,
+      offset: offset ? parseInt(offset, 10) : undefined,
+    });
   }
 
   @Get('export')
@@ -82,6 +123,20 @@ export class KcBotController {
     res.setHeader('Content-Disposition', 'attachment; filename="filapen-knowledge-active.zip"');
     archive.pipe(res);
     await archive.finalize();
+  }
+
+  @Get('suggestions')
+  async ownSuggestions(
+    @Headers('authorization') authHeader: string,
+    @Query('limit') limit?: string,
+    @Query('offset') offset?: string,
+  ) {
+    const ctx = await this.botAuth.extractContext(authHeader);
+    this.botAuth.assertScope(ctx, 'suggest');
+    return this.bot.listOwnSuggestions(ctx, {
+      limit: limit ? parseInt(limit, 10) : undefined,
+      offset: offset ? parseInt(offset, 10) : undefined,
+    });
   }
 
   @Post('suggestions')

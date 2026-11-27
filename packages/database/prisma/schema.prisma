@@ -5777,6 +5777,9 @@ model KcBotCredential {
   active        Boolean   @default(true)
   expiresAt     DateTime? @map("expires_at") @db.Timestamptz
   lastUsedAt    DateTime? @map("last_used_at") @db.Timestamptz
+  requestCount  Int       @default(0) @map("request_count")
+  lastError     String?   @map("last_error") @db.VarChar(500)
+  lastErrorAt   DateTime? @map("last_error_at") @db.Timestamptz
   revokedAt     DateTime? @map("revoked_at") @db.Timestamptz
   createdById   String?   @map("created_by") @db.Uuid
   createdByName String?   @map("created_by_name") @db.VarChar(255)

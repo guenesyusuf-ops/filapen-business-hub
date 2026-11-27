@@ -280,8 +280,12 @@ export interface KcBotCredential {
   tokenPrefix: string;
   scopes: string[];
   active: boolean;
+  status: 'active' | 'revoked' | 'expired';
   expiresAt: string | null;
   lastUsedAt: string | null;
+  requestCount: number;
+  lastError: string | null;
+  lastErrorAt: string | null;
   revokedAt: string | null;
   createdByName: string | null;
   createdAt: string;
@@ -440,6 +444,37 @@ export const knowledgeApi = {
       { method: 'POST', body: JSON.stringify(body) },
     ),
   revokeBotCredential: (id: string) => call(`/bot-credentials/${id}/revoke`, { method: 'POST' }),
+
+  // Bot-API (öffentliche Basis-URL + Dokumentation + Verbindungstest)
+  /** Vollständige Basis-URL, die die Bots verwenden (gleiche Domain wie der Hub). */
+  botApiBaseUrl: () =>
+    (typeof window !== 'undefined' ? window.location.origin : 'https://business.filapen.de') +
+    '/api/knowledge-center/bot',
+  /** OpenAPI-3.1-Spezifikation laden (ohne Token, über den Domain-Proxy). */
+  getBotOpenApi: async () => {
+    const res = await fetch('/api/knowledge-center/bot/openapi.json', { cache: 'no-store' });
+    if (!res.ok) throw new Error(`OpenAPI konnte nicht geladen werden (HTTP ${res.status})`);
+    return res.json();
+  },
+  /**
+   * Verbindungstest. Ohne Token: nur Erreichbarkeit (OpenAPI). Mit Token: /ping
+   * mit genau dem Pfad, den die Bots nutzen. Gibt Status + Dauer zurück.
+   */
+  testBotConnection: async (token?: string): Promise<{ ok: boolean; httpStatus: number; ms: number; body: any }> => {
+    const start = Date.now();
+    const path = token ? '/api/knowledge-center/bot/ping' : '/api/knowledge-center/bot/openapi.json';
+    const res = await fetch(path, {
+      cache: 'no-store',
+      headers: token ? { Authorization: `Bearer ${token.trim()}` } : undefined,
+    });
+    let body: any = null;
+    try {
+      body = await res.json();
+    } catch {
+      /* egal */
+    }
+    return { ok: res.ok, httpStatus: res.status, ms: Date.now() - start, body };
+  },
 
   // Audit
   listAudit: (filter: { entityType?: string; entityId?: string; action?: string } = {}) =>

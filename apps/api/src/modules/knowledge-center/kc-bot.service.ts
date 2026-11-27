@@ -20,18 +20,28 @@ export class KcBotService {
 
   async listCredentials(orgId: string) {
     const rows = await this.prisma.kcBotCredential.findMany({ where: { orgId }, orderBy: { createdAt: 'desc' } });
-    return rows.map((r) => ({
-      id: r.id,
-      name: r.name,
-      tokenPrefix: r.tokenPrefix,
-      scopes: r.scopes,
-      active: r.active && !r.revokedAt,
-      expiresAt: r.expiresAt,
-      lastUsedAt: r.lastUsedAt,
-      revokedAt: r.revokedAt,
-      createdByName: r.createdByName,
-      createdAt: r.createdAt,
-    }));
+    const now = Date.now();
+    return rows.map((r) => {
+      const expired = !!r.expiresAt && r.expiresAt.getTime() < now;
+      const active = r.active && !r.revokedAt && !expired;
+      const status: 'active' | 'revoked' | 'expired' = r.revokedAt || !r.active ? 'revoked' : expired ? 'expired' : 'active';
+      return {
+        id: r.id,
+        name: r.name,
+        tokenPrefix: r.tokenPrefix,
+        scopes: r.scopes,
+        active,
+        status,
+        expiresAt: r.expiresAt,
+        lastUsedAt: r.lastUsedAt,
+        requestCount: r.requestCount,
+        lastError: r.lastError,
+        lastErrorAt: r.lastErrorAt,
+        revokedAt: r.revokedAt,
+        createdByName: r.createdByName,
+        createdAt: r.createdAt,
+      };
+    });
   }
 
   async createCredential(
@@ -100,6 +110,12 @@ export class KcBotService {
     };
   }
 
+  /** Verbindungs-/Token-Check: Bot-Identitaet + Kurzstatus der Wissensbasis. */
+  async ping(ctx: KcBotContext) {
+    const rel = await this.release(ctx.orgId);
+    return { ok: true, bot: { name: ctx.name, scopes: ctx.scopes }, ...rel };
+  }
+
   async release(orgId: string) {
     const [count, last] = await Promise.all([
       this.prisma.kcArticle.count({ where: this.activeWhere(orgId) }),
@@ -124,39 +140,56 @@ export class KcBotService {
     });
   }
 
-  async listEntries(orgId: string, opts: { q?: string; productId?: string; type?: string }) {
+  async listEntries(
+    orgId: string,
+    opts: { q?: string; productId?: string; categoryId?: string; type?: string; since?: string; limit?: number; offset?: number },
+  ) {
     const where: any = this.activeWhere(orgId);
     if (opts.type) where.contentType = opts.type;
+    if (opts.categoryId) where.categoryId = opts.categoryId;
     if (opts.productId) where.products = { some: { productId: opts.productId } };
+    const and: any[] = [];
+    if (opts.since) {
+      const since = new Date(opts.since);
+      if (!isNaN(since.getTime())) and.push({ updatedAt: { gt: since } });
+    }
     if (opts.q?.trim()) {
       const q = opts.q.trim();
-      where.AND = [
-        {
-          OR: [
-            { title: { contains: q, mode: 'insensitive' } },
-            { summary: { contains: q, mode: 'insensitive' } },
-            { knowledgeId: { contains: q, mode: 'insensitive' } },
-            { tags: { has: q } },
-            { versions: { some: { contentMarkdown: { contains: q, mode: 'insensitive' } } } },
-          ],
-        },
-      ];
+      and.push({
+        OR: [
+          { title: { contains: q, mode: 'insensitive' } },
+          { summary: { contains: q, mode: 'insensitive' } },
+          { knowledgeId: { contains: q, mode: 'insensitive' } },
+          { tags: { has: q } },
+          { versions: { some: { contentMarkdown: { contains: q, mode: 'insensitive' } } } },
+        ],
+      });
     }
-    return this.prisma.kcArticle.findMany({
-      where,
-      orderBy: { updatedAt: 'desc' },
-      take: 100,
-      select: {
-        id: true,
-        knowledgeId: true,
-        title: true,
-        summary: true,
-        contentType: true,
-        language: true,
-        tags: true,
-        updatedAt: true,
-      },
-    });
+    if (and.length) where.AND = and;
+
+    const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
+    const offset = Math.max(opts.offset ?? 0, 0);
+    const [total, items] = await Promise.all([
+      this.prisma.kcArticle.count({ where }),
+      this.prisma.kcArticle.findMany({
+        where,
+        orderBy: { updatedAt: 'desc' },
+        skip: offset,
+        take: limit,
+        select: {
+          id: true,
+          knowledgeId: true,
+          title: true,
+          summary: true,
+          contentType: true,
+          language: true,
+          tags: true,
+          categoryId: true,
+          updatedAt: true,
+        },
+      }),
+    ]);
+    return { items, total, limit, offset, hasMore: offset + items.length < total };
   }
 
   async getEntry(orgId: string, id: string) {
@@ -191,16 +224,38 @@ export class KcBotService {
     return { id: product.id, name: product.name, sku: product.sku, articles };
   }
 
-  /** Grokbot kann Vorschlaege einreichen (Scope 'suggest'). Niemals Freigabe. */
+  /**
+   * Grokbot kann Vorschlaege einreichen (Scope 'suggest'). Niemals Freigabe —
+   * der Vorschlag landet immer mit Status 'new' im Lernsystem. Mehrfach
+   * eingereichte, offene Vorschlaege (gleicher Titel) werden erkannt und NICHT
+   * doppelt angelegt; stattdessen wird der bestehende zurueckgegeben.
+   */
   async submitSuggestion(
     bot: KcBotContext,
     input: { title: string; problem?: string; proposedSolution?: string; rationale?: string; productId?: string },
   ) {
     if (!input.title?.trim()) throw new BadRequestException('Titel erforderlich');
+    const title = input.title.trim();
+
+    // Duplikatpruefung: offener Vorschlag (new/reviewing/deferred) desselben Bots mit gleichem Titel.
+    const existing = await this.prisma.kcSuggestion.findFirst({
+      where: {
+        orgId: bot.orgId,
+        actorType: 'bot',
+        createdByName: bot.name,
+        status: { in: ['new', 'reviewing', 'deferred'] },
+        title: { equals: title, mode: 'insensitive' },
+      },
+      select: { id: true, status: true },
+    });
+    if (existing) {
+      return { id: existing.id, status: existing.status, duplicate: true };
+    }
+
     const row = await this.prisma.kcSuggestion.create({
       data: {
         orgId: bot.orgId,
-        title: input.title.trim(),
+        title,
         problem: input.problem ?? null,
         proposedSolution: input.proposedSolution ?? null,
         rationale: input.rationale ?? null,
@@ -222,6 +277,32 @@ export class KcBotService {
         },
       })
       .catch(() => undefined);
-    return { id: row.id, status: row.status };
+    return { id: row.id, status: row.status, duplicate: false };
+  }
+
+  /** Status der vom Bot selbst eingereichten Vorschlaege (Scope 'suggest'). */
+  async listOwnSuggestions(bot: KcBotContext, opts: { limit?: number; offset?: number } = {}) {
+    const where = { orgId: bot.orgId, actorType: 'bot', createdByName: bot.name };
+    const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
+    const offset = Math.max(opts.offset ?? 0, 0);
+    const [total, items] = await Promise.all([
+      this.prisma.kcSuggestion.count({ where }),
+      this.prisma.kcSuggestion.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip: offset,
+        take: limit,
+        select: {
+          id: true,
+          title: true,
+          status: true,
+          productId: true,
+          convertedArticleId: true,
+          createdAt: true,
+          updatedAt: true,
+        },
+      }),
+    ]);
+    return { items, total, limit, offset, hasMore: offset + items.length < total };
   }
 }
