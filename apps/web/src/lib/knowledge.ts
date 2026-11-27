@@ -251,8 +251,17 @@ export interface KcSuggestionReviewTarget {
   changedSinceBase: boolean;
 }
 
+export interface KcSuggestionDuplicate {
+  id: string;
+  knowledgeId: string;
+  title: string;
+  score: number;
+  reasons: string[];
+}
+
 export interface KcSuggestionReview extends KcSuggestion {
   targets: KcSuggestionReviewTarget[];
+  possibleDuplicates?: KcSuggestionDuplicate[];
 }
 
 export interface ApplySuggestionBody {

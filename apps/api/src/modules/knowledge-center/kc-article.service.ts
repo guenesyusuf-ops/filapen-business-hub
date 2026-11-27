@@ -83,6 +83,101 @@ export class KcArticleService {
     return `KC-${Date.now()}`;
   }
 
+  // --- Dubletten-Erkennung ---------------------------------------------------
+  private static readonly STOPWORDS = new Set([
+    'und', 'oder', 'der', 'die', 'das', 'den', 'dem', 'des', 'ein', 'eine', 'einen', 'einem', 'eines',
+    'für', 'von', 'mit', 'bei', 'nach', 'ohne', 'auf', 'aus', 'ist', 'sind', 'wird', 'werden', 'nicht',
+    'auch', 'noch', 'nur', 'bzw', 'sowie', 'zum', 'zur', 'als', 'wenn', 'bei', 'über', 'unter', 'kc',
+    'the', 'and', 'for', 'with', 'von', 'per', 'via', 'bzw.',
+  ]);
+
+  private tokenize(s: string | null | undefined): string[] {
+    return (s ?? '')
+      .toLowerCase()
+      .replace(/[^a-z0-9äöüß\s]/g, ' ')
+      .split(/\s+/)
+      .filter((t) => t.length >= 4 && !KcArticleService.STOPWORDS.has(t));
+  }
+
+  private normTitle(s: string | null | undefined): string {
+    return (s ?? '').toLowerCase().replace(/[^a-z0-9äöüß]/g, '');
+  }
+
+  private jaccard(a: Set<string>, b: Set<string>): number {
+    if (a.size === 0 || b.size === 0) return 0;
+    let inter = 0;
+    for (const t of a) if (b.has(t)) inter++;
+    return inter / (a.size + b.size - inter);
+  }
+
+  /**
+   * Findet inhaltlich ähnliche AKTIVE Einträge zu einem (create-)Vorschlag.
+   * Berücksichtigt Titel, Inhalt (über die Kandidatensuche), Tags, Produkt und
+   * Kategorie. Liefert eine Warnliste — blockiert niemals und ändert nie Wissen.
+   */
+  async findSimilar(
+    orgId: string,
+    input: { title: string; content?: string | null; tags?: string[]; productId?: string | null; categoryId?: string | null },
+    opts: { excludeIds?: string[]; limit?: number; threshold?: number } = {},
+  ) {
+    const threshold = opts.threshold ?? 0.4;
+    const limit = opts.limit ?? 5;
+    const titleTokens = new Set(this.tokenize(input.title));
+    const contentTokens = this.tokenize(input.content).slice(0, 12);
+    const tags = (input.tags ?? []).map((t) => t.toLowerCase());
+    const keyTerms = [...new Set([...titleTokens, ...contentTokens, ...tags])].slice(0, 12);
+    if (keyTerms.length === 0 && !input.productId && !input.categoryId) return [];
+
+    // Kandidaten: aktive Einträge mit Treffer in Titel/Summary/Tags/Inhalt oder gleichem Produkt/Ordner.
+    const or: any[] = [];
+    for (const term of keyTerms) {
+      or.push({ title: { contains: term, mode: 'insensitive' } });
+      or.push({ summary: { contains: term, mode: 'insensitive' } });
+    }
+    if (keyTerms.length) or.push({ tags: { hasSome: keyTerms } });
+    if (titleTokens.size) or.push({ versions: { some: { contentMarkdown: { contains: [...titleTokens][0], mode: 'insensitive' } } } });
+    if (input.productId) or.push({ products: { some: { productId: input.productId } } });
+    if (input.categoryId) or.push({ categoryId: input.categoryId });
+    if (or.length === 0) return [];
+
+    const where: Prisma.KcArticleWhereInput = {
+      orgId,
+      status: 'active',
+      archivedAt: null,
+      OR: or,
+    };
+    if (opts.excludeIds?.length) where.id = { notIn: opts.excludeIds };
+
+    const candidates = await this.prisma.kcArticle.findMany({
+      where,
+      take: 60,
+      select: { id: true, knowledgeId: true, title: true, summary: true, tags: true, categoryId: true },
+    });
+
+    const normInput = this.normTitle(input.title);
+    const scored = candidates.map((c) => {
+      const ct = new Set(this.tokenize(c.title));
+      const titleScore = this.jaccard(titleTokens, ct);
+      const summaryScore = this.jaccard(titleTokens, new Set(this.tokenize(c.summary)));
+      const ctags = (c.tags ?? []).map((t) => t.toLowerCase());
+      const tagOverlap = tags.length && ctags.length ? ctags.filter((t) => tags.includes(t)).length / Math.max(tags.length, 1) : 0;
+      const sameCat = input.categoryId && c.categoryId === input.categoryId ? 1 : 0;
+      const identical = this.normTitle(c.title) === normInput && normInput.length > 0;
+      const score = Math.min(1, titleScore * 0.6 + summaryScore * 0.2 + tagOverlap * 0.15 + sameCat * 0.1 + (identical ? 0.5 : 0));
+      const reasons: string[] = [];
+      if (identical) reasons.push('fast identischer Titel');
+      else if (titleScore >= 0.3) reasons.push('ähnlicher Titel');
+      if (tagOverlap > 0) reasons.push('gemeinsame Tags');
+      if (sameCat) reasons.push('gleicher Ordner');
+      return { id: c.id, knowledgeId: c.knowledgeId, title: c.title, score: Math.round(score * 100) / 100, identical, reasons };
+    });
+
+    return scored
+      .filter((s) => s.identical || s.score >= threshold)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
+  }
+
   /**
    * Reserviert n eindeutige Wissens-IDs in einem Rutsch (eine DB-Abfrage statt
    * count+Suche pro Eintrag). Für Massen-Importe, damit kein Timeout entsteht.

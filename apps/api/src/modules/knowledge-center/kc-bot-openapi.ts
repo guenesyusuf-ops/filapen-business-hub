@@ -8,7 +8,7 @@ export function buildBotOpenApi(baseUrl = 'https://business.filapen.de/api/knowl
     openapi: '3.1.0',
     info: {
       title: 'Filapen Knowledge Center — Bot API',
-      version: '1.1.0',
+      version: '1.2.0',
       description:
         'Nur-Lese-Zugriff auf freigegebenes (aktives) Unternehmenswissen für KI-Assistenten ' +
         '(z. B. Grokbot, Kundenservice-Bot „Lea"). Liefert ausschließlich AKTIVE, gültige ' +
@@ -425,6 +425,24 @@ export function buildBotOpenApi(baseUrl = 'https://business.filapen.de/api/knowl
             status: { type: 'string', enum: ['new', 'reviewing', 'approved', 'rejected', 'deferred', 'converted'] },
             changeType: { type: 'string', enum: ['create', 'update', 'extend', 'archive'] },
             duplicate: { type: 'boolean', description: 'true, wenn ein offener Vorschlag gleichen Titels bereits existierte (kein neuer angelegt).' },
+            possibleDuplicates: {
+              type: 'array',
+              description: 'Nur bei changeType=create: inhaltlich ähnliche AKTIVE Einträge (Warnung, keine Blockade). Prüfe, ob statt eines neuen Eintrags ein update/extend sinnvoll ist.',
+              items: {
+                type: 'object',
+                properties: {
+                  knowledgeId: { type: 'string', example: 'KC-0015' },
+                  title: { type: 'string' },
+                  score: { type: 'number', description: 'Ähnlichkeit 0..1 (höher = ähnlicher).' },
+                },
+              },
+            },
+            recommendation: {
+              type: 'string',
+              nullable: true,
+              enum: ['update', 'extend', null],
+              description: 'Empfehlung bei starker Ähnlichkeit: lieber update/extend auf den ähnlichsten Eintrag statt create. null = kein ähnlicher Eintrag.',
+            },
           },
         },
         SuggestionListItem: {

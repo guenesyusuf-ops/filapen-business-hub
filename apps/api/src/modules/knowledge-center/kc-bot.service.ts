@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { KcAuthContext } from './kc-auth-context';
 import { KcAuditService } from './kc-audit.service';
 import { KcBotAuthService, KcBotContext } from './kc-bot-auth.service';
+import { KcArticleService } from './kc-article.service';
 
 const VALID_SCOPES = new Set(['read', 'suggest']);
 
@@ -12,6 +13,7 @@ export class KcBotService {
     private readonly prisma: PrismaService,
     private readonly audit: KcAuditService,
     private readonly botAuth: KcBotAuthService,
+    private readonly articles: KcArticleService,
   ) {}
 
   // =========================================================================
@@ -286,7 +288,7 @@ export class KcBotService {
       changes = resolved;
     }
 
-    // Duplikatpruefung: offener Vorschlag (new/reviewing/deferred) desselben Bots mit gleichem Titel.
+    // Duplikatpruefung 1: eindeutig identischer OFFENER Vorschlag desselben Bots → nicht doppelt anlegen.
     const existing = await this.prisma.kcSuggestion.findFirst({
       where: {
         orgId: bot.orgId,
@@ -299,6 +301,21 @@ export class KcBotService {
     });
     if (existing) {
       return { id: existing.id, status: existing.status, duplicate: true };
+    }
+
+    // Duplikatpruefung 2 (nur create): inhaltlich ähnliche AKTIVE Einträge → Warnung,
+    // keine Blockade. Empfiehlt ggf. update/extend statt create.
+    let possibleDuplicates: Array<{ knowledgeId: string; title: string; score: number }> = [];
+    let recommendation: 'update' | 'extend' | null = null;
+    if (changeType === 'create') {
+      const similar = await this.articles.findSimilar(bot.orgId, {
+        title,
+        content: [input.problem, input.proposedSolution, input.rationale].filter(Boolean).join('\n\n'),
+        productId: input.productId ?? null,
+      });
+      possibleDuplicates = similar.map((s) => ({ knowledgeId: s.knowledgeId, title: s.title, score: s.score }));
+      const top = similar[0];
+      if (top) recommendation = top.identical || top.score >= 0.6 ? 'update' : 'extend';
     }
 
     const row = await this.prisma.kcSuggestion.create({
@@ -330,7 +347,7 @@ export class KcBotService {
         },
       })
       .catch(() => undefined);
-    return { id: row.id, status: row.status, changeType: row.changeType, duplicate: false };
+    return { id: row.id, status: row.status, changeType: row.changeType, duplicate: false, possibleDuplicates, recommendation };
   }
 
   /** Status der vom Bot selbst eingereichten Vorschlaege (Scope 'suggest'). */

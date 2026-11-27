@@ -158,7 +158,22 @@ export class KcSuggestionService {
         changedSinceBase: currentVersionNum != null && ch.baseVersionNum != null && currentVersionNum !== ch.baseVersionNum,
       });
     }
-    return { ...s, targets };
+
+    // Für create-Vorschläge: inhaltlich ähnliche aktive Einträge (frisch) als Warnung anzeigen.
+    let possibleDuplicates: Array<{ id: string; knowledgeId: string; title: string; score: number; reasons: string[] }> = [];
+    if (this.norm(s.changeType) === 'create') {
+      const similar = await this.articles.findSimilar(
+        orgId,
+        {
+          title: s.title,
+          content: [s.problem, s.proposedSolution, s.rationale].filter(Boolean).join('\n\n'),
+          productId: s.productId,
+        },
+        { excludeIds: s.convertedArticleId ? [s.convertedArticleId] : [] },
+      );
+      possibleDuplicates = similar.map((x) => ({ id: x.id, knowledgeId: x.knowledgeId, title: x.title, score: x.score, reasons: x.reasons }));
+    }
+    return { ...s, targets, possibleDuplicates };
   }
 
   private buildCreateMarkdown(s: any): string {

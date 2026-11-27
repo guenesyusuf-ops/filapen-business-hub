@@ -151,6 +151,33 @@ export function SuggestionReview({
 
   return (
     <div className="flex flex-col gap-4 mt-3 border-t border-[var(--border-color)] pt-4">
+      {/* Mögliche Dubletten (nur create) */}
+      {changeType === 'create' && (review?.possibleDuplicates?.length ?? 0) > 0 && (
+        <div className="rounded-xl border border-[rgb(var(--color-warning))]/40 bg-[rgb(var(--color-warning))]/10 px-3 py-2.5 flex flex-col gap-1.5">
+          <span className="text-[13px] font-semibold text-[rgb(var(--color-warning))] inline-flex items-center gap-1">
+            <AlertTriangle size={14} /> Mögliche Dubletten gefunden
+          </span>
+          <p className="text-[12px] text-[var(--text-secondary)]">
+            Es gibt ähnliche aktive Einträge. Prüfe, ob statt eines neuen Eintrags eine Aktualisierung (update) oder Ergänzung (extend) eines bestehenden sinnvoller ist.
+          </p>
+          <div className="flex flex-col gap-1 mt-1">
+            {review!.possibleDuplicates!.map((d) => (
+              <a
+                key={d.id}
+                href={`/knowledge-center/articles/${d.id}`}
+                target="_blank"
+                rel="noreferrer"
+                className="text-[13px] text-primary-600 hover:underline inline-flex items-center gap-2"
+              >
+                <code className="font-mono text-[11px] text-[var(--text-tertiary)]">{d.knowledgeId}</code>
+                <span className="truncate">{d.title}</span>
+                <span className="text-[11px] text-[var(--text-tertiary)]">({Math.round(d.score * 100)}% · {d.reasons.join(', ') || 'ähnlich'})</span>
+              </a>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* CREATE */}
       {changeType === 'create' && (
         <div className="flex flex-col gap-3">
