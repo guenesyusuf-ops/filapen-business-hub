@@ -413,10 +413,9 @@ export class KnowledgeCenterController {
     @Param('id') id: string,
     @Body()
     body: {
-      changes?: Array<{ articleId: string; proposedTitle?: string | null; proposedContent?: string | null }>;
+      changes?: Array<{ articleId: string; proposedTitle?: string | null; proposedContent?: string | null; acknowledgedVersion?: number }>;
       categoryId?: string | null;
       contentType?: string;
-      force?: boolean;
     },
   ) {
     const ctx = extractAuthContext(authHeader, this.auth);

@@ -32,10 +32,19 @@ export interface CreateSuggestionInput {
 
 /** Overrides aus der Freigabeoberfläche (bearbeitete Inhalte vor der Freigabe). */
 export interface ApplySuggestionInput {
-  changes?: Array<{ articleId: string; proposedTitle?: string | null; proposedContent?: string | null }>;
+  changes?: Array<{
+    articleId: string;
+    proposedTitle?: string | null;
+    proposedContent?: string | null;
+    /**
+     * Ausdrückliche Bestätigung, dass der Inhalt gegen die AKTUELLE Version
+     * geprüft wurde. Muss der aktuellen Versionsnummer entsprechen, damit ein
+     * zwischenzeitlich geänderter Eintrag überschrieben werden darf.
+     */
+    acknowledgedVersion?: number;
+  }>;
   categoryId?: string | null;
   contentType?: string;
-  force?: boolean; // überschreibt zwischenzeitlich geänderte Einträge bewusst
 }
 
 @Injectable()
@@ -234,22 +243,26 @@ export class KcSuggestionService {
     const changes: ChangeItem[] = Array.isArray(s.changes) ? (s.changes as any) : [];
     if (!changes.length) throw new BadRequestException('Keine Ziel-Einträge im Vorschlag.');
 
-    // Konfliktprüfung (alle Ziele) VOR jeder Änderung.
-    const conflicts: Array<{ knowledgeId: string; base: number; current: number | null }> = [];
+    // Konfliktprüfung (alle Ziele) VOR jeder Änderung. Ein zwischenzeitlich
+    // geänderter Eintrag darf NUR überschrieben werden, wenn der Inhalt
+    // ausdrücklich gegen die AKTUELLE Version bestätigt wurde (acknowledgedVersion).
+    const conflicts: Array<{ knowledgeId: string; base: number; current: number | null; requiresReReview: boolean }> = [];
     const prepared: Array<{ ch: ChangeItem; currentVersionNum: number | null }> = [];
     for (const ch of changes) {
       const art = await this.prisma.kcArticle.findFirst({ where: { id: ch.articleId, orgId: ctx.orgId }, select: { id: true } });
       if (!art) throw new BadRequestException(`Ziel-Eintrag ${ch.knowledgeId} nicht gefunden.`);
       const max = await this.prisma.kcArticleVersion.aggregate({ where: { articleId: ch.articleId }, _max: { versionNum: true } });
       const currentVersionNum = max._max.versionNum ?? null;
-      if (!opts.force && ch.baseVersionNum != null && currentVersionNum !== ch.baseVersionNum) {
-        conflicts.push({ knowledgeId: ch.knowledgeId, base: ch.baseVersionNum, current: currentVersionNum });
+      const changed = ch.baseVersionNum != null && currentVersionNum !== ch.baseVersionNum;
+      const acked = overrideMap.get(ch.articleId)?.acknowledgedVersion;
+      if (changed && acked !== currentVersionNum) {
+        conflicts.push({ knowledgeId: ch.knowledgeId, base: ch.baseVersionNum, current: currentVersionNum, requiresReReview: true });
       }
       prepared.push({ ch, currentVersionNum });
     }
     if (conflicts.length) {
       throw new ConflictException({
-        message: 'Einige Ziel-Einträge wurden seit der Einreichung geändert. Bitte erneut prüfen oder bewusst überschreiben.',
+        message: 'Einige Ziel-Einträge wurden seit der Einreichung geändert. Bitte die aktualisierte Änderungsvorschau erneut prüfen und die aktuelle Version ausdrücklich bestätigen.',
         conflicts,
       });
     }
@@ -268,11 +281,13 @@ export class KcSuggestionService {
         const art = await tx.kcArticle.findFirst({ where: { id: ch.articleId, orgId: ctx.orgId } });
         if (!art) throw new BadRequestException(`Ziel-Eintrag ${ch.knowledgeId} nicht gefunden.`);
 
-        // Konflikt-Recheck innerhalb der Transaktion (Sicherheitsnetz).
+        // Konflikt-Recheck innerhalb der Transaktion (Sicherheitsnetz): überschreiben
+        // nur bei ausdrücklicher Bestätigung der aktuellen Version.
         const maxTx = await tx.kcArticleVersion.aggregate({ where: { articleId: ch.articleId }, _max: { versionNum: true } });
         const curV = maxTx._max.versionNum ?? 0;
-        if (!opts.force && ch.baseVersionNum != null && curV !== ch.baseVersionNum) {
-          throw new ConflictException({ message: `Eintrag ${ch.knowledgeId} wurde zwischenzeitlich geändert.`, conflicts: [{ knowledgeId: ch.knowledgeId, base: ch.baseVersionNum, current: curV }] });
+        const ackedTx = overrideMap.get(ch.articleId)?.acknowledgedVersion;
+        if (ch.baseVersionNum != null && curV !== ch.baseVersionNum && ackedTx !== curV) {
+          throw new ConflictException({ message: `Eintrag ${ch.knowledgeId} wurde zwischenzeitlich geändert. Bitte erneut prüfen und aktuelle Version (v${curV}) bestätigen.`, conflicts: [{ knowledgeId: ch.knowledgeId, base: ch.baseVersionNum, current: curV }] });
         }
 
         if (changeType === 'archive') {

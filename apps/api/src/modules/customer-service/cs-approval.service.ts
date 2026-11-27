@@ -1,4 +1,5 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { createHash } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuditService } from './cs-audit.service';
 import { CsBotContext } from './cs-auth';
@@ -27,9 +28,29 @@ export class CsApprovalService {
    * SELBSTFREIGABE-SPERRE: der prüfende Bot darf nicht der Ersteller des Entwurfs
    * sein und muss Rolle "grokbot" haben. Prüfsumme wird serverseitig berechnet.
    */
+  /** Signatur des aktuellen KC-Wissensstands (max. Änderungszeit + Anzahl aktiver Einträge). */
+  private async kcReleaseSig(orgId: string): Promise<string> {
+    const agg = await this.prisma.kcArticle.aggregate({ where: { orgId, status: 'active', archivedAt: null }, _max: { updatedAt: true }, _count: { _all: true } });
+    return createHash('sha256').update(`${agg._max.updatedAt?.toISOString() ?? 'none'}:${agg._count._all}`).digest('hex');
+  }
+
+  /** Prüft, ob eine Freigabe-Vorbedingung (z. B. erfolgte Eskalation) erfüllt ist. */
+  private async conditionMet(orgId: string, ticketId: string, c: any): Promise<boolean> {
+    if (!c || typeof c !== 'object') return false;
+    if (c.type === 'staff_answered' && c.staffRequestId) {
+      const sr = await this.prisma.csStaffRequest.findFirst({ where: { id: c.staffRequestId, orgId, ticketId }, select: { status: true } });
+      return !!sr && sr.status === 'answered';
+    }
+    if (c.type === 'escalation_completed' && c.assignee) {
+      const sr = await this.prisma.csStaffRequest.findFirst({ where: { orgId, ticketId, assignee: c.assignee, status: 'answered' }, select: { id: true } });
+      return !!sr;
+    }
+    return false; // unbekannte Bedingung → nicht erfüllt (fail-safe)
+  }
+
   async submitDecision(
     bot: CsBotContext,
-    input: { draftId: string; decision: string; correctionNotes?: string; approvedActions?: Array<{ type: string; params?: any }>; reviewedKnowledge?: any },
+    input: { draftId: string; decision: string; correctionNotes?: string; approvedActions?: Array<{ type: string; params?: any }>; reviewedKnowledge?: any; requiredConditions?: any[] },
   ) {
     if (bot.role !== 'grokbot') throw new ForbiddenException('Nur Grokbot darf Entwürfe prüfen/freigeben');
     if (!DECISIONS.includes(input.decision)) throw new BadRequestException('Ungültige Entscheidung');
@@ -53,6 +74,7 @@ export class CsApprovalService {
       customerMessageId: draft.customerMessageId,
     });
 
+    const releaseSig = await this.kcReleaseSig(bot.orgId);
     const approval = await this.prisma.$transaction(async (tx) => {
       // frühere Freigaben dieses Entwurfs-Satzes entwerten
       await tx.csApproval.updateMany({ where: { orgId: bot.orgId, draftGroupId: draft.draftGroupId, valid: true, usedAt: null }, data: { valid: false, invalidatedReason: 'superseded_by_new_decision' } });
@@ -68,6 +90,8 @@ export class CsApprovalService {
           customerMessageId: draft.customerMessageId,
           approvedActions: input.decision === 'approved' ? input.approvedActions ?? [] : undefined,
           reviewedKnowledge: input.reviewedKnowledge ?? draft.knowledgeRefs ?? undefined,
+          kcReleaseSig: input.decision === 'approved' ? releaseSig : null,
+          requiredConditions: input.decision === 'approved' ? input.requiredConditions ?? [] : undefined,
           reviewerBotId: bot.botId,
           reviewerBotRole: bot.role,
           correctionNotes: input.correctionNotes ?? null,
@@ -188,9 +212,23 @@ export class CsApprovalService {
     checks.noNewerCustomerMessage = !newerMsg;
     if (!checks.noNewerCustomerMessage) return block('neue_kundennachricht', checks);
 
-    // 6. Relevante Wissensversionen unverändert
+    // 6. Relevante Wissensversionen unverändert (feingranular)
     checks.knowledgeUnchanged = await this.knowledgeUnchanged(bot.orgId, approval!.reviewedKnowledge);
     if (!checks.knowledgeUnchanged) return block('wissen_geaendert', checks);
+
+    // 6b. Zuverlässige Grobprüfung: KC-Release unverändert — JEDE Release-Änderung
+    // seit der Freigabe erzwingt eine erneute Freigabe (Punkt 5).
+    const curSig = await this.kcReleaseSig(bot.orgId);
+    checks.kcReleaseUnchanged = !!approval!.kcReleaseSig && curSig === approval!.kcReleaseSig;
+    if (!checks.kcReleaseUnchanged) return block('wissen_release_geaendert', checks);
+
+    // 6c. Freigabe-Vorbedingungen erfüllt (z. B. vorgeschriebene interne Eskalation, Punkt 6).
+    const conds = Array.isArray(approval!.requiredConditions) ? (approval!.requiredConditions as any[]) : [];
+    checks.preconditionsMet = true;
+    for (const c of conds) {
+      if (!(await this.conditionMet(bot.orgId, input.ticketId, c))) { checks.preconditionsMet = false; break; }
+    }
+    if (!checks.preconditionsMet) return block('bedingung_nicht_erfuellt', checks);
 
     // 9. Aktion ausdrücklich freigegeben (nur geprüfte Aktionstypen)
     const approvedTypes = Array.isArray(approval!.approvedActions) ? (approval!.approvedActions as any[]).map((a) => a?.type) : [];

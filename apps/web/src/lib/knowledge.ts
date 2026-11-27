@@ -265,10 +265,9 @@ export interface KcSuggestionReview extends KcSuggestion {
 }
 
 export interface ApplySuggestionBody {
-  changes?: Array<{ articleId: string; proposedTitle?: string | null; proposedContent?: string | null }>;
+  changes?: Array<{ articleId: string; proposedTitle?: string | null; proposedContent?: string | null; acknowledgedVersion?: number }>;
   categoryId?: string | null;
   contentType?: string;
-  force?: boolean;
 }
 
 export interface ArticleListFilter {

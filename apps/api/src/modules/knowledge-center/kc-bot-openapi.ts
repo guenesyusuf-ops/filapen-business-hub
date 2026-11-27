@@ -8,7 +8,7 @@ export function buildBotOpenApi(baseUrl = 'https://business.filapen.de/api/knowl
     openapi: '3.1.0',
     info: {
       title: 'Filapen Knowledge Center — Bot API',
-      version: '1.2.0',
+      version: '1.3.0',
       description:
         'Nur-Lese-Zugriff auf freigegebenes (aktives) Unternehmenswissen für KI-Assistenten ' +
         '(z. B. Grokbot, Kundenservice-Bot „Lea"). Liefert ausschließlich AKTIVE, gültige ' +
@@ -91,7 +91,9 @@ export function buildBotOpenApi(baseUrl = 'https://business.filapen.de/api/knowl
             'Listet aktive Wissenseinträge (paginiert). Durchsuchbar nach Titel, Inhalt, Wissens-ID und Tags (q). ' +
             'Filterbar nach Produkt (productId), Kategorie/Ordner (categoryId) und Typ (type). ' +
             'Mit since werden nur seither geänderte Einträge geliefert (Änderungserkennung). ' +
-            'Für Arbeitsanweisungen bzw. Systemregeln: type=instruction bzw. type=rule.',
+            'Für Arbeitsanweisungen bzw. Systemregeln: type=instruction bzw. type=rule. ' +
+            'Deterministische Sortierung (updatedAt desc, id asc) — Offset-Paginierung ist stabil und vollständig. ' +
+            'Jeder Eintrag enthält version (aktive Versionsnummer) und checksum (SHA-256 des Inhalts).',
           parameters: [
             { $ref: '#/components/parameters/Query' },
             { $ref: '#/components/parameters/ProductId' },
@@ -128,8 +130,8 @@ export function buildBotOpenApi(baseUrl = 'https://business.filapen.de/api/knowl
           tags: ['Wissen'],
           operationId: 'getEntry',
           summary: 'Einzelnen Wissenseintrag vollständig abrufen',
-          description: 'Liefert den vollständigen, freigegebenen Eintrag inkl. Markdown-Inhalt und ggf. strukturierter Felder (z. B. Wenn-dann-Regel). 404, wenn nicht aktiv/freigegeben.',
-          parameters: [{ $ref: '#/components/parameters/PathId' }],
+          description: 'Liefert den vollständigen, freigegebenen Eintrag inkl. Markdown-Inhalt, aktiver Versionsnummer, Inhaltsprüfsumme und ggf. strukturierter Felder. Der Pfadparameter akzeptiert die UUID ODER die Wissens-ID (z. B. „KC-0009"). 404, wenn nicht aktiv/freigegeben.',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'UUID oder Wissens-ID (z. B. KC-0009).' }],
           responses: {
             '200': { description: 'OK', content: { 'application/json': { schema: { $ref: '#/components/schemas/EntryDetail' } } } },
             '401': { $ref: '#/components/responses/Unauthorized' },
@@ -338,6 +340,8 @@ export function buildBotOpenApi(baseUrl = 'https://business.filapen.de/api/knowl
             language: { type: 'string', example: 'de-DE' },
             tags: { type: 'array', items: { type: 'string' } },
             categoryId: { type: 'string', format: 'uuid', nullable: true },
+            version: { type: 'integer', nullable: true, description: 'Aktive Versionsnummer des Eintrags.' },
+            checksum: { type: 'string', nullable: true, description: 'SHA-256 des aktuellen Inhalts (zur Änderungserkennung).' },
             updatedAt: { type: 'string', format: 'date-time' },
           },
         },

@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { createHash } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { KcAuthContext } from './kc-auth-context';
 import { KcAuditService } from './kc-audit.service';
@@ -6,6 +7,8 @@ import { KcBotAuthService, KcBotContext } from './kc-bot-auth.service';
 import { KcArticleService } from './kc-article.service';
 
 const VALID_SCOPES = new Set(['read', 'suggest']);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const contentChecksum = (s: string | null | undefined) => createHash('sha256').update((s ?? '').replace(/\r\n/g, '\n'), 'utf8').digest('hex');
 
 @Injectable()
 export class KcBotService {
@@ -171,11 +174,13 @@ export class KcBotService {
 
     const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
     const offset = Math.max(opts.offset ?? 0, 0);
-    const [total, items] = await Promise.all([
+    const [total, rows] = await Promise.all([
       this.prisma.kcArticle.count({ where }),
       this.prisma.kcArticle.findMany({
         where,
-        orderBy: { updatedAt: 'desc' },
+        // Deterministische Sortierung mit eindeutigem Tie-Breaker (id) — sonst
+        // verliert die Offset-Paginierung bei gleichen updatedAt-Werten Zeilen.
+        orderBy: [{ updatedAt: 'desc' }, { id: 'asc' }],
         skip: offset,
         take: limit,
         select: {
@@ -188,14 +193,31 @@ export class KcBotService {
           tags: true,
           categoryId: true,
           updatedAt: true,
+          currentVersionId: true,
         },
       }),
     ]);
+    // Aktive Versionsnummer + Inhaltsprüfsumme je Eintrag (eine Sammelabfrage).
+    const versionIds = rows.map((r) => r.currentVersionId).filter((x): x is string => !!x);
+    const versions = versionIds.length
+      ? await this.prisma.kcArticleVersion.findMany({ where: { id: { in: versionIds }, orgId }, select: { id: true, versionNum: true, contentMarkdown: true } })
+      : [];
+    const vmap = new Map(versions.map((v) => [v.id, v]));
+    const items = rows.map((r) => {
+      const v = r.currentVersionId ? vmap.get(r.currentVersionId) : undefined;
+      const { currentVersionId, ...rest } = r;
+      return { ...rest, version: v?.versionNum ?? null, checksum: v ? contentChecksum(v.contentMarkdown) : null };
+    });
     return { items, total, limit, offset, hasMore: offset + items.length < total };
   }
 
-  async getEntry(orgId: string, id: string) {
-    const article = await this.prisma.kcArticle.findFirst({ where: { ...this.activeWhere(orgId), id } });
+  /** Einzelabruf per UUID ODER Wissens-ID (z. B. "KC-0009") — kein 500 bei Nicht-UUID. */
+  async getEntry(orgId: string, idOrKnowledgeId: string) {
+    const key = (idOrKnowledgeId ?? '').trim();
+    const where = UUID_RE.test(key)
+      ? { ...this.activeWhere(orgId), id: key }
+      : { ...this.activeWhere(orgId), knowledgeId: key };
+    const article = await this.prisma.kcArticle.findFirst({ where });
     if (!article) throw new NotFoundException('Eintrag nicht gefunden oder nicht freigegeben');
     const version = article.currentVersionId
       ? await this.prisma.kcArticleVersion.findFirst({ where: { id: article.currentVersionId, orgId } })
@@ -208,21 +230,35 @@ export class KcBotService {
       contentType: article.contentType,
       language: article.language,
       tags: article.tags,
+      version: version?.versionNum ?? null,
+      checksum: version ? contentChecksum(version.contentMarkdown) : null,
       content: version?.contentMarkdown ?? '',
       structured: version?.structured ?? null,
       updatedAt: article.updatedAt,
     };
   }
 
-  async getProduct(orgId: string, id: string) {
-    const product = await this.prisma.kcProduct.findFirst({ where: { id, orgId, status: 'active' } });
+  async getProduct(orgId: string, idOrName: string) {
+    const key = (idOrName ?? '').trim();
+    const product = await this.prisma.kcProduct.findFirst({
+      where: UUID_RE.test(key) ? { id: key, orgId, status: 'active' } : { name: { equals: key, mode: 'insensitive' }, orgId, status: 'active' },
+    });
     if (!product) throw new NotFoundException('Produkt nicht gefunden');
-    const articles = product.categoryId
+    const rows = product.categoryId
       ? await this.prisma.kcArticle.findMany({
           where: { ...this.activeWhere(orgId), categoryId: product.categoryId },
-          select: { id: true, knowledgeId: true, title: true, contentType: true },
+          orderBy: [{ updatedAt: 'desc' }, { id: 'asc' }],
+          select: { id: true, knowledgeId: true, title: true, contentType: true, currentVersionId: true },
         })
       : [];
+    const vids = rows.map((r) => r.currentVersionId).filter((x): x is string => !!x);
+    const versions = vids.length ? await this.prisma.kcArticleVersion.findMany({ where: { id: { in: vids }, orgId }, select: { id: true, versionNum: true, contentMarkdown: true } }) : [];
+    const vmap = new Map(versions.map((v) => [v.id, v]));
+    const articles = rows.map((r) => {
+      const v = r.currentVersionId ? vmap.get(r.currentVersionId) : undefined;
+      const { currentVersionId, ...rest } = r;
+      return { ...rest, version: v?.versionNum ?? null, checksum: v ? contentChecksum(v.contentMarkdown) : null };
+    });
     return { id: product.id, name: product.name, sku: product.sku, articles };
   }
 

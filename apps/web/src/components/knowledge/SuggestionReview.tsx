@@ -113,7 +113,9 @@ export function SuggestionReview({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [suggestion.id]);
 
-  const apply = async (force = false) => {
+  // acknowledge=true: aktuelle Version jedes geänderten Ziels ausdrücklich bestätigen
+  // (nur nach erneuter Prüfung der frischen Vorschau).
+  const apply = async (acknowledge = false) => {
     setApplying(true);
     setConflict(null);
     try {
@@ -122,11 +124,11 @@ export function SuggestionReview({
         body = { changes: [{ articleId: 'new', proposedTitle: edit.title, proposedContent: edit.content }], contentType: edit.contentType };
       } else {
         body = {
-          force,
           changes: (review?.targets ?? []).map((t) => ({
             articleId: t.articleId,
             proposedTitle: edit.perTarget[t.articleId]?.proposedTitle ?? null,
             proposedContent: changeType === 'archive' ? null : edit.perTarget[t.articleId]?.proposedContent ?? null,
+            ...(acknowledge && t.current?.versionNum != null ? { acknowledgedVersion: t.current.versionNum } : {}),
           })),
         };
       }
@@ -134,8 +136,21 @@ export function SuggestionReview({
       onApplied();
     } catch (e: any) {
       const msg = e.message ?? 'Freigabe fehlgeschlagen';
-      if (/geändert|konflikt/i.test(msg)) setConflict(msg);
-      else onError(msg);
+      if (/geändert|konflikt|prüfen/i.test(msg)) {
+        setConflict(msg);
+        // frische Vorschau nachladen, damit der aktuelle Inhalt angezeigt wird (erneuter Vergleich)
+        try {
+          const r = await knowledgeApi.reviewSuggestion(suggestion.id);
+          setReview(r);
+          setEdit((s) => {
+            const perTarget = { ...s.perTarget };
+            for (const t of r.targets) if (!perTarget[t.articleId]) perTarget[t.articleId] = { proposedTitle: t.proposedTitle ?? t.current?.title ?? '', proposedContent: t.proposedContent ?? '' };
+            return { ...s, perTarget };
+          });
+        } catch {
+          /* Vorschau-Reload optional */
+        }
+      } else onError(msg);
     } finally {
       setApplying(false);
     }
@@ -219,9 +234,9 @@ export function SuggestionReview({
         <div className="rounded-lg border border-[rgb(var(--color-warning))]/40 bg-[rgb(var(--color-warning))]/10 px-3 py-2 text-[13px] text-[rgb(var(--color-warning))] flex items-start gap-2">
           <AlertTriangle size={15} className="mt-0.5 shrink-0" />
           <div className="flex flex-col gap-2">
-            <span>{conflict}</span>
+            <span>{conflict} Die Vorschau oben zeigt jetzt den aktuellen Stand — bitte prüfen, ggf. anpassen und dann bestätigen.</span>
             <Button variant="danger" size="sm" loading={applying} onClick={() => apply(true)}>
-              Trotzdem anwenden (neuere Version überschreiben)
+              Aktuelle Version geprüft — jetzt anwenden
             </Button>
           </div>
         </div>
