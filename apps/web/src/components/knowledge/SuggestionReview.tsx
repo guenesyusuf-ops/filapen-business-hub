@@ -84,6 +84,7 @@ export function SuggestionReview({
   const [loading, setLoading] = useState(true);
   const [applying, setApplying] = useState(false);
   const [conflict, setConflict] = useState<string | null>(null);
+  const [applyError, setApplyError] = useState<string | null>(null);
   const [edit, setEdit] = useState<EditState>({ title: suggestion.title, content: '', contentType: 'rule', perTarget: {} });
 
   useEffect(() => {
@@ -118,6 +119,7 @@ export function SuggestionReview({
   const apply = async (acknowledge = false) => {
     setApplying(true);
     setConflict(null);
+    setApplyError(null);
     try {
       let body;
       if (changeType === 'create') {
@@ -150,7 +152,9 @@ export function SuggestionReview({
         } catch {
           /* Vorschau-Reload optional */
         }
-      } else onError(msg);
+      } else {
+        setApplyError(msg);
+      }
     } finally {
       setApplying(false);
     }
@@ -229,6 +233,13 @@ export function SuggestionReview({
             onChange={(v) => setEdit((s) => ({ ...s, perTarget: { ...s.perTarget, [t.articleId]: v } }))}
           />
         ))}
+
+      {applyError && (
+        <div className="rounded-lg border border-[rgb(var(--color-error))]/40 bg-[rgb(var(--color-error))]/10 px-3 py-2 text-[13px] text-[rgb(var(--color-error))] flex items-start gap-2">
+          <AlertTriangle size={15} className="mt-0.5 shrink-0" />
+          <span>{applyError}</span>
+        </div>
+      )}
 
       {conflict && (
         <div className="rounded-lg border border-[rgb(var(--color-warning))]/40 bg-[rgb(var(--color-warning))]/10 px-3 py-2 text-[13px] text-[rgb(var(--color-warning))] flex items-start gap-2">

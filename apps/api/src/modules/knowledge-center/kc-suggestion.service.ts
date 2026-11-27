@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { KcAuthContext } from './kc-auth-context';
 import { KcAuditService } from './kc-audit.service';
@@ -243,26 +243,48 @@ export class KcSuggestionService {
     const changes: ChangeItem[] = Array.isArray(s.changes) ? (s.changes as any) : [];
     if (!changes.length) throw new BadRequestException('Keine Ziel-Einträge im Vorschlag.');
 
-    // Konfliktprüfung (alle Ziele) VOR jeder Änderung. Ein zwischenzeitlich
-    // geänderter Eintrag darf NUR überschrieben werden, wenn der Inhalt
-    // ausdrücklich gegen die AKTUELLE Version bestätigt wurde (acknowledgedVersion).
+    // 1) Alles VOR der Transaktion laden + prüfen (hält die Transaktion schlank → kein
+    //    Timeout bei vielen Einträgen; Inhalte/Konflikte werden hier aufgelöst).
     const conflicts: Array<{ knowledgeId: string; base: number; current: number | null; requiresReReview: boolean }> = [];
-    const prepared: Array<{ ch: ChangeItem; currentVersionNum: number | null }> = [];
-    for (const ch of changes) {
-      const art = await this.prisma.kcArticle.findFirst({ where: { id: ch.articleId, orgId: ctx.orgId }, select: { id: true } });
-      if (!art) throw new BadRequestException(`Ziel-Eintrag ${ch.knowledgeId} nicht gefunden.`);
-      const max = await this.prisma.kcArticleVersion.aggregate({ where: { articleId: ch.articleId }, _max: { versionNum: true } });
-      const currentVersionNum = max._max.versionNum ?? null;
-      const changed = ch.baseVersionNum != null && currentVersionNum !== ch.baseVersionNum;
-      const acked = overrideMap.get(ch.articleId)?.acknowledgedVersion;
-      if (changed && acked !== currentVersionNum) {
-        conflicts.push({ knowledgeId: ch.knowledgeId, base: ch.baseVersionNum, current: currentVersionNum, requiresReReview: true });
-      }
-      prepared.push({ ch, currentVersionNum });
+    const notFound: string[] = [];
+    interface PlanItem {
+      ch: ChangeItem;
+      articleId: string;
+      currentVersionNum: number;
+      oldCurrentVersionId: string | null;
+      needsNewVersion: boolean;
+      newTitle: string;
+      newContent: string;
     }
+    const plan: PlanItem[] = [];
+    for (const ch of changes) {
+      const art = await this.prisma.kcArticle.findFirst({ where: { id: ch.articleId, orgId: ctx.orgId }, select: { id: true, title: true, currentVersionId: true } });
+      if (!art) { notFound.push(ch.knowledgeId); continue; }
+      const max = await this.prisma.kcArticleVersion.aggregate({ where: { articleId: ch.articleId }, _max: { versionNum: true } });
+      const currentVersionNum = max._max.versionNum ?? 0;
+      const acked = overrideMap.get(ch.articleId)?.acknowledgedVersion;
+      if (ch.baseVersionNum != null && currentVersionNum !== ch.baseVersionNum && acked !== currentVersionNum) {
+        conflicts.push({ knowledgeId: ch.knowledgeId, base: ch.baseVersionNum, current: currentVersionNum, requiresReReview: true });
+        continue;
+      }
+      const ov = overrideMap.get(ch.articleId);
+      const proposedTitle = ov?.proposedTitle ?? ch.proposedTitle ?? null;
+      const proposedContent = ov?.proposedContent ?? ch.proposedContent ?? null;
+      const currentVersion = art.currentVersionId
+        ? await this.prisma.kcArticleVersion.findFirst({ where: { id: art.currentVersionId }, select: { title: true, contentMarkdown: true } })
+        : null;
+      const currentContent = currentVersion?.contentMarkdown ?? '';
+      const newTitle = proposedTitle?.trim() ? proposedTitle.trim() : art.title;
+      const newContent = changeType === 'extend'
+        ? (currentContent ? `${currentContent}\n\n` : '') + (proposedContent ?? '')
+        : proposedContent ?? currentContent;
+      const needsNewVersion = changeType !== 'archive' && (newContent !== currentContent || newTitle !== (currentVersion?.title ?? art.title));
+      plan.push({ ch, articleId: ch.articleId, currentVersionNum, oldCurrentVersionId: art.currentVersionId ?? null, needsNewVersion, newTitle, newContent });
+    }
+    if (notFound.length) throw new BadRequestException(`Ziel-Eintrag/Einträge nicht gefunden: ${notFound.join(', ')}`);
     if (conflicts.length) {
       throw new ConflictException({
-        message: 'Einige Ziel-Einträge wurden seit der Einreichung geändert. Bitte die aktualisierte Änderungsvorschau erneut prüfen und die aktuelle Version ausdrücklich bestätigen.',
+        message: `Diese Einträge wurden seit der Einreichung geändert: ${conflicts.map((c) => `${c.knowledgeId} (v${c.current})`).join(', ')}. Bitte die aktualisierte Vorschau erneut prüfen und die aktuelle Version ausdrücklich bestätigen.`,
         conflicts,
       });
     }
@@ -271,76 +293,53 @@ export class KcSuggestionService {
     const resultIds: string[] = [];
     const reason = `Freigabe Lernvorschlag „${s.title}" durch ${ctx.name}`;
 
-    // Atomar: alle Einträge in EINER Transaktion ändern (Konsistenz über mehrere Einträge).
-    await this.prisma.$transaction(async (tx) => {
-      for (const { ch } of prepared) {
-        const ov = overrideMap.get(ch.articleId);
-        const proposedTitle = ov?.proposedTitle ?? ch.proposedTitle ?? null;
-        const proposedContent = ov?.proposedContent ?? ch.proposedContent ?? null;
-
-        const art = await tx.kcArticle.findFirst({ where: { id: ch.articleId, orgId: ctx.orgId } });
-        if (!art) throw new BadRequestException(`Ziel-Eintrag ${ch.knowledgeId} nicht gefunden.`);
-
-        // Konflikt-Recheck innerhalb der Transaktion (Sicherheitsnetz): überschreiben
-        // nur bei ausdrücklicher Bestätigung der aktuellen Version.
-        const maxTx = await tx.kcArticleVersion.aggregate({ where: { articleId: ch.articleId }, _max: { versionNum: true } });
-        const curV = maxTx._max.versionNum ?? 0;
-        const ackedTx = overrideMap.get(ch.articleId)?.acknowledgedVersion;
-        if (ch.baseVersionNum != null && curV !== ch.baseVersionNum && ackedTx !== curV) {
-          throw new ConflictException({ message: `Eintrag ${ch.knowledgeId} wurde zwischenzeitlich geändert. Bitte erneut prüfen und aktuelle Version (v${curV}) bestätigen.`, conflicts: [{ knowledgeId: ch.knowledgeId, base: ch.baseVersionNum, current: curV }] });
-        }
-
-        if (changeType === 'archive') {
-          await tx.kcArticle.update({ where: { id: ch.articleId }, data: { status: 'archived', archivedAt: new Date() } });
-          appliedChanges.push({ ...ch, action: 'archived' });
-          resultIds.push(ch.articleId);
-          continue;
-        }
-
-        const currentVersion = art.currentVersionId
-          ? await tx.kcArticleVersion.findFirst({ where: { id: art.currentVersionId } })
-          : null;
-        const currentContent = currentVersion?.contentMarkdown ?? '';
-        const newTitle = proposedTitle?.trim() ? proposedTitle.trim() : art.title;
-        const newContent =
-          changeType === 'extend'
-            ? (currentContent ? `${currentContent}\n\n` : '') + (proposedContent ?? '')
-            : proposedContent ?? currentContent;
-
-        const contentChanged = newContent !== currentContent;
-        const titleChanged = newTitle !== (currentVersion?.title ?? art.title);
-        let resultVersionNum = curV;
-        if (contentChanged || titleChanged) {
-          resultVersionNum = curV + 1;
-          const version = await tx.kcArticleVersion.create({
-            data: {
-              orgId: ctx.orgId,
-              articleId: ch.articleId,
-              versionNum: resultVersionNum,
-              title: newTitle,
-              contentMarkdown: newContent,
-              changeReason: reason,
-              createdById: ctx.userId,
-              createdByName: ctx.name, // Freigebende Person
-            },
+    // 2) Atomar schreiben: alle Einträge in EINER Transaktion (ganz oder gar nicht).
+    //    Nur Schreibzugriffe + optimistischer Guard → schnell, kein Timeout.
+    try {
+      await this.prisma.$transaction(
+        async (tx) => {
+          for (const p of plan) {
+            if (changeType === 'archive') {
+              await tx.kcArticle.updateMany({ where: { id: p.articleId, orgId: ctx.orgId }, data: { status: 'archived', archivedAt: new Date() } });
+              appliedChanges.push({ ...p.ch, action: 'archived' });
+              resultIds.push(p.articleId);
+              continue;
+            }
+            let resultVersionNum = p.currentVersionNum;
+            if (p.needsNewVersion) {
+              resultVersionNum = p.currentVersionNum + 1;
+              const version = await tx.kcArticleVersion.create({
+                data: { orgId: ctx.orgId, articleId: p.articleId, versionNum: resultVersionNum, title: p.newTitle, contentMarkdown: p.newContent, changeReason: reason, createdById: ctx.userId, createdByName: ctx.name },
+              });
+              // Optimistischer Konfliktschutz: nur aktualisieren, wenn seit dem Vorab-Laden
+              // nichts dazwischenkam (currentVersionId unverändert).
+              const upd = await tx.kcArticle.updateMany({
+                where: { id: p.articleId, orgId: ctx.orgId, currentVersionId: p.oldCurrentVersionId },
+                data: { title: p.newTitle, currentVersionId: version.id, status: 'active', archivedAt: null },
+              });
+              if (upd.count !== 1) {
+                throw new ConflictException({ message: `Eintrag ${p.ch.knowledgeId} wurde während der Freigabe geändert. Keine Änderungen vorgenommen — bitte erneut prüfen.`, conflicts: [{ knowledgeId: p.ch.knowledgeId }] });
+              }
+            } else {
+              await tx.kcArticle.updateMany({ where: { id: p.articleId, orgId: ctx.orgId }, data: { status: 'active', archivedAt: null } });
+            }
+            appliedChanges.push({ ...p.ch, action: changeType, resultVersionNum });
+            resultIds.push(p.articleId);
+          }
+          await tx.kcSuggestion.update({
+            where: { id },
+            data: { status: 'approved', appliedByName: ctx.name, appliedAt: new Date(), changes: appliedChanges as any },
           });
-          await tx.kcArticle.update({
-            where: { id: ch.articleId },
-            data: { title: newTitle, currentVersionId: version.id, status: 'active', archivedAt: null },
-          });
-        } else {
-          // Nur sicherstellen, dass der Eintrag aktiv ist.
-          await tx.kcArticle.update({ where: { id: ch.articleId }, data: { status: 'active', archivedAt: null } });
-        }
-        appliedChanges.push({ ...ch, action: changeType, resultVersionNum });
-        resultIds.push(ch.articleId);
-      }
-
-      await tx.kcSuggestion.update({
-        where: { id },
-        data: { status: 'approved', appliedByName: ctx.name, appliedAt: new Date(), changes: appliedChanges as any },
-      });
-    });
+        },
+        { timeout: 30000, maxWait: 15000 },
+      );
+    } catch (e: any) {
+      if (e instanceof ConflictException || e instanceof BadRequestException || e instanceof NotFoundException) throw e;
+      // DB-/Transaktionsfehler: alles wurde zurückgerollt (keine Teiländerungen).
+      throw new InternalServerErrorException(
+        `Freigabe fehlgeschlagen – alle ${plan.length} Einträge wurden unverändert zurückgerollt (keine Teiländerung). Ursache: ${e?.message ?? 'unbekannter Transaktionsfehler'}`,
+      );
+    }
 
     // Audit außerhalb der Transaktion (best-effort), ein Eintrag je betroffenem Artikel + einer für den Vorschlag.
     for (const ch of appliedChanges) {
