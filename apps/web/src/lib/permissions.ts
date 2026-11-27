@@ -40,6 +40,7 @@ export const MENU_PERMISSIONS = [
   { key: 'knowledge-center.import', label: 'Knowledge Center: Import', description: 'Markdown-Dateien/ZIP importieren.' },
   { key: 'knowledge-center.manage-bots', label: 'Knowledge Center: Bot-Zugaenge', description: 'API-Zugaenge fuer KI-Assistenten (Grokbot/CS-Bot) verwalten.' },
   { key: 'knowledge-center.view-audit', label: 'Knowledge Center: Audit ansehen', description: 'Aenderungs-Historie einsehen.' },
+  { key: 'customer-service', label: 'KI-Kundenservice', description: 'Kundenservice-Leitstelle: Tickets, Antwortfreigaben, Mitarbeiteranfragen, Bot-Aktivitaeten, Betriebsmodi/Not-Aus.' },
 ] as const;
 
 export type MenuPermissionKey = (typeof MENU_PERMISSIONS)[number]['key'];
@@ -70,6 +71,7 @@ export function pathToPermission(pathname: string): MenuPermissionKey | null {
   if (pathname.startsWith('/passwords')) return 'passwords';
   if (pathname.startsWith('/profit-analysis')) return 'profit-analysis';
   if (pathname.startsWith('/knowledge-center')) return 'knowledge-center';
+  if (pathname.startsWith('/customer-service')) return 'customer-service';
   return null;
 }
 

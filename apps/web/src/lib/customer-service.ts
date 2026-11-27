@@ -1,0 +1,100 @@
+import { API_URL } from './api';
+import { getAuthHeaders } from '@/stores/auth';
+
+const baseHeaders = () => ({ 'Content-Type': 'application/json', ...getAuthHeaders() });
+
+async function call<T = any>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_URL}/api/customer-service${path}`, { headers: baseHeaders(), ...init });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const j = await res.json();
+      msg = j.message || j.error || msg;
+    } catch {}
+    throw new Error(msg);
+  }
+  if (res.status === 204) return undefined as T;
+  return res.json();
+}
+
+const qs = (o: Record<string, any>) => {
+  const p = new URLSearchParams();
+  Object.entries(o).forEach(([k, v]) => { if (v !== undefined && v !== null && v !== '') p.append(k, String(v)); });
+  const s = p.toString();
+  return s ? `?${s}` : '';
+};
+
+// ----------------------------------------------------------------------------
+export type CsMode = 'setup' | 'test' | 'production';
+export const CS_MODE_LABELS: Record<CsMode, string> = { setup: 'Einrichtung', test: 'Test', production: 'Produktiv' };
+
+export type CsTicketStatus =
+  | 'new' | 'in_progress' | 'waiting_for_review' | 'revision_required' | 'approved'
+  | 'waiting_for_send' | 'waiting_for_customer' | 'waiting_for_yusuf' | 'waiting_for_kris' | 'blocked' | 'resolved';
+
+export const CS_STATUS_LABELS: Record<CsTicketStatus, string> = {
+  new: 'Neu', in_progress: 'In Bearbeitung', waiting_for_review: 'Wartet auf Grokbot',
+  revision_required: 'Überarbeitung nötig', approved: 'Freigegeben', waiting_for_send: 'Wartet auf Versand',
+  waiting_for_customer: 'Wartet auf Kunde', waiting_for_yusuf: 'Wartet auf Yusuf', waiting_for_kris: 'Wartet auf Kris',
+  blocked: 'Blockiert', resolved: 'Abgeschlossen',
+};
+
+export interface CsSettings {
+  mode: CsMode; killSwitch: boolean; emailSendEnabled: boolean;
+  waitMinutes: number; firstReminderHours: number; reminderIntervalsEnabled: boolean;
+  updatedByName: string | null; updatedAt: string;
+}
+
+export interface CsDashboard {
+  mode: CsMode; killSwitch: boolean; since: string;
+  metrics: {
+    incomingToday: number; open: number; resolved: number; waitingForGrokbot: number;
+    waitingForYusuf: number; waitingForKris: number; overdueStaffRequests: number;
+    avgResponseMinutes: number | null; approvedResponses: number; rejectedDrafts: number;
+    revisionTickets: number; blockedActions: number; knowledgeGaps: number; newSuggestions: number; technicalErrors: number;
+  };
+  bots: Array<{ name: string; botRole: string; active: boolean; revokedAt: string | null; lastUsedAt: string | null; requestCount: number }>;
+}
+
+export interface CsTicket {
+  id: string; ticketNo: string; channel: string | null; customerName: string | null; customerEmail: string | null;
+  orderNumber: string | null; product: string | null; subject: string | null; status: CsTicketStatus;
+  priority: string; assignee: string | null; simulated: boolean; firstMessageAt: string | null;
+  resolvedAt: string | null; createdByName: string | null; createdAt: string; updatedAt: string;
+}
+
+export interface CsMessage { id: string; direction: string; author: string; externalMessageId: string | null; subject: string | null; body: string | null; attachments: any; receivedAt: string | null; createdAt: string; }
+export interface CsDraft { id: string; draftGroupId: string; versionNum: number; customerMessageId: string | null; subject: string | null; body: string | null; recipients: any; attachments: any; plannedActions: any; knowledgeRefs: any; checksum: string; status: string; createdByBotId: string | null; createdAt: string; }
+export interface CsApproval { id: string; draftId: string; draftGroupId: string; draftVersionNum: number; decision: string; checksum: string | null; approvedActions: any; reviewedKnowledge: any; requiredConditions: any; reviewerBotRole: string | null; correctionNotes: string | null; valid: boolean; invalidatedReason: string | null; usedAt: string | null; createdAt: string; kcReleaseSig?: string | null; }
+export interface CsExecution { id: string; approvalId: string | null; idempotencyKey: string; actionType: string; status: string; simulated: boolean; detail: any; createdAt: string; completedAt: string | null; }
+export interface CsTicketDetail extends CsTicket { messages: CsMessage[]; drafts: CsDraft[]; approvals: CsApproval[]; staffRequests: CsStaffRequest[]; executions: CsExecution[]; }
+
+export interface CsStaffRequest { id: string; ticketId: string; assignee: string; reason: string | null; summary: string | null; customerHistory: string | null; question: string | null; urgency: string; status: string; answer: string | null; answeredBy: string | null; answeredAt: string | null; createdAt: string; updatedAt: string; }
+export interface CsFollowup { id: string; ticketId: string | null; staffRequestId: string | null; kind: string; dueAt: string; sentAt: string | null; status: string; createdAt: string; }
+export interface CsReport { id: string; reportDate: string; content: any; markdown: string | null; recipients: any; emailSent: boolean; createdAt: string; }
+export interface CsIntegration { id: string; key: string; status: string; permissions: any; lastSuccessAt: string | null; lastError: string | null; lastErrorAt: string | null; updatedAt: string; }
+export interface CsAuditEntry { id: string; actorType: string; actorName: string | null; action: string; entityType: string | null; entityId: string | null; ticketId: string | null; summary: string | null; metadata: any; createdAt: string; }
+export interface CsBotCredential { id: string; name: string; botRole: string; tokenPrefix: string; scopes: string[]; active: boolean; status: 'active' | 'revoked' | 'expired'; expiresAt: string | null; lastUsedAt: string | null; requestCount: number; lastError: string | null; lastErrorAt: string | null; revokedAt: string | null; createdByName: string | null; createdAt: string; }
+
+export const csApi = {
+  dashboard: (since?: string) => call<CsDashboard>(`/dashboard${qs({ since })}`),
+  getSettings: () => call<CsSettings>('/settings'),
+  setMode: (mode: CsMode) => call<CsSettings>('/settings/mode', { method: 'POST', body: JSON.stringify({ mode }) }),
+  setKillSwitch: (on: boolean) => call<CsSettings>('/settings/kill-switch', { method: 'POST', body: JSON.stringify({ on }) }),
+  updateConfig: (body: Partial<Pick<CsSettings, 'waitMinutes' | 'firstReminderHours' | 'reminderIntervalsEnabled' | 'emailSendEnabled'>>) =>
+    call<CsSettings>('/settings/config', { method: 'POST', body: JSON.stringify(body) }),
+  listIntegrations: () => call<CsIntegration[]>('/integrations'),
+  listTickets: (filter: { status?: string; assignee?: string; q?: string } = {}) => call<CsTicket[]>(`/tickets${qs(filter)}`),
+  getTicket: (id: string) => call<CsTicketDetail>(`/tickets/${id}`),
+  listStaffRequests: (filter: { assignee?: string; status?: string } = {}) => call<CsStaffRequest[]>(`/staff-requests${qs(filter)}`),
+  answerStaffRequest: (id: string, answer: string) => call(`/staff-requests/${id}/answer`, { method: 'POST', body: JSON.stringify({ answer }) }),
+  listFollowups: (status?: string) => call<CsFollowup[]>(`/followups${qs({ status })}`),
+  listReports: () => call<CsReport[]>('/reports'),
+  listAudit: (filter: { ticketId?: string; action?: string; actorType?: string; actorName?: string } = {}) => call<CsAuditEntry[]>(`/audit${qs(filter)}`),
+  listBotCredentials: () => call<CsBotCredential[]>('/bot-credentials'),
+  createBotCredential: (body: { name: string; role: 'lea' | 'grokbot'; expiresInDays?: number | null }) =>
+    call<{ token: string; credential: { id: string; name: string; botRole: string; tokenPrefix: string; scopes: string[]; expiresAt: string | null } }>('/bot-credentials', { method: 'POST', body: JSON.stringify(body) }),
+  revokeBotCredential: (id: string) => call(`/bot-credentials/${id}/revoke`, { method: 'POST' }),
+  openApiUrl: () => (typeof window !== 'undefined' ? window.location.origin : 'https://business.filapen.de') + '/api/customer-service/openapi.json',
+  botApiBaseUrl: () => (typeof window !== 'undefined' ? window.location.origin : 'https://business.filapen.de') + '/api/customer-service',
+};

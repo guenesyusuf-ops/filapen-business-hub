@@ -160,7 +160,17 @@
     "kcSuggestions": "Learning",
     "kcExport": "Export & Import",
     "kcBots": "Bot Access",
-    "kcAudit": "Change History"
+    "kcAudit": "Change History",
+    "customerService": "AI Customer Service",
+    "csDashboard": "Dashboard",
+    "csTickets": "Tickets",
+    "csApprovals": "Response Approvals",
+    "csStaff": "Staff Requests",
+    "csFollowups": "Follow-ups",
+    "csBotActivities": "Bot Activity",
+    "csReports": "Daily Reports",
+    "csIntegrations": "Integrations",
+    "csSettings": "Settings"
   },
   "finance": {
     "grossRevenue": "Gross Revenue",

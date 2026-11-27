@@ -1,0 +1,180 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+import { useParams, useRouter } from 'next/navigation';
+import { ArrowLeft, FlaskConical, User, Bot, ShieldCheck, Zap, FileText } from 'lucide-react';
+import { PageHeader, Card, CardBody, CardHeader, StatusPill, buttonClass } from '@/components/ds';
+import { csApi, CsTicketDetail, CS_STATUS_LABELS, CsTicketStatus } from '@/lib/customer-service';
+
+const TONE: Record<CsTicketStatus, 'ok' | 'warn' | 'crit' | 'neutral' | 'info'> = {
+  new: 'info', in_progress: 'info', waiting_for_review: 'warn', revision_required: 'warn', approved: 'ok',
+  waiting_for_send: 'warn', waiting_for_customer: 'neutral', waiting_for_yusuf: 'warn', waiting_for_kris: 'warn', blocked: 'crit', resolved: 'ok',
+};
+const DEC_TONE: Record<string, 'ok' | 'warn' | 'crit' | 'neutral'> = { approved: 'ok', revision_required: 'warn', escalate_kris: 'warn', escalate_yusuf: 'warn', blocked: 'crit' };
+const dt = (d: string | null) => (d ? new Date(d).toLocaleString('de-DE') : '—');
+
+export default function CsTicketDetailPage() {
+  const params = useParams<{ id: string }>();
+  const id = Array.isArray(params.id) ? params.id[0] : params.id;
+  const router = useRouter();
+  const [t, setT] = useState<CsTicketDetail | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    (async () => {
+      try { setT(await csApi.getTicket(id)); } catch (e: any) { setError(e.message ?? 'Fehler'); } finally { setLoading(false); }
+    })();
+  }, [id]);
+
+  if (loading) return <div className="max-w-5xl mx-auto px-4 py-10 text-[14px] text-[var(--text-tertiary)]">Lädt …</div>;
+  if (error || !t) return <div className="max-w-5xl mx-auto px-4 py-10 text-[14px] text-[rgb(var(--color-error))]">{error ?? 'Nicht gefunden'}</div>;
+
+  return (
+    <div className="max-w-5xl mx-auto px-4 py-6 flex flex-col gap-5">
+      <PageHeader
+        eyebrow={`Ticket ${t.ticketNo}`}
+        title={t.subject || '(ohne Betreff)'}
+        actions={<button onClick={() => router.push('/customer-service/tickets')} className={buttonClass('ghost', 'md')}><ArrowLeft size={16} /> Zurück</button>}
+      />
+
+      <div className="flex flex-wrap items-center gap-2">
+        <StatusPill tone={TONE[t.status]}>{CS_STATUS_LABELS[t.status]}</StatusPill>
+        {t.simulated && <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--bg-secondary)] text-[var(--text-tertiary)] inline-flex items-center gap-1"><FlaskConical size={11} />SIMULIERT</span>}
+        {t.priority && <span className="text-[12px] text-[var(--text-tertiary)]">Priorität: {t.priority}</span>}
+        {t.assignee && <span className="text-[12px] text-[var(--text-tertiary)]">· zuständig: {t.assignee}</span>}
+      </div>
+
+      {/* Kundeninfo */}
+      <Card>
+        <CardHeader title="Kunde & Bestellung" />
+        <CardBody>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-[13px]">
+            <div><div className="text-[var(--text-tertiary)]">Name</div><div className="text-[var(--text-primary)]">{t.customerName ?? '—'}</div></div>
+            <div><div className="text-[var(--text-tertiary)]">E-Mail</div><div className="text-[var(--text-primary)] truncate">{t.customerEmail ?? '—'}</div></div>
+            <div><div className="text-[var(--text-tertiary)]">Bestellnummer</div><div className="text-[var(--text-primary)]">{t.orderNumber ?? '—'}</div></div>
+            <div><div className="text-[var(--text-tertiary)]">Produkt</div><div className="text-[var(--text-primary)]">{t.product ?? '—'}</div></div>
+            <div><div className="text-[var(--text-tertiary)]">Kanal</div><div className="text-[var(--text-primary)]">{t.channel ?? '—'}</div></div>
+            <div><div className="text-[var(--text-tertiary)]">Eingang</div><div className="text-[var(--text-primary)]">{dt(t.firstMessageAt)}</div></div>
+          </div>
+        </CardBody>
+      </Card>
+
+      {/* Kommunikationsverlauf */}
+      <Card>
+        <CardHeader title="Kommunikationsverlauf" meta={`${t.messages.length} Nachrichten`} />
+        <CardBody>
+          <div className="flex flex-col gap-2">
+            {t.messages.map((msg) => (
+              <div key={msg.id} className={`rounded-lg border p-3 ${msg.direction === 'inbound' ? 'border-[var(--border-color)] bg-[var(--bg-secondary)]/30' : msg.direction === 'internal' ? 'border-[rgb(var(--color-warning))]/30 bg-[rgb(var(--color-warning))]/5' : 'border-primary-500/30 bg-primary-500/5'}`}>
+                <div className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)] mb-1">
+                  {msg.author === 'customer' ? <User size={12} /> : msg.author === 'staff' ? <ShieldCheck size={12} /> : <Bot size={12} />}
+                  <span className="font-medium">{msg.author}</span>·<span>{msg.direction}</span>·<span>{dt(msg.receivedAt ?? msg.createdAt)}</span>
+                </div>
+                {msg.subject && <div className="text-[13px] font-medium text-[var(--text-primary)]">{msg.subject}</div>}
+                <div className="text-[13px] text-[var(--text-primary)] whitespace-pre-wrap">{msg.body}</div>
+              </div>
+            ))}
+            {t.messages.length === 0 && <p className="text-[13px] text-[var(--text-tertiary)]">Keine Nachrichten.</p>}
+          </div>
+        </CardBody>
+      </Card>
+
+      {/* Entwürfe + Versionen */}
+      <Card>
+        <CardHeader title="Antwortentwürfe & Versionen" meta={`${t.drafts.length} Versionen`} />
+        <CardBody>
+          {t.drafts.length === 0 ? <p className="text-[13px] text-[var(--text-tertiary)]">Noch keine Entwürfe.</p> : (
+            <div className="flex flex-col gap-2">
+              {t.drafts.map((d) => (
+                <div key={d.id} className="rounded-lg border border-[var(--border-color)] p-3">
+                  <div className="flex items-center gap-2 flex-wrap text-[12px] text-[var(--text-secondary)]">
+                    <span className="font-mono">v{d.versionNum}</span>
+                    <StatusPill tone={d.status === 'approved' ? 'ok' : d.status === 'sent' ? 'ok' : d.status === 'rejected' ? 'crit' : d.status === 'superseded' ? 'neutral' : 'warn'}>{d.status}</StatusPill>
+                    <span>· {dt(d.createdAt)}</span>
+                    <span className="font-mono text-[11px] text-[var(--text-tertiary)]">SHA256 {d.checksum.slice(0, 12)}…</span>
+                  </div>
+                  {d.subject && <div className="text-[13px] font-medium text-[var(--text-primary)] mt-1">{d.subject}</div>}
+                  <div className="text-[13px] text-[var(--text-primary)] whitespace-pre-wrap mt-1">{d.body}</div>
+                  {Array.isArray(d.plannedActions) && d.plannedActions.length > 0 && (
+                    <div className="text-[12px] text-[var(--text-secondary)] mt-2">Geplante Aktionen: {d.plannedActions.map((a: any) => a.type).join(', ')}</div>
+                  )}
+                  {Array.isArray(d.knowledgeRefs) && d.knowledgeRefs.length > 0 && (
+                    <div className="text-[12px] text-[var(--text-secondary)] mt-1 inline-flex items-center gap-1"><FileText size={12} />Wissen: {d.knowledgeRefs.map((k: any) => `${k.knowledgeId} v${k.versionNum}`).join(', ')}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </CardBody>
+      </Card>
+
+      {/* Grokbot-Prüfentscheidungen */}
+      <Card>
+        <CardHeader title="Grokbot-Prüfentscheidungen" meta={`${t.approvals.length}`} />
+        <CardBody>
+          {t.approvals.length === 0 ? <p className="text-[13px] text-[var(--text-tertiary)]">Noch keine Prüfungen.</p> : (
+            <div className="flex flex-col divide-y divide-[var(--border-color)]">
+              {t.approvals.map((a) => (
+                <div key={a.id} className="py-2 flex flex-col gap-1">
+                  <div className="flex items-center gap-2 flex-wrap text-[12px]">
+                    <StatusPill tone={DEC_TONE[a.decision] ?? 'neutral'}>{a.decision}</StatusPill>
+                    <span className="text-[var(--text-secondary)]">Entwurf v{a.draftVersionNum} · {dt(a.createdAt)}</span>
+                    {a.valid ? <StatusPill tone="ok">gültig</StatusPill> : <StatusPill tone="neutral">ungültig{a.invalidatedReason ? ` (${a.invalidatedReason})` : ''}</StatusPill>}
+                    {a.usedAt && <span className="text-[var(--text-tertiary)]">verwendet {dt(a.usedAt)}</span>}
+                  </div>
+                  {a.correctionNotes && <div className="text-[13px] text-[var(--text-secondary)]">Hinweis: {a.correctionNotes}</div>}
+                  {Array.isArray(a.approvedActions) && a.approvedActions.length > 0 && <div className="text-[12px] text-[var(--text-tertiary)]">Freigegebene Aktionen: {a.approvedActions.map((x: any) => x.type).join(', ')}</div>}
+                  {Array.isArray(a.requiredConditions) && a.requiredConditions.length > 0 && <div className="text-[12px] text-[var(--text-tertiary)]">Vorbedingungen: {a.requiredConditions.map((c: any) => c.type).join(', ')}</div>}
+                </div>
+              ))}
+            </div>
+          )}
+        </CardBody>
+      </Card>
+
+      {/* Aktionen (geplant/ausgeführt/blockiert) */}
+      <Card>
+        <CardHeader title="Aktionen" meta={`${t.executions.length}`} />
+        <CardBody>
+          {t.executions.length === 0 ? <p className="text-[13px] text-[var(--text-tertiary)]">Noch keine Aktionsanforderungen.</p> : (
+            <div className="flex flex-col divide-y divide-[var(--border-color)]">
+              {t.executions.map((x) => (
+                <div key={x.id} className="py-2 flex items-start gap-2 text-[13px]">
+                  <Zap size={14} className="mt-0.5 text-[var(--text-tertiary)]" />
+                  <div className="flex flex-col">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-medium text-[var(--text-primary)]">{x.actionType}</span>
+                      <StatusPill tone={x.status === 'succeeded' ? 'ok' : x.status === 'blocked' ? 'crit' : x.status === 'failed' ? 'crit' : 'warn'}>{x.status}</StatusPill>
+                      {x.simulated && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-secondary)] text-[var(--text-tertiary)]">simuliert</span>}
+                      <span className="text-[12px] text-[var(--text-tertiary)]">{dt(x.createdAt)}</span>
+                    </div>
+                    {x.status === 'blocked' && x.detail?.reason && <div className="text-[12px] text-[rgb(var(--color-error))]">Grund: {x.detail.reason}</div>}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardBody>
+      </Card>
+
+      {/* Mitarbeiteranfragen */}
+      {t.staffRequests.length > 0 && (
+        <Card>
+          <CardHeader title="Mitarbeiteranfragen" meta={`${t.staffRequests.length}`} />
+          <CardBody>
+            <div className="flex flex-col divide-y divide-[var(--border-color)]">
+              {t.staffRequests.map((sr) => (
+                <div key={sr.id} className="py-2 text-[13px]">
+                  <div className="flex items-center gap-2"><StatusPill tone={sr.status === 'answered' ? 'ok' : 'warn'}>{sr.status}</StatusPill><span className="text-[var(--text-secondary)]">→ {sr.assignee} · {sr.reason ?? ''} · {dt(sr.createdAt)}</span></div>
+                  {sr.question && <div className="text-[var(--text-primary)] mt-1">{sr.question}</div>}
+                  {sr.answer && <div className="text-[var(--text-secondary)] mt-1">Antwort: {sr.answer} ({sr.answeredBy})</div>}
+                </div>
+              ))}
+            </div>
+          </CardBody>
+        </Card>
+      )}
+    </div>
+  );
+}

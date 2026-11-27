@@ -160,7 +160,17 @@
     "kcSuggestions": "Lernsystem",
     "kcExport": "Export & Import",
     "kcBots": "Bot-Zugänge",
-    "kcAudit": "Änderungsverlauf"
+    "kcAudit": "Änderungsverlauf",
+    "customerService": "KI-Kundenservice",
+    "csDashboard": "Dashboard",
+    "csTickets": "Tickets",
+    "csApprovals": "Antwortfreigaben",
+    "csStaff": "Mitarbeiteranfragen",
+    "csFollowups": "Wiedervorlagen",
+    "csBotActivities": "Bot-Aktivitäten",
+    "csReports": "Tagesberichte",
+    "csIntegrations": "Integrationen",
+    "csSettings": "Einstellungen"
   },
   "finance": {
     "grossRevenue": "Bruttoumsatz",

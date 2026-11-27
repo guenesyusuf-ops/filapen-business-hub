@@ -99,7 +99,11 @@ export class CsService {
       Promise.resolve(0),
     ]);
     const waitGrokbot = waitReview;
-    const errors = await this.prisma.csExecution.count({ where: { orgId, status: { in: ['failed', 'unknown'] } } });
+    const [errors, blockedActions, revisionTickets] = await Promise.all([
+      this.prisma.csExecution.count({ where: { orgId, status: { in: ['failed', 'unknown'] } } }),
+      this.prisma.csExecution.count({ where: { orgId, status: 'blocked' } }),
+      this.prisma.csTicket.count({ where: { ...baseTicket, status: 'revision_required' } }),
+    ]);
 
     return {
       mode: settings.mode,
@@ -115,6 +119,8 @@ export class CsService {
         avgResponseMinutes: null, // folgt in 1B (benötigt Versand-Zeitstempel)
         approvedResponses: approvals,
         rejectedDrafts: rejected,
+        revisionTickets,
+        blockedActions,
         knowledgeGaps: 0,
         newSuggestions,
         technicalErrors: errors,

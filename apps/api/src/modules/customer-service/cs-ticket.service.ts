@@ -135,13 +135,14 @@ export class CsTicketService {
   async get(orgId: string, id: string) {
     const ticket = await this.prisma.csTicket.findFirst({ where: { id, orgId } });
     if (!ticket) throw new NotFoundException('Ticket nicht gefunden');
-    const [messages, drafts, approvals, staffRequests] = await Promise.all([
+    const [messages, drafts, approvals, staffRequests, executions] = await Promise.all([
       this.prisma.csTicketMessage.findMany({ where: { ticketId: id, orgId }, orderBy: { createdAt: 'asc' } }),
       this.prisma.csDraft.findMany({ where: { ticketId: id, orgId }, orderBy: [{ draftGroupId: 'asc' }, { versionNum: 'asc' }] }),
       this.prisma.csApproval.findMany({ where: { ticketId: id, orgId }, orderBy: { createdAt: 'desc' } }),
       this.prisma.csStaffRequest.findMany({ where: { ticketId: id, orgId }, orderBy: { createdAt: 'desc' } }),
+      this.prisma.csExecution.findMany({ where: { ticketId: id, orgId }, orderBy: { createdAt: 'desc' } }),
     ]);
-    return { ...ticket, messages, drafts, approvals, staffRequests };
+    return { ...ticket, messages, drafts, approvals, staffRequests, executions };
   }
 
   async setStatus(orgId: string, id: string, status: string, actor: { name?: string | null; type?: 'user' | 'bot' }) {

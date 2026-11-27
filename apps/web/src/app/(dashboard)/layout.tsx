@@ -437,6 +437,25 @@ const NAV_ITEMS: NavItem[] = [
       { labelKey: 'nav.kcAudit', href: '/knowledge-center/audit', icon: Clock },
     ],
   },
+  {
+    // KI-Kundenservice-Leitstelle (Lea + Grokbot) — Phase 1B UI
+    labelKey: 'nav.customerService',
+    href: '/customer-service',
+    icon: Inbox,
+    permissionKey: 'customer-service',
+    accent: 'text-accent-work',
+    children: [
+      { labelKey: 'nav.csDashboard', href: '/customer-service', icon: BarChart3 },
+      { labelKey: 'nav.csTickets', href: '/customer-service/tickets', icon: ClipboardList },
+      { labelKey: 'nav.csApprovals', href: '/customer-service/approvals', icon: CheckCircle2 },
+      { labelKey: 'nav.csStaff', href: '/customer-service/staff-requests', icon: Users2 },
+      { labelKey: 'nav.csFollowups', href: '/customer-service/followups', icon: Bell },
+      { labelKey: 'nav.csBotActivities', href: '/customer-service/bot-activities', icon: Bot },
+      { labelKey: 'nav.csReports', href: '/customer-service/reports', icon: FileText },
+      { labelKey: 'nav.csIntegrations', href: '/customer-service/integrations', icon: Plug },
+      { labelKey: 'nav.csSettings', href: '/customer-service/settings', icon: Settings },
+    ],
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -479,6 +498,7 @@ const NAV_ITEM_SECTION: Record<string, NavSection> = {
   'nav.filapenSend': 'operations',
   'nav.passwords': 'operations',
   'nav.knowledgeCenter': 'operations',
+  'nav.customerService': 'operations',
   'nav.settings': 'system',
 };
 function navSectionIndex(labelKey: string): number {
@@ -546,6 +566,9 @@ function Sidebar({ collapsed, user, pendingApprovalCount, toggleSidebar }: { col
     }
     if (pathname.startsWith('/knowledge-center')) {
       initial.add('nav.knowledgeCenter');
+    }
+    if (pathname.startsWith('/customer-service')) {
+      initial.add('nav.customerService');
     }
     if (pathname.startsWith('/settings') || pathname.startsWith('/finance/integrations')) {
       initial.add('nav.settings');

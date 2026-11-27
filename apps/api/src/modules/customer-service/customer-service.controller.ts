@@ -111,9 +111,15 @@ export class CustomerServiceController {
   }
 
   @Get('audit')
-  async auditList(@Headers('authorization') a: string, @Query('ticketId') ticketId?: string, @Query('action') action?: string) {
+  async auditList(
+    @Headers('authorization') a: string,
+    @Query('ticketId') ticketId?: string,
+    @Query('action') action?: string,
+    @Query('actorType') actorType?: string,
+    @Query('actorName') actorName?: string,
+  ) {
     const { orgId } = extractAuthContext(a, this.auth);
-    return this.audit.list(orgId, { ticketId, action });
+    return this.audit.list(orgId, { ticketId, action, actorType, actorName });
   }
 
   // --- CS-Bot-Zugänge (nur Owner/Admin) -----------------------------------

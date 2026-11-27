@@ -39,10 +39,12 @@ export class CsAuditService {
     }
   }
 
-  async list(orgId: string, filter: { ticketId?: string; action?: string; limit?: number } = {}) {
+  async list(orgId: string, filter: { ticketId?: string; action?: string; actorType?: string; actorName?: string; limit?: number } = {}) {
     const where: any = { orgId };
     if (filter.ticketId) where.ticketId = filter.ticketId;
-    if (filter.action) where.action = filter.action;
+    if (filter.action) where.action = { contains: filter.action, mode: 'insensitive' };
+    if (filter.actorType) where.actorType = filter.actorType;
+    if (filter.actorName) where.actorName = filter.actorName;
     return this.prisma.csAuditLog.findMany({ where, orderBy: { createdAt: 'desc' }, take: Math.min(filter.limit ?? 200, 500) });
   }
 }
