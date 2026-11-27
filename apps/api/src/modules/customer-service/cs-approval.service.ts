@@ -10,9 +10,13 @@ const DECISIONS = ['approved', 'revision_required', 'escalate_kris', 'escalate_y
 const ACTION_INTEGRATION: Record<string, string> = {
   send_email: 'email',
   shopify_update: 'shopify',
+  shopify_address_change: 'shopify',
   dhl_label: 'dhl',
   tiktok_update: 'tiktok',
 };
+// Aktionen, für die die 60-Minuten-Wartezeit per Grokbot-Freigabe entfallen darf
+// (verbindliche Unternehmensentscheidung: falsche Lieferadresse).
+const ADDRESS_ACTIONS = new Set(['shopify_address_change', 'address_change']);
 
 @Injectable()
 export class CsApprovalService {
@@ -50,7 +54,7 @@ export class CsApprovalService {
 
   async submitDecision(
     bot: CsBotContext,
-    input: { draftId: string; decision: string; correctionNotes?: string; approvedActions?: Array<{ type: string; params?: any }>; reviewedKnowledge?: any; requiredConditions?: any[] },
+    input: { draftId: string; decision: string; correctionNotes?: string; approvedActions?: Array<{ type: string; params?: any }>; reviewedKnowledge?: any; requiredConditions?: any[]; waitExemption?: boolean; waitExemptionReason?: string },
   ) {
     if (bot.role !== 'grokbot') throw new ForbiddenException('Nur Grokbot darf Entwürfe prüfen/freigeben');
     if (!DECISIONS.includes(input.decision)) throw new BadRequestException('Ungültige Entscheidung');
@@ -74,6 +78,16 @@ export class CsApprovalService {
       customerMessageId: draft.customerMessageId,
     });
 
+    // Wartezeit-Ausnahme NUR zulässig, wenn freigegeben UND eine Adress-Aktion
+    // ausdrücklich geprüft wurde. Der Ausnahmegrund wird nachvollziehbar gespeichert.
+    const approvedTypes = Array.isArray(input.approvedActions) ? input.approvedActions.map((a) => a?.type) : [];
+    const addressApproved = approvedTypes.some((t) => ADDRESS_ACTIONS.has(t));
+    const waitExemption = input.decision === 'approved' && !!input.waitExemption && addressApproved;
+    if (input.waitExemption && !addressApproved) {
+      throw new BadRequestException('Wartezeit-Ausnahme nur für Adressänderungen zulässig (approvedActions muss eine Adress-Aktion enthalten).');
+    }
+    const waitExemptionReason = waitExemption ? input.waitExemptionReason?.slice(0, 120) || 'falsche_lieferadresse' : null;
+
     const releaseSig = await this.kcReleaseSig(bot.orgId);
     const approval = await this.prisma.$transaction(async (tx) => {
       // frühere Freigaben dieses Entwurfs-Satzes entwerten
@@ -92,6 +106,8 @@ export class CsApprovalService {
           reviewedKnowledge: input.reviewedKnowledge ?? draft.knowledgeRefs ?? undefined,
           kcReleaseSig: input.decision === 'approved' ? releaseSig : null,
           requiredConditions: input.decision === 'approved' ? input.requiredConditions ?? [] : undefined,
+          waitExemption,
+          waitExemptionReason,
           reviewerBotId: bot.botId,
           reviewerBotRole: bot.role,
           correctionNotes: input.correctionNotes ?? null,
@@ -235,11 +251,25 @@ export class CsApprovalService {
     checks.actionApproved = approvedTypes.includes(input.actionType);
     if (!checks.actionApproved) return block('aktion_nicht_freigegeben', checks);
 
-    // 11. Wartezeit abgelaufen (serverseitig anhand tatsächlichem Eingang)
+    // Adressänderung: Bestellstatus UNMITTELBAR vor Ausführung erneut prüfen.
+    // (Produktiv: Live-Shopify-Check; Phase 1A: bekannter Status aus ticket.metadata.orderShipped.)
+    const isAddressAction = ADDRESS_ACTIONS.has(input.actionType);
+    if (isAddressAction) {
+      const shipped = (ticket!.metadata as any)?.orderShipped === true;
+      checks.orderNotShipped = !shipped;
+      if (shipped) return block('bestellung_bereits_versendet', checks);
+    }
+
+    // 11. Wartezeit — serverseitig anhand tatsächlichem Eingang. AUSNAHME: Für eine
+    // von Grokbot freigegebene Adressänderung (approval.waitExemption) entfällt die
+    // 60-Minuten-Sperre. Lea kann die Ausnahme NICHT selbst setzen — maßgeblich ist
+    // ausschließlich die serverseitig gespeicherte Freigabe.
     const waitMin = settings?.waitMinutes ?? 60;
     const refTime = ticket!.firstMessageAt ?? ticket!.createdAt;
     checks.waitElapsed = Date.now() - new Date(refTime).getTime() >= waitMin * 60 * 1000;
-    if (!checks.waitElapsed) return block('wartezeit_nicht_abgelaufen', checks);
+    const waitExemptionApplies = isAddressAction && approval!.waitExemption === true;
+    checks.waitExemptionApplies = waitExemptionApplies;
+    if (!checks.waitElapsed && !waitExemptionApplies) return block('wartezeit_nicht_abgelaufen', checks);
 
     // 10. Produktivbetrieb aktiv? setup → blockiert. test/production → (simulierte) Ausführung erlaubt.
     checks.operatingModeAllows = settings?.mode === 'test' || settings?.mode === 'production';
@@ -258,12 +288,17 @@ export class CsApprovalService {
     if (!checks.approvalNotUsed) return block('freigabe_bereits_verwendet', checks);
 
     // Simulierte Ausführung erfolgreich abschließen.
+    const exemptionUsed = waitExemptionApplies && !checks.waitElapsed;
     await this.prisma.$transaction([
-      this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated, approvalId: approval!.id, detail: { reason: 'simulated', realEffect, checks }, completedAt: new Date() } }),
+      this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated, approvalId: approval!.id, detail: { reason: 'simulated', realEffect, waitExemption: exemptionUsed, waitExemptionReason: exemptionUsed ? approval!.waitExemptionReason : null, checks }, completedAt: new Date() } }),
       this.prisma.csDraft.update({ where: { id: draft!.id }, data: { status: 'sent' } }),
       this.prisma.csTicket.update({ where: { id: input.ticketId }, data: { status: 'waiting_for_customer' } }),
     ]);
-    await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.simulated', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: `${input.actionType} simuliert ausgeführt (Freigabe ${approval!.id})`, metadata: { simulated, realEffect } });
-    return { allowed: true, simulated, executionId: execId, checks };
+    await this.audit.log(bot.orgId, {
+      actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.simulated', entityType: 'execution', entityId: execId, ticketId: input.ticketId,
+      summary: `${input.actionType} simuliert ausgeführt (Freigabe ${approval!.id})${exemptionUsed ? ` · Wartezeit-Ausnahme: ${approval!.waitExemptionReason}` : ''}`,
+      metadata: { simulated, realEffect, waitExemption: exemptionUsed, waitExemptionReason: exemptionUsed ? approval!.waitExemptionReason : null },
+    });
+    return { allowed: true, simulated, executionId: execId, waitExemptionUsed: exemptionUsed, checks };
   }
 }

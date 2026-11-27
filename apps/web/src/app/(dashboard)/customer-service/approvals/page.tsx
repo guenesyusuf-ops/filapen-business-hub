@@ -89,6 +89,9 @@ export default function CsApprovalsPage() {
                       {Array.isArray(latestApproval.requiredConditions) && latestApproval.requiredConditions.length > 0 && (
                         <div className="text-[12px] text-[rgb(var(--color-warning))] inline-flex items-center gap-1"><AlertTriangle size={12} />Offene Ausführungsvoraussetzung(en): {latestApproval.requiredConditions.map((c: any) => c.type).join(', ')}</div>
                       )}
+                      {latestApproval.waitExemption && (
+                        <div className="text-[12px] text-[rgb(var(--color-warning))]">⏱ Wartezeit-Ausnahme aktiv: {latestApproval.waitExemptionReason ?? 'falsche Lieferadresse'} — 60-Minuten-Sperre entfällt für diese Adressänderung.</div>
+                      )}
                     </div>
                   )}
                 </CardBody>

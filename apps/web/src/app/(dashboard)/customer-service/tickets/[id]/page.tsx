@@ -126,6 +126,7 @@ export default function CsTicketDetailPage() {
                   {a.correctionNotes && <div className="text-[13px] text-[var(--text-secondary)]">Hinweis: {a.correctionNotes}</div>}
                   {Array.isArray(a.approvedActions) && a.approvedActions.length > 0 && <div className="text-[12px] text-[var(--text-tertiary)]">Freigegebene Aktionen: {a.approvedActions.map((x: any) => x.type).join(', ')}</div>}
                   {Array.isArray(a.requiredConditions) && a.requiredConditions.length > 0 && <div className="text-[12px] text-[var(--text-tertiary)]">Vorbedingungen: {a.requiredConditions.map((c: any) => c.type).join(', ')}</div>}
+                  {a.waitExemption && <div className="text-[12px] text-[rgb(var(--color-warning))]">⏱ Wartezeit-Ausnahme: {a.waitExemptionReason ?? 'falsche Lieferadresse'} (60-Min-Sperre entfällt)</div>}
                 </div>
               ))}
             </div>

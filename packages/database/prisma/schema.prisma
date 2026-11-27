@@ -5938,6 +5938,8 @@ model CsApproval {
   correctionNotes   String?   @map("correction_notes") @db.Text
   kcReleaseSig      String?   @map("kc_release_sig") @db.VarChar(64)
   requiredConditions Json?    @map("required_conditions") @db.JsonB
+  waitExemption     Boolean   @default(false) @map("wait_exemption")
+  waitExemptionReason String? @map("wait_exemption_reason") @db.VarChar(120)
   valid             Boolean   @default(true)
   invalidatedReason String?   @map("invalidated_reason") @db.VarChar(120)
   usedAt            DateTime? @map("used_at") @db.Timestamptz
