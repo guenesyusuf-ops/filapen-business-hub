@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   S3Client,
@@ -8,51 +8,67 @@ import {
 } from '@aws-sdk/client-s3';
 import type { Readable } from 'stream';
 
+/**
+ * Cloudflare-R2-Anbindung (S3-kompatibel).
+ *
+ * SICHERHEIT: Zugangsdaten werden ausschließlich aus Umgebungsvariablen gelesen —
+ * es gibt KEINE hartcodierten Credentials als Fallback. Fehlen die Variablen,
+ * bootet die API weiter, aber Datei-Operationen schlagen mit einer klaren
+ * Fehlermeldung fehl (statt mit ungültigen/alten Schlüsseln zu arbeiten).
+ * Es werden keine Teile der Zugangsdaten geloggt.
+ *
+ * Benötigte Variablen: R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_ENDPOINT,
+ * R2_PUBLIC_URL (optional: R2_BUCKET, Standard "filapen-uploads").
+ */
 @Injectable()
 export class StorageService {
-  private readonly s3: S3Client;
+  private readonly s3?: S3Client;
   private readonly bucket: string;
   private readonly publicUrl: string;
+  private readonly configured: boolean;
   private readonly logger = new Logger(StorageService.name);
 
   constructor(private config: ConfigService) {
     this.bucket = this.config.get('R2_BUCKET') || 'filapen-uploads';
-    this.publicUrl =
-      this.config.get('R2_PUBLIC_URL') ||
-      'https://pub-2334f8969b2c4df1bf0eb1d95a1092da.r2.dev';
+    this.publicUrl = this.config.get('R2_PUBLIC_URL') || '';
 
-    const accessKeyId = this.config.get('R2_ACCESS_KEY_ID') || 'e47499ffeab64e344858a071d4ebf510';
-    const secretAccessKey = this.config.get('R2_SECRET_ACCESS_KEY') || 'cd562a1ecc6d25114f9f6f84864bfc19bc4a8b97c42afbb0b913ef366f8d8614';
-    const endpoint = this.config.get('R2_ENDPOINT') || 'https://f1722b37e4364e5ab611384fce036e3f.r2.cloudflarestorage.com';
+    const accessKeyId = this.config.get<string>('R2_ACCESS_KEY_ID');
+    const secretAccessKey = this.config.get<string>('R2_SECRET_ACCESS_KEY');
+    const endpoint = this.config.get<string>('R2_ENDPOINT');
 
-    this.logger.log(`R2 config: bucket=${this.bucket}, endpoint=${endpoint}, keyId=${accessKeyId.slice(0, 8)}...`);
+    this.configured = Boolean(accessKeyId && secretAccessKey && endpoint && this.publicUrl);
 
+    if (!this.configured) {
+      this.logger.warn(
+        'R2 ist nicht vollständig konfiguriert (R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_ENDPOINT / R2_PUBLIC_URL). ' +
+          'Datei-Uploads und -Downloads sind deaktiviert, bis diese Umgebungsvariablen gesetzt sind.',
+      );
+      return;
+    }
+
+    // Keine Zugangsdaten (auch nicht teilweise) loggen.
+    this.logger.log(`R2 konfiguriert: bucket=${this.bucket}`);
     this.s3 = new S3Client({
       region: 'auto',
       endpoint,
-      credentials: {
-        accessKeyId,
-        secretAccessKey,
-      },
+      credentials: { accessKeyId: accessKeyId as string, secretAccessKey: secretAccessKey as string },
     });
   }
 
-  async upload(
-    key: string,
-    body: Buffer,
-    contentType: string,
-  ): Promise<string> {
+  private client(): S3Client {
+    if (!this.s3) {
+      throw new ServiceUnavailableException(
+        'Dateispeicher (R2) ist nicht konfiguriert. Bitte R2-Umgebungsvariablen setzen.',
+      );
+    }
+    return this.s3;
+  }
+
+  async upload(key: string, body: Buffer, contentType: string): Promise<string> {
     this.logger.log(`Uploading ${key} (${contentType})`);
-
-    await this.s3.send(
-      new PutObjectCommand({
-        Bucket: this.bucket,
-        Key: key,
-        Body: body,
-        ContentType: contentType,
-      }),
+    await this.client().send(
+      new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: body, ContentType: contentType }),
     );
-
     const url = `${this.publicUrl}/${key}`;
     this.logger.log(`Upload complete: ${url}`);
     return url;
@@ -60,13 +76,7 @@ export class StorageService {
 
   async delete(key: string): Promise<void> {
     this.logger.log(`Deleting ${key}`);
-
-    await this.s3.send(
-      new DeleteObjectCommand({
-        Bucket: this.bucket,
-        Key: key,
-      }),
-    );
+    await this.client().send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
   }
 
   /**
@@ -76,12 +86,7 @@ export class StorageService {
    * Berechtigungspruefung moeglich).
    */
   async getObject(key: string): Promise<{ body: Readable; contentType?: string; contentLength?: number }> {
-    const out = await this.s3.send(
-      new GetObjectCommand({
-        Bucket: this.bucket,
-        Key: key,
-      }),
-    );
+    const out = await this.client().send(new GetObjectCommand({ Bucket: this.bucket, Key: key }));
     return {
       body: out.Body as Readable,
       contentType: out.ContentType,
