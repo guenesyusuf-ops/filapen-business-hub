@@ -401,6 +401,29 @@ export class KnowledgeCenterController {
     return this.suggestions.convertToArticle(ctx, id, body ?? {});
   }
 
+  @Get('suggestions/:id/review')
+  async reviewSuggestion(@Headers('authorization') authHeader: string, @Param('id') id: string) {
+    const { orgId } = extractAuthContext(authHeader, this.auth);
+    return this.suggestions.getReview(orgId, id);
+  }
+
+  @Post('suggestions/:id/apply')
+  async applySuggestion(
+    @Headers('authorization') authHeader: string,
+    @Param('id') id: string,
+    @Body()
+    body: {
+      changes?: Array<{ articleId: string; proposedTitle?: string | null; proposedContent?: string | null }>;
+      categoryId?: string | null;
+      contentType?: string;
+      force?: boolean;
+    },
+  ) {
+    const ctx = extractAuthContext(authHeader, this.auth);
+    assertCanWrite(ctx.role);
+    return this.suggestions.applySuggestion(ctx, id, body ?? {});
+  }
+
   // --- Bot-Zugaenge (nur Owner/Admin) -------------------------------------
   @Get('bot-credentials')
   async listBotCredentials(@Headers('authorization') authHeader: string) {

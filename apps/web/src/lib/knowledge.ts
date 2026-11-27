@@ -209,6 +209,15 @@ export const KC_SUGGESTION_STATUS_LABELS: Record<KcSuggestionStatus, string> = {
   converted: 'Übernommen',
 };
 
+export type KcChangeType = 'create' | 'update' | 'extend' | 'archive';
+
+export const KC_CHANGE_TYPE_LABELS: Record<KcChangeType, string> = {
+  create: 'Neu erstellen',
+  update: 'Aktualisieren',
+  extend: 'Ergänzen',
+  archive: 'Archivieren',
+};
+
 export interface KcSuggestion {
   id: string;
   title: string;
@@ -219,11 +228,38 @@ export interface KcSuggestion {
   source: string | null;
   linkedArticleId: string | null;
   status: KcSuggestionStatus;
+  changeType: KcChangeType;
+  targetArticleIds: string[];
   actorType: string;
   createdByName: string | null;
   convertedArticleId: string | null;
+  appliedByName: string | null;
+  appliedAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface KcSuggestionReviewTarget {
+  articleId: string;
+  knowledgeId: string;
+  baseVersionNum: number;
+  proposedTitle: string | null;
+  proposedContent: string | null;
+  note: string | null;
+  exists: boolean;
+  current: { title: string; status: string; contentType: string; content: string; versionNum: number | null } | null;
+  changedSinceBase: boolean;
+}
+
+export interface KcSuggestionReview extends KcSuggestion {
+  targets: KcSuggestionReviewTarget[];
+}
+
+export interface ApplySuggestionBody {
+  changes?: Array<{ articleId: string; proposedTitle?: string | null; proposedContent?: string | null }>;
+  categoryId?: string | null;
+  contentType?: string;
+  force?: boolean;
 }
 
 export interface ArticleListFilter {
@@ -398,6 +434,12 @@ export const knowledgeApi = {
     call(`/suggestions/${id}/status`, { method: 'POST', body: JSON.stringify({ status }) }),
   convertSuggestion: (id: string, body: { categoryId?: string | null; contentType?: string } = {}) =>
     call<{ article: KcArticleDetail; suggestionId: string }>(`/suggestions/${id}/convert`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  reviewSuggestion: (id: string) => call<KcSuggestionReview>(`/suggestions/${id}/review`),
+  applySuggestion: (id: string, body: ApplySuggestionBody = {}) =>
+    call<{ ok: boolean; changeType: KcChangeType; articleIds: string[] }>(`/suggestions/${id}/apply`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),

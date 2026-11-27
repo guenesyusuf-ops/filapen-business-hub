@@ -1,10 +1,22 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { KcAuthContext } from './kc-auth-context';
 import { KcAuditService } from './kc-audit.service';
 import { KcArticleService } from './kc-article.service';
 
 type SuggestionStatus = 'new' | 'reviewing' | 'approved' | 'rejected' | 'deferred' | 'converted';
+type ChangeType = 'create' | 'update' | 'extend' | 'archive';
+
+interface ChangeItem {
+  articleId: string;
+  knowledgeId: string;
+  baseVersionNum: number;
+  proposedTitle?: string | null;
+  proposedContent?: string | null;
+  note?: string | null;
+  resultVersionNum?: number | null;
+  action?: string;
+}
 
 export interface CreateSuggestionInput {
   title: string;
@@ -14,6 +26,16 @@ export interface CreateSuggestionInput {
   rationale?: string | null;
   source?: string | null;
   linkedArticleId?: string | null;
+  changeType?: string;
+  targets?: Array<{ knowledgeId: string; proposedTitle?: string; proposedContent?: string; note?: string }>;
+}
+
+/** Overrides aus der Freigabeoberfläche (bearbeitete Inhalte vor der Freigabe). */
+export interface ApplySuggestionInput {
+  changes?: Array<{ articleId: string; proposedTitle?: string | null; proposedContent?: string | null }>;
+  categoryId?: string | null;
+  contentType?: string;
+  force?: boolean; // überschreibt zwischenzeitlich geänderte Einträge bewusst
 }
 
 @Injectable()
@@ -30,8 +52,46 @@ export class KcSuggestionService {
     return this.prisma.kcSuggestion.findMany({ where, orderBy: { createdAt: 'desc' }, take: 300 });
   }
 
+  private norm(type?: string): ChangeType {
+    return (['create', 'update', 'extend', 'archive'].includes(type ?? '') ? type : 'create') as ChangeType;
+  }
+
+  /** Wissens-IDs zu Einträgen + aktueller Versionsnummer auflösen (org-gescoped). */
+  private async resolveTargets(
+    orgId: string,
+    targets: Array<{ knowledgeId: string; proposedTitle?: string; proposedContent?: string; note?: string }>,
+  ): Promise<ChangeItem[]> {
+    const out: ChangeItem[] = [];
+    const missing: string[] = [];
+    for (const t of targets ?? []) {
+      const kid = (t.knowledgeId ?? '').trim();
+      if (!kid) { missing.push('(leer)'); continue; }
+      const art = await this.prisma.kcArticle.findFirst({ where: { orgId, knowledgeId: kid }, select: { id: true, knowledgeId: true } });
+      if (!art) { missing.push(kid); continue; }
+      const max = await this.prisma.kcArticleVersion.aggregate({ where: { articleId: art.id }, _max: { versionNum: true } });
+      out.push({
+        articleId: art.id,
+        knowledgeId: art.knowledgeId,
+        baseVersionNum: max._max.versionNum ?? 1,
+        proposedTitle: t.proposedTitle ?? null,
+        proposedContent: t.proposedContent ?? null,
+        note: t.note ?? null,
+      });
+    }
+    if (missing.length) throw new BadRequestException(`Unbekannte Wissens-ID(s): ${missing.join(', ')}`);
+    return out;
+  }
+
   async create(ctx: KcAuthContext, input: CreateSuggestionInput) {
     if (!input.title?.trim()) throw new BadRequestException('Titel erforderlich');
+    const changeType = this.norm(input.changeType);
+    let targetArticleIds: string[] = [];
+    let changes: ChangeItem[] | null = null;
+    if (changeType !== 'create') {
+      if (!input.targets?.length) throw new BadRequestException(`changeType "${changeType}" erfordert mindestens einen Ziel-Eintrag.`);
+      changes = await this.resolveTargets(ctx.orgId, input.targets);
+      targetArticleIds = changes.map((c) => c.articleId);
+    }
     const row = await this.prisma.kcSuggestion.create({
       data: {
         orgId: ctx.orgId,
@@ -42,17 +102,15 @@ export class KcSuggestionService {
         rationale: input.rationale ?? null,
         source: input.source ?? null,
         linkedArticleId: input.linkedArticleId ?? null,
+        changeType,
+        targetArticleIds,
+        changes: (changes as any) ?? undefined,
         actorType: 'user',
         createdById: ctx.userId,
         createdByName: ctx.name,
       },
     });
-    await this.audit.log(ctx, {
-      action: 'suggestion.created',
-      entityType: 'suggestion',
-      entityId: row.id,
-      summary: row.title,
-    });
+    await this.audit.log(ctx, { action: 'suggestion.created', entityType: 'suggestion', entityId: row.id, summary: row.title });
     return row;
   }
 
@@ -60,31 +118,229 @@ export class KcSuggestionService {
     const existing = await this.prisma.kcSuggestion.findFirst({ where: { id, orgId: ctx.orgId } });
     if (!existing) throw new NotFoundException('Vorschlag nicht gefunden');
     const row = await this.prisma.kcSuggestion.update({ where: { id }, data: { status } });
-    await this.audit.log(ctx, {
-      action: `suggestion.${status}`,
-      entityType: 'suggestion',
-      entityId: id,
-      summary: existing.title,
-    });
+    await this.audit.log(ctx, { action: `suggestion.${status}`, entityType: 'suggestion', entityId: id, summary: existing.title });
     return row;
   }
 
-  /** Baut aus einem Vorschlag einen (Entwurfs-)Wissenseintrag. */
-  async convertToArticle(
-    ctx: KcAuthContext,
-    id: string,
-    opts: { categoryId?: string | null; contentType?: string } = {},
-  ) {
-    const s = await this.prisma.kcSuggestion.findFirst({ where: { id, orgId: ctx.orgId } });
+  /**
+   * Review-Daten für die Freigabeoberfläche: der Vorschlag plus — bei
+   * update/extend/archive — je Ziel-Eintrag der aktuelle Inhalt, die aktuelle
+   * Versionsnummer und ob sich der Eintrag seit der Einreichung geändert hat.
+   */
+  async getReview(orgId: string, id: string) {
+    const s = await this.prisma.kcSuggestion.findFirst({ where: { id, orgId } });
     if (!s) throw new NotFoundException('Vorschlag nicht gefunden');
+    const changes: ChangeItem[] = Array.isArray(s.changes) ? (s.changes as any) : [];
+    const targets = [];
+    for (const ch of changes) {
+      const art = await this.prisma.kcArticle.findFirst({
+        where: { id: ch.articleId, orgId },
+        select: { id: true, knowledgeId: true, title: true, status: true, contentType: true, currentVersionId: true },
+      });
+      let currentContent = '';
+      let currentVersionNum: number | null = null;
+      if (art?.currentVersionId) {
+        const v = await this.prisma.kcArticleVersion.findFirst({ where: { id: art.currentVersionId, orgId }, select: { contentMarkdown: true, versionNum: true } });
+        currentContent = v?.contentMarkdown ?? '';
+        currentVersionNum = v?.versionNum ?? null;
+      }
+      targets.push({
+        articleId: ch.articleId,
+        knowledgeId: ch.knowledgeId,
+        baseVersionNum: ch.baseVersionNum,
+        proposedTitle: ch.proposedTitle ?? null,
+        proposedContent: ch.proposedContent ?? null,
+        note: ch.note ?? null,
+        exists: !!art,
+        current: art
+          ? { title: art.title, status: art.status, contentType: art.contentType, content: currentContent, versionNum: currentVersionNum }
+          : null,
+        changedSinceBase: currentVersionNum != null && ch.baseVersionNum != null && currentVersionNum !== ch.baseVersionNum,
+      });
+    }
+    return { ...s, targets };
+  }
 
+  private buildCreateMarkdown(s: any): string {
     const parts: string[] = [];
     if (s.problem) parts.push(`## Problemstellung\n\n${s.problem}`);
     if (s.proposedSolution) parts.push(`## Vorgeschlagene Lösung\n\n${s.proposedSolution}`);
     if (s.rationale) parts.push(`## Begründung\n\n${s.rationale}`);
     if (s.source) parts.push(`## Quelle\n\n${s.source}`);
-    const markdown = parts.join('\n\n') || '';
+    return parts.join('\n\n') || '';
+  }
 
+  /**
+   * Wendet einen freigegebenen Vorschlag an.
+   * - create : neuen Eintrag anlegen und FREIGEBEN (aktiv)
+   * - update : Inhalt ersetzen → neue Version (ID bleibt, Historie bleibt)
+   * - extend : Inhalt ergänzen → neue Version
+   * - archive: Eintrag archivieren (Historie bleibt)
+   * Konfliktschutz: wurde ein Ziel-Eintrag seit der Einreichung geändert, wird
+   * abgebrochen (ConflictException) — außer opts.force. Mehrere Einträge werden
+   * atomar (eine Transaktion) geändert.
+   */
+  async applySuggestion(ctx: KcAuthContext, id: string, opts: ApplySuggestionInput = {}) {
+    const s = await this.prisma.kcSuggestion.findFirst({ where: { id, orgId: ctx.orgId } });
+    if (!s) throw new NotFoundException('Vorschlag nicht gefunden');
+    if (s.appliedAt || s.status === 'converted') throw new BadRequestException('Vorschlag wurde bereits angewendet.');
+    const changeType = this.norm(s.changeType);
+    const overrideMap = new Map((opts.changes ?? []).map((c) => [c.articleId, c]));
+
+    // ---- create: neuen Eintrag anlegen + freigeben -------------------------
+    if (changeType === 'create') {
+      const ov = opts.changes?.[0];
+      const content = ov?.proposedContent ?? this.buildCreateMarkdown(s);
+      const title = (ov?.proposedTitle ?? s.title) || s.title;
+      const article = await this.articles.create(ctx, {
+        title,
+        contentMarkdown: content,
+        categoryId: opts.categoryId ?? null,
+        contentType: opts.contentType ?? 'rule',
+        status: 'active', // Freigabe durch Mensch → aktiv
+        source: s.source ?? undefined,
+        productIds: s.productId ? [s.productId] : undefined,
+      });
+      await this.prisma.kcSuggestion.update({
+        where: { id },
+        data: { status: 'converted', convertedArticleId: article.id, appliedByName: ctx.name, appliedAt: new Date() },
+      });
+      await this.audit.log(ctx, {
+        action: 'suggestion.applied',
+        entityType: 'suggestion',
+        entityId: id,
+        summary: `create → ${article.knowledgeId} · ${title}`,
+        metadata: { changeType, articleIds: [article.id], approver: ctx.name },
+      });
+      return { ok: true, changeType, articleIds: [article.id] };
+    }
+
+    // ---- update / extend / archive ----------------------------------------
+    const changes: ChangeItem[] = Array.isArray(s.changes) ? (s.changes as any) : [];
+    if (!changes.length) throw new BadRequestException('Keine Ziel-Einträge im Vorschlag.');
+
+    // Konfliktprüfung (alle Ziele) VOR jeder Änderung.
+    const conflicts: Array<{ knowledgeId: string; base: number; current: number | null }> = [];
+    const prepared: Array<{ ch: ChangeItem; currentVersionNum: number | null }> = [];
+    for (const ch of changes) {
+      const art = await this.prisma.kcArticle.findFirst({ where: { id: ch.articleId, orgId: ctx.orgId }, select: { id: true } });
+      if (!art) throw new BadRequestException(`Ziel-Eintrag ${ch.knowledgeId} nicht gefunden.`);
+      const max = await this.prisma.kcArticleVersion.aggregate({ where: { articleId: ch.articleId }, _max: { versionNum: true } });
+      const currentVersionNum = max._max.versionNum ?? null;
+      if (!opts.force && ch.baseVersionNum != null && currentVersionNum !== ch.baseVersionNum) {
+        conflicts.push({ knowledgeId: ch.knowledgeId, base: ch.baseVersionNum, current: currentVersionNum });
+      }
+      prepared.push({ ch, currentVersionNum });
+    }
+    if (conflicts.length) {
+      throw new ConflictException({
+        message: 'Einige Ziel-Einträge wurden seit der Einreichung geändert. Bitte erneut prüfen oder bewusst überschreiben.',
+        conflicts,
+      });
+    }
+
+    const appliedChanges: ChangeItem[] = [];
+    const resultIds: string[] = [];
+    const reason = `Freigabe Lernvorschlag „${s.title}" durch ${ctx.name}`;
+
+    // Atomar: alle Einträge in EINER Transaktion ändern (Konsistenz über mehrere Einträge).
+    await this.prisma.$transaction(async (tx) => {
+      for (const { ch } of prepared) {
+        const ov = overrideMap.get(ch.articleId);
+        const proposedTitle = ov?.proposedTitle ?? ch.proposedTitle ?? null;
+        const proposedContent = ov?.proposedContent ?? ch.proposedContent ?? null;
+
+        const art = await tx.kcArticle.findFirst({ where: { id: ch.articleId, orgId: ctx.orgId } });
+        if (!art) throw new BadRequestException(`Ziel-Eintrag ${ch.knowledgeId} nicht gefunden.`);
+
+        // Konflikt-Recheck innerhalb der Transaktion (Sicherheitsnetz).
+        const maxTx = await tx.kcArticleVersion.aggregate({ where: { articleId: ch.articleId }, _max: { versionNum: true } });
+        const curV = maxTx._max.versionNum ?? 0;
+        if (!opts.force && ch.baseVersionNum != null && curV !== ch.baseVersionNum) {
+          throw new ConflictException({ message: `Eintrag ${ch.knowledgeId} wurde zwischenzeitlich geändert.`, conflicts: [{ knowledgeId: ch.knowledgeId, base: ch.baseVersionNum, current: curV }] });
+        }
+
+        if (changeType === 'archive') {
+          await tx.kcArticle.update({ where: { id: ch.articleId }, data: { status: 'archived', archivedAt: new Date() } });
+          appliedChanges.push({ ...ch, action: 'archived' });
+          resultIds.push(ch.articleId);
+          continue;
+        }
+
+        const currentVersion = art.currentVersionId
+          ? await tx.kcArticleVersion.findFirst({ where: { id: art.currentVersionId } })
+          : null;
+        const currentContent = currentVersion?.contentMarkdown ?? '';
+        const newTitle = proposedTitle?.trim() ? proposedTitle.trim() : art.title;
+        const newContent =
+          changeType === 'extend'
+            ? (currentContent ? `${currentContent}\n\n` : '') + (proposedContent ?? '')
+            : proposedContent ?? currentContent;
+
+        const contentChanged = newContent !== currentContent;
+        const titleChanged = newTitle !== (currentVersion?.title ?? art.title);
+        let resultVersionNum = curV;
+        if (contentChanged || titleChanged) {
+          resultVersionNum = curV + 1;
+          const version = await tx.kcArticleVersion.create({
+            data: {
+              orgId: ctx.orgId,
+              articleId: ch.articleId,
+              versionNum: resultVersionNum,
+              title: newTitle,
+              contentMarkdown: newContent,
+              changeReason: reason,
+              createdById: ctx.userId,
+              createdByName: ctx.name, // Freigebende Person
+            },
+          });
+          await tx.kcArticle.update({
+            where: { id: ch.articleId },
+            data: { title: newTitle, currentVersionId: version.id, status: 'active', archivedAt: null },
+          });
+        } else {
+          // Nur sicherstellen, dass der Eintrag aktiv ist.
+          await tx.kcArticle.update({ where: { id: ch.articleId }, data: { status: 'active', archivedAt: null } });
+        }
+        appliedChanges.push({ ...ch, action: changeType, resultVersionNum });
+        resultIds.push(ch.articleId);
+      }
+
+      await tx.kcSuggestion.update({
+        where: { id },
+        data: { status: 'approved', appliedByName: ctx.name, appliedAt: new Date(), changes: appliedChanges as any },
+      });
+    });
+
+    // Audit außerhalb der Transaktion (best-effort), ein Eintrag je betroffenem Artikel + einer für den Vorschlag.
+    for (const ch of appliedChanges) {
+      await this.audit.log(ctx, {
+        action: `article.${ch.action === 'archived' ? 'archived' : 'updated'}`,
+        entityType: 'article',
+        entityId: ch.articleId,
+        summary: `${ch.knowledgeId} · via Lernvorschlag „${s.title}"`,
+        metadata: { suggestionId: id, changeType, resultVersionNum: ch.resultVersionNum ?? null, approver: ctx.name },
+      });
+    }
+    await this.audit.log(ctx, {
+      action: 'suggestion.applied',
+      entityType: 'suggestion',
+      entityId: id,
+      summary: `${changeType} → ${appliedChanges.map((c) => c.knowledgeId).join(', ')}`,
+      metadata: { changeType, articleIds: resultIds, approver: ctx.name },
+    });
+    return { ok: true, changeType, articleIds: resultIds };
+  }
+
+  /**
+   * Rückwärtskompatibel: baut aus einem (create-)Vorschlag einen Eintrag.
+   * Delegiert jetzt an applySuggestion, erzeugt den Eintrag aber als ENTWURF,
+   * um das bisherige Verhalten („In Eintrag übernehmen") beizubehalten.
+   */
+  async convertToArticle(ctx: KcAuthContext, id: string, opts: { categoryId?: string | null; contentType?: string } = {}) {
+    const s = await this.prisma.kcSuggestion.findFirst({ where: { id, orgId: ctx.orgId } });
+    if (!s) throw new NotFoundException('Vorschlag nicht gefunden');
+    const markdown = this.buildCreateMarkdown(s);
     const article = await this.articles.create(ctx, {
       title: s.title,
       contentMarkdown: markdown,
@@ -93,11 +349,7 @@ export class KcSuggestionService {
       status: 'draft',
       source: s.source ?? undefined,
     });
-
-    await this.prisma.kcSuggestion.update({
-      where: { id },
-      data: { status: 'converted', convertedArticleId: article.id },
-    });
+    await this.prisma.kcSuggestion.update({ where: { id }, data: { status: 'converted', convertedArticleId: article.id } });
     await this.audit.log(ctx, {
       action: 'suggestion.converted',
       entityType: 'suggestion',

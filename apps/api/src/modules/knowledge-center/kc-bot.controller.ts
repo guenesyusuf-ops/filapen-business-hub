@@ -142,7 +142,17 @@ export class KcBotController {
   @Post('suggestions')
   async suggest(
     @Headers('authorization') authHeader: string,
-    @Body() body: { title: string; problem?: string; proposedSolution?: string; rationale?: string; productId?: string },
+    @Body()
+    body: {
+      title: string;
+      problem?: string;
+      proposedSolution?: string;
+      rationale?: string;
+      productId?: string;
+      source?: string;
+      changeType?: string;
+      targets?: Array<{ knowledgeId: string; baseVersion?: number; proposedTitle?: string; proposedContent?: string; note?: string }>;
+    },
   ) {
     const ctx = await this.botAuth.extractContext(authHeader);
     this.botAuth.assertScope(ctx, 'suggest');

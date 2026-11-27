@@ -229,13 +229,62 @@ export class KcBotService {
    * der Vorschlag landet immer mit Status 'new' im Lernsystem. Mehrfach
    * eingereichte, offene Vorschlaege (gleicher Titel) werden erkannt und NICHT
    * doppelt angelegt; stattdessen wird der bestehende zurueckgegeben.
+   *
+   * Unterstuetzt Aenderungstypen: create (neu), update (ersetzen), extend
+   * (ergaenzen), archive (archivieren). Fuer update/extend/archive referenziert
+   * der Bot bestehende Eintraege ueber ihre Wissens-ID (z. B. "KC-0012").
    */
   async submitSuggestion(
     bot: KcBotContext,
-    input: { title: string; problem?: string; proposedSolution?: string; rationale?: string; productId?: string },
+    input: {
+      title: string;
+      problem?: string;
+      proposedSolution?: string;
+      rationale?: string;
+      productId?: string;
+      source?: string;
+      changeType?: string;
+      targets?: Array<{ knowledgeId: string; baseVersion?: number; proposedTitle?: string; proposedContent?: string; note?: string }>;
+    },
   ) {
     if (!input.title?.trim()) throw new BadRequestException('Titel erforderlich');
     const title = input.title.trim();
+    const changeType = ['create', 'update', 'extend', 'archive'].includes(input.changeType ?? '')
+      ? (input.changeType as string)
+      : 'create';
+
+    // Fuer update/extend/archive muessen bestehende Eintraege referenziert werden.
+    let targetArticleIds: string[] = [];
+    let changes: any = null;
+    if (changeType !== 'create') {
+      const targets = input.targets ?? [];
+      if (targets.length === 0) {
+        throw new BadRequestException(`changeType "${changeType}" erfordert mindestens einen Ziel-Eintrag (targets[].knowledgeId).`);
+      }
+      const resolved: any[] = [];
+      const missing: string[] = [];
+      for (const t of targets) {
+        const kid = (t.knowledgeId ?? '').trim();
+        if (!kid) { missing.push('(leer)'); continue; }
+        const art = await this.prisma.kcArticle.findFirst({
+          where: { orgId: bot.orgId, knowledgeId: kid },
+          select: { id: true, knowledgeId: true },
+        });
+        if (!art) { missing.push(kid); continue; }
+        const max = await this.prisma.kcArticleVersion.aggregate({ where: { articleId: art.id }, _max: { versionNum: true } });
+        resolved.push({
+          articleId: art.id,
+          knowledgeId: art.knowledgeId,
+          baseVersionNum: max._max.versionNum ?? 1,
+          proposedTitle: t.proposedTitle ?? null,
+          proposedContent: t.proposedContent ?? null,
+          note: t.note ?? null,
+        });
+      }
+      if (missing.length) throw new BadRequestException(`Unbekannte Wissens-ID(s): ${missing.join(', ')}`);
+      targetArticleIds = resolved.map((r) => r.articleId);
+      changes = resolved;
+    }
 
     // Duplikatpruefung: offener Vorschlag (new/reviewing/deferred) desselben Bots mit gleichem Titel.
     const existing = await this.prisma.kcSuggestion.findFirst({
@@ -259,7 +308,11 @@ export class KcBotService {
         problem: input.problem ?? null,
         proposedSolution: input.proposedSolution ?? null,
         rationale: input.rationale ?? null,
+        source: input.source ?? null,
         productId: input.productId ?? null,
+        changeType,
+        targetArticleIds,
+        changes: changes ?? undefined,
         actorType: 'bot',
         createdByName: bot.name,
       },
@@ -277,7 +330,7 @@ export class KcBotService {
         },
       })
       .catch(() => undefined);
-    return { id: row.id, status: row.status, duplicate: false };
+    return { id: row.id, status: row.status, changeType: row.changeType, duplicate: false };
   }
 
   /** Status der vom Bot selbst eingereichten Vorschlaege (Scope 'suggest'). */
@@ -296,6 +349,8 @@ export class KcBotService {
           id: true,
           title: true,
           status: true,
+          changeType: true,
+          targetArticleIds: true,
           productId: true,
           convertedArticleId: true,
           createdAt: true,

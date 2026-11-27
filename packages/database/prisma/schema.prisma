@@ -5717,10 +5717,15 @@ model KcSuggestion {
   source             String?            @db.Text
   linkedArticleId    String?            @map("linked_article_id") @db.Uuid
   status             KcSuggestionStatus @default(new)
+  changeType         String             @default("create") @map("change_type") @db.VarChar(20) // create | update | extend | archive
+  targetArticleIds   String[]           @default([]) @map("target_article_ids") @db.Uuid // betroffene Eintraege
+  changes            Json?              @db.JsonB // pro Eintrag: {articleId, knowledgeId, baseVersionNum, proposedTitle?, proposedContent?, note?, resultVersionNum?}
   actorType          String             @default("user") @map("actor_type") @db.VarChar(20)
   createdById        String?            @map("created_by") @db.Uuid
   createdByName      String?            @map("created_by_name") @db.VarChar(255)
   convertedArticleId String?            @map("converted_article_id") @db.Uuid
+  appliedByName      String?            @map("applied_by_name") @db.VarChar(255) // Freigebende Person
+  appliedAt          DateTime?          @map("applied_at") @db.Timestamptz
   createdAt          DateTime           @default(now()) @map("created_at") @db.Timestamptz
   updatedAt          DateTime           @updatedAt @map("updated_at") @db.Timestamptz
 

@@ -8,7 +8,7 @@ export function buildBotOpenApi(baseUrl = 'https://business.filapen.de/api/knowl
     openapi: '3.1.0',
     info: {
       title: 'Filapen Knowledge Center — Bot API',
-      version: '1.0.0',
+      version: '1.1.0',
       description:
         'Nur-Lese-Zugriff auf freigegebenes (aktives) Unternehmenswissen für KI-Assistenten ' +
         '(z. B. Grokbot, Kundenservice-Bot „Lea"). Liefert ausschließlich AKTIVE, gültige ' +
@@ -216,18 +216,53 @@ export function buildBotOpenApi(baseUrl = 'https://business.filapen.de/api/knowl
           description:
             'Reicht einen Lernvorschlag ins Lernsystem ein (Status „new"). Erfordert Scope „suggest". ' +
             'Der Vorschlag wird NIEMALS automatisch veröffentlicht — Yusuf oder Kris geben ihn frei oder lehnen ihn ab. ' +
+            'Unterstützt vier Änderungstypen über das Feld changeType: create (neues Wissen), update ' +
+            '(bestehendes Wissen ersetzen), extend (bestehendes Wissen ergänzen), archive (veraltetes Wissen archivieren). ' +
+            'Für update/extend/archive MÜSSEN bestehende Einträge über targets[].knowledgeId referenziert werden ' +
+            '(z. B. „KC-0012"); je Eintrag können proposedTitle/proposedContent/note angegeben werden. ' +
             'Mehrfach eingereichte, noch offene Vorschläge mit gleichem Titel werden erkannt und nicht doppelt angelegt (duplicate=true).',
           requestBody: {
             required: true,
             content: {
               'application/json': {
                 schema: { $ref: '#/components/schemas/SuggestionInput' },
-                example: {
-                  title: 'Hinweis zu Filament-Verstopfung ergänzen',
-                  problem: 'Kunden fragen häufig nach verstopfter Düse beim FP-03.',
-                  proposedSolution: 'Schritt-für-Schritt: Düse erhitzen, Reinigungsnadel verwenden …',
-                  rationale: 'Kommt laut Tickets mehrfach pro Woche vor.',
-                  productId: null,
+                examples: {
+                  create: {
+                    summary: 'Neues Wissen (create)',
+                    value: {
+                      changeType: 'create',
+                      title: 'Hinweis zu Filament-Verstopfung ergänzen',
+                      problem: 'Kunden fragen häufig nach verstopfter Düse beim FP-03.',
+                      proposedSolution: 'Schritt-für-Schritt: Düse erhitzen, Reinigungsnadel verwenden …',
+                      rationale: 'Kommt laut Tickets mehrfach pro Woche vor.',
+                      source: 'Zendesk #4821, #4833',
+                      productId: null,
+                    },
+                  },
+                  update: {
+                    summary: 'Bestehendes Wissen ersetzen (update)',
+                    value: {
+                      changeType: 'update',
+                      title: 'Spam-Regel präzisieren',
+                      rationale: 'Spam darf nicht endgültig gelöscht werden.',
+                      source: 'Interne Richtlinie 2026-11',
+                      targets: [
+                        { knowledgeId: 'KC-0005', proposedContent: 'Spam ausschließlich in den Papierkorb verschieben. Keine endgültige Löschung.', note: 'Löschregel entfernen.' },
+                      ],
+                    },
+                  },
+                  extend: {
+                    summary: 'Bestehendes Wissen ergänzen (extend)',
+                    value: {
+                      changeType: 'extend',
+                      title: 'Eskalationsweg ergänzen',
+                      targets: [{ knowledgeId: 'KC-0007', proposedContent: '\n## Eskalation\nUneinigkeit zwischen Lea und Grokbot an Kris eskalieren.' }],
+                    },
+                  },
+                  archive: {
+                    summary: 'Veraltetes Wissen archivieren (archive)',
+                    value: { changeType: 'archive', title: 'Veraltete Sonderaktion entfernen', targets: [{ knowledgeId: 'KC-0099', note: 'Aktion ausgelaufen.' }] },
+                  },
                 },
               },
             },
@@ -357,9 +392,29 @@ export function buildBotOpenApi(baseUrl = 'https://business.filapen.de/api/knowl
           required: ['title'],
           properties: {
             title: { type: 'string', description: 'Pflichtfeld. Kurzer, eindeutiger Titel des Vorschlags.' },
+            changeType: {
+              type: 'string', enum: ['create', 'update', 'extend', 'archive'], default: 'create',
+              description: 'Art der Änderung. create=neu, update=ersetzen, extend=ergänzen, archive=archivieren. Für update/extend/archive ist targets erforderlich.',
+            },
+            targets: {
+              type: 'array',
+              description: 'Betroffene bestehende Einträge (nur für update/extend/archive).',
+              items: {
+                type: 'object',
+                required: ['knowledgeId'],
+                properties: {
+                  knowledgeId: { type: 'string', description: 'Wissens-ID des Ziel-Eintrags, z. B. „KC-0012".' },
+                  baseVersion: { type: 'integer', description: 'Optional. Versionsnummer, auf der der Vorschlag basiert (für Konfliktprüfung; sonst automatisch gesetzt).' },
+                  proposedTitle: { type: 'string', description: 'Optional. Neuer Titel.' },
+                  proposedContent: { type: 'string', description: 'Vorgeschlagener neuer Inhalt (update) bzw. Ergänzung (extend). Bei archive nicht nötig.' },
+                  note: { type: 'string', description: 'Optional. Hinweis an die freigebende Person.' },
+                },
+              },
+            },
             problem: { type: 'string', description: 'Optional. Welches Problem/welche Lücke wird adressiert?' },
-            proposedSolution: { type: 'string', description: 'Optional. Vorgeschlagene Antwort/Regel/Lösung.' },
-            rationale: { type: 'string', description: 'Optional. Begründung / Belege (z. B. Häufigkeit in Tickets).' },
+            proposedSolution: { type: 'string', description: 'Optional (v. a. create). Vorgeschlagene Antwort/Regel/Lösung.' },
+            rationale: { type: 'string', description: 'Optional. Begründung der Änderung / Belege.' },
+            source: { type: 'string', description: 'Optional. Quellen und Referenzen (z. B. Ticket-Nummern, Richtlinie).' },
             productId: { type: 'string', format: 'uuid', nullable: true, description: 'Optional. Bezug zu einem Produkt.' },
           },
         },
@@ -368,6 +423,7 @@ export function buildBotOpenApi(baseUrl = 'https://business.filapen.de/api/knowl
           properties: {
             id: { type: 'string', format: 'uuid' },
             status: { type: 'string', enum: ['new', 'reviewing', 'approved', 'rejected', 'deferred', 'converted'] },
+            changeType: { type: 'string', enum: ['create', 'update', 'extend', 'archive'] },
             duplicate: { type: 'boolean', description: 'true, wenn ein offener Vorschlag gleichen Titels bereits existierte (kein neuer angelegt).' },
           },
         },
@@ -377,6 +433,8 @@ export function buildBotOpenApi(baseUrl = 'https://business.filapen.de/api/knowl
             id: { type: 'string', format: 'uuid' },
             title: { type: 'string' },
             status: { type: 'string', enum: ['new', 'reviewing', 'approved', 'rejected', 'deferred', 'converted'] },
+            changeType: { type: 'string', enum: ['create', 'update', 'extend', 'archive'] },
+            targetArticleIds: { type: 'array', items: { type: 'string', format: 'uuid' } },
             productId: { type: 'string', format: 'uuid', nullable: true },
             convertedArticleId: { type: 'string', format: 'uuid', nullable: true },
             createdAt: { type: 'string', format: 'date-time' },
