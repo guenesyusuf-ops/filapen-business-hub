@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuditService } from './cs-audit.service';
 import { CsBotContext } from './cs-auth';
 import { CsDraftService } from './cs-draft.service';
+import { CsService } from './cs.service';
 
 const DECISIONS = ['approved', 'revision_required', 'escalate_kris', 'escalate_yusuf', 'blocked'];
 const ACTION_INTEGRATION: Record<string, string> = {
@@ -18,6 +19,7 @@ export class CsApprovalService {
     private readonly prisma: PrismaService,
     private readonly audit: CsAuditService,
     private readonly drafts: CsDraftService,
+    private readonly cs: CsService,
   ) {}
 
   /**
@@ -148,7 +150,7 @@ export class CsApprovalService {
       return { allowed: false, reason, checks, executionId: execId };
     };
 
-    const settings = await this.prisma.csSettings.findUnique({ where: { orgId: bot.orgId } });
+    const settings = await this.cs.ensureSettings(bot.orgId);
     const ticket = await this.prisma.csTicket.findFirst({ where: { id: input.ticketId, orgId: bot.orgId } });
     const draft = await this.prisma.csDraft.findFirst({ where: { id: input.draftId, orgId: bot.orgId } });
     const approval = draft
