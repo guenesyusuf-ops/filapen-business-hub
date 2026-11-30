@@ -5808,6 +5808,11 @@ model CsSettings {
   waitMinutes              Int      @default(60) @map("wait_minutes")
   firstReminderHours       Int      @default(48) @map("first_reminder_hours")
   reminderIntervalsEnabled Boolean  @default(false) @map("reminder_intervals_enabled")
+  reminderIntervalHours    Int      @default(48) @map("reminder_interval_hours")
+  autoOrchestration        Boolean  @default(false) @map("auto_orchestration")
+  webhookLeaUrl            String?  @map("webhook_lea_url") @db.VarChar(500)
+  webhookGrokbotUrl        String?  @map("webhook_grokbot_url") @db.VarChar(500)
+  webhookSecretHash        String?  @map("webhook_secret_hash") @db.VarChar(128)
   config                   Json?    @db.JsonB
   updatedBy                String?  @map("updated_by") @db.Uuid
   updatedByName            String?  @map("updated_by_name") @db.VarChar(255)
@@ -5858,6 +5863,7 @@ model CsTicket {
   externalThreadId String?  @map("external_thread_id") @db.VarChar(255)
   dedupKey        String?   @map("dedup_key") @db.VarChar(400)
   simulated       Boolean   @default(true)
+  receivedAtSource String   @default("simulated") @map("received_at_source") @db.VarChar(20)
   firstMessageAt  DateTime? @map("first_message_at") @db.Timestamptz
   resolvedAt      DateTime? @map("resolved_at") @db.Timestamptz
   metadata        Json?     @db.JsonB
@@ -5887,6 +5893,7 @@ model CsTicketMessage {
   body              String?   @db.Text
   attachments       Json?     @db.JsonB
   receivedAt        DateTime? @map("received_at") @db.Timestamptz
+  receivedAtSource  String    @default("simulated") @map("received_at_source") @db.VarChar(20)
   createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
   ticket CsTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
@@ -6057,4 +6064,60 @@ model CsAuditLog {
   @@index([orgId, createdAt])
   @@index([orgId, ticketId])
   @@map("cs_audit_logs")
+}
+
+model CsBotTask {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId          String    @map("org_id") @db.Uuid
+  ticketId       String?   @map("ticket_id") @db.Uuid
+  draftId        String?   @map("draft_id") @db.Uuid
+  approvalId     String?   @map("approval_id") @db.Uuid
+  type           String    @db.VarChar(40)
+  targetRole     String    @map("target_role") @db.VarChar(20)
+  status         String    @default("queued") @db.VarChar(20)
+  priority       Int       @default(0)
+  attempts       Int       @default(0)
+  maxAttempts    Int       @default(5) @map("max_attempts")
+  availableAt    DateTime  @default(now()) @map("available_at") @db.Timestamptz
+  leaseExpiresAt DateTime? @map("lease_expires_at") @db.Timestamptz
+  claimedBy      String?   @map("claimed_by") @db.VarChar(60)
+  dedupKey       String?   @map("dedup_key") @db.VarChar(200)
+  idempotencyKey String?   @map("idempotency_key") @db.VarChar(200)
+  payload        Json?     @db.JsonB
+  lastError      String?   @map("last_error") @db.VarChar(500)
+  result         Json?     @db.JsonB
+  dispatchedAt   DateTime? @map("dispatched_at") @db.Timestamptz
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@index([orgId, targetRole, status, availableAt])
+  @@index([orgId, ticketId])
+  @@map("cs_bot_tasks")
+}
+
+model CsConditionConfirmation {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId         String   @map("org_id") @db.Uuid
+  ticketId      String   @map("ticket_id") @db.Uuid
+  approvalId    String?  @map("approval_id") @db.Uuid
+  conditionKey  String   @map("condition_key") @db.VarChar(120)
+  confirmedBy   String?  @map("confirmed_by") @db.VarChar(255)
+  confirmedById String?  @map("confirmed_by_id") @db.Uuid
+  note          String?  @db.Text
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([orgId, ticketId, conditionKey])
+  @@map("cs_condition_confirmations")
+}
+
+model KcReleaseCounter {
+  orgId       String   @id @map("org_id") @db.Uuid
+  revision    BigInt   @default(0)
+  signature   String?  @db.VarChar(64)
+  fingerprint String?  @db.VarChar(128)
+  entryCount  Int      @default(0) @map("entry_count")
+  computedAt  DateTime @default(now()) @map("computed_at") @db.Timestamptz
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@map("kc_release_counter")
 }

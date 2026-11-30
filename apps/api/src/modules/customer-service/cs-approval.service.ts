@@ -2,9 +2,11 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException 
 import { createHash } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuditService } from './cs-audit.service';
-import { CsBotContext } from './cs-auth';
+import { CsAuthContext, CsBotContext } from './cs-auth';
 import { CsDraftService } from './cs-draft.service';
 import { CsService } from './cs.service';
+import { CsOrchestratorService } from './cs-orchestrator.service';
+import { computeKcReleaseSignature } from '../knowledge-center/kc-release.util';
 
 const DECISIONS = ['approved', 'revision_required', 'escalate_kris', 'escalate_yusuf', 'blocked'];
 const ACTION_INTEGRATION: Record<string, string> = {
@@ -28,6 +30,23 @@ const WAIT_EXEMPTION_REASONS = new Set([
   'address_change_confirmation', // erfolgreiche Änderung bestätigen
 ]);
 
+// Strukturierte, serverseitig prüfbare Pflichtbedingungen. Eine Freitext-
+// begründung ersetzt NIEMALS eine dieser technischen Bedingungen. Unbekannte oder
+// unvollständige Bedingungen werden bei der Freigabe abgelehnt und im Gate als
+// „nicht erfüllt" behandelt (fail-safe → Ausführung blockiert).
+const CONDITION_TYPES = new Set(['staff_answered', 'escalation_completed', 'manual_check', 'ticket_status', 'order_not_shipped']);
+
+function validateConditions(conds: any[]): void {
+  for (const c of conds) {
+    if (!c || typeof c !== 'object' || Array.isArray(c)) throw new BadRequestException('Pflichtbedingung muss ein Objekt mit "type" sein.');
+    if (!CONDITION_TYPES.has(c.type)) throw new BadRequestException(`Unbekannter Bedingungstyp "${c.type}". Zulässig: ${[...CONDITION_TYPES].join(', ')}.`);
+    if (c.type === 'staff_answered' && !String(c.staffRequestId ?? '').trim()) throw new BadRequestException('Bedingung staff_answered benötigt staffRequestId.');
+    if (c.type === 'escalation_completed' && !String(c.assignee ?? '').trim()) throw new BadRequestException('Bedingung escalation_completed benötigt assignee.');
+    if (c.type === 'manual_check' && !String(c.key ?? '').trim()) throw new BadRequestException('Bedingung manual_check benötigt einen eindeutigen key.');
+    if (c.type === 'ticket_status' && !String(c.value ?? '').trim()) throw new BadRequestException('Bedingung ticket_status benötigt value.');
+  }
+}
+
 @Injectable()
 export class CsApprovalService {
   constructor(
@@ -35,6 +54,7 @@ export class CsApprovalService {
     private readonly audit: CsAuditService,
     private readonly drafts: CsDraftService,
     private readonly cs: CsService,
+    private readonly orchestrator: CsOrchestratorService,
   ) {}
 
   /**
@@ -42,13 +62,17 @@ export class CsApprovalService {
    * SELBSTFREIGABE-SPERRE: der prüfende Bot darf nicht der Ersteller des Entwurfs
    * sein und muss Rolle "grokbot" haben. Prüfsumme wird serverseitig berechnet.
    */
-  /** Signatur des aktuellen KC-Wissensstands (max. Änderungszeit + Anzahl aktiver Einträge). */
+  /**
+   * Vollständige, deterministische Signatur des aktiven KC-Wissensstands
+   * (je Eintrag knowledgeId + Version + Inhaltsprüfsumme, ohne Mengenbegrenzung).
+   * Identische Berechnung wie in der Bot-Release-Ansicht (gemeinsames Util), damit
+   * Entscheidungs- und Ausführungsprüfung nie voneinander abweichen.
+   */
   private async kcReleaseSig(orgId: string): Promise<string> {
-    const agg = await this.prisma.kcArticle.aggregate({ where: { orgId, status: 'active', archivedAt: null }, _max: { updatedAt: true }, _count: { _all: true } });
-    return createHash('sha256').update(`${agg._max.updatedAt?.toISOString() ?? 'none'}:${agg._count._all}`).digest('hex');
+    return (await computeKcReleaseSignature(this.prisma, orgId)).signature;
   }
 
-  /** Prüft, ob eine Freigabe-Vorbedingung (z. B. erfolgte Eskalation) erfüllt ist. */
+  /** Prüft serverseitig, ob eine strukturierte Pflichtbedingung erfüllt ist. */
   private async conditionMet(orgId: string, ticketId: string, c: any): Promise<boolean> {
     if (!c || typeof c !== 'object') return false;
     if (c.type === 'staff_answered' && c.staffRequestId) {
@@ -59,7 +83,35 @@ export class CsApprovalService {
       const sr = await this.prisma.csStaffRequest.findFirst({ where: { orgId, ticketId, assignee: c.assignee, status: 'answered' }, select: { id: true } });
       return !!sr;
     }
-    return false; // unbekannte Bedingung → nicht erfüllt (fail-safe)
+    if (c.type === 'manual_check' && c.key) {
+      // Nicht automatisch prüfbar → benötigt eine protokollierte Bestätigung durch
+      // einen Hub-Mitarbeiter (Owner/Admin). Ohne Bestätigung bleibt sie offen.
+      const conf = await this.prisma.csConditionConfirmation.findFirst({ where: { orgId, ticketId, conditionKey: String(c.key) }, select: { id: true } });
+      return !!conf;
+    }
+    if (c.type === 'ticket_status' && c.value) {
+      const t = await this.prisma.csTicket.findFirst({ where: { id: ticketId, orgId }, select: { status: true } });
+      return !!t && t.status === c.value;
+    }
+    if (c.type === 'order_not_shipped') {
+      const t = await this.prisma.csTicket.findFirst({ where: { id: ticketId, orgId }, select: { metadata: true } });
+      return !!t && (t.metadata as any)?.orderShipped !== true;
+    }
+    return false; // unbekannte/unvollständige Bedingung → nicht erfüllt (fail-safe)
+  }
+
+  /** Hub-Mitarbeiter bestätigt eine manual_check-Pflichtbedingung (protokolliert). */
+  async confirmCondition(ctx: CsAuthContext, approvalId: string, conditionKey: string, note?: string) {
+    const approval = await this.prisma.csApproval.findFirst({ where: { id: approvalId, orgId: ctx.orgId } });
+    if (!approval) throw new NotFoundException('Freigabe nicht gefunden');
+    const conds = Array.isArray(approval.requiredConditions) ? (approval.requiredConditions as any[]) : [];
+    const match = conds.find((c) => c?.type === 'manual_check' && String(c?.key) === conditionKey);
+    if (!match) throw new BadRequestException('Keine manual_check-Bedingung mit diesem key in der Freigabe.');
+    const conf = await this.prisma.csConditionConfirmation.create({
+      data: { orgId: ctx.orgId, ticketId: approval.ticketId, approvalId, conditionKey, confirmedBy: ctx.name ?? ctx.email, confirmedById: ctx.userId, note: note ?? null },
+    });
+    await this.audit.log(ctx.orgId, { actorType: 'user', actorId: ctx.userId, actorName: ctx.name, action: 'condition.confirmed', entityType: 'approval', entityId: approvalId, ticketId: approval.ticketId, summary: `Pflichtbedingung bestätigt: ${conditionKey}` });
+    return { id: conf.id, conditionKey, confirmedAt: conf.createdAt };
   }
 
   async submitDecision(
@@ -103,6 +155,13 @@ export class CsApprovalService {
       }
       waitExemption = true;
       waitExemptionReason = reason;
+    }
+
+    // Strukturierte Pflichtbedingungen validieren (nur bei Freigabe). Fehlerhafte/
+    // unbekannte Bedingungen werden hier abgelehnt — eine Freitextbegründung ersetzt
+    // niemals eine strukturierte, serverseitig prüfbare Bedingung.
+    if (input.decision === 'approved' && Array.isArray(input.requiredConditions)) {
+      validateConditions(input.requiredConditions);
     }
 
     const releaseSig = await this.kcReleaseSig(bot.orgId);
@@ -155,6 +214,21 @@ export class CsApprovalService {
     });
 
     await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: `approval.${input.decision}`, entityType: 'approval', entityId: approval.id, ticketId: draft.ticketId, summary: `Entwurf v${draft.versionNum} → ${input.decision}`, metadata: { draftId: draft.id, checksum: serverChecksum } });
+
+    // AUTOMATISCHE AUFTRAGSSTEUERUNG: Folgeauftrag für Lea/Mitarbeiter einreihen,
+    // damit die Entscheidung ohne manuelle Chatnachricht weiterläuft.
+    try {
+      if (input.decision === 'approved') {
+        await this.orchestrator.enqueue(bot.orgId, { type: 'decision_ready', targetRole: 'lea', ticketId: draft.ticketId, draftId: draft.id, approvalId: approval.id, dedupKey: `decision:${approval.id}`, payload: { decision: 'approved' } });
+        await this.orchestrator.dispatchWebhook(bot.orgId, 'lea', approval.id, { kind: 'decision_ready', ticketId: draft.ticketId, draftId: draft.id });
+      } else if (input.decision === 'revision_required') {
+        await this.orchestrator.enqueue(bot.orgId, { type: 'revise', targetRole: 'lea', ticketId: draft.ticketId, draftId: draft.id, dedupKey: `revise:${draft.id}`, payload: { correctionNotes: input.correctionNotes ?? null } });
+        await this.orchestrator.dispatchWebhook(bot.orgId, 'lea', draft.id, { kind: 'revise', ticketId: draft.ticketId, draftId: draft.id });
+      } else if (input.decision === 'escalate_kris' || input.decision === 'escalate_yusuf') {
+        await this.orchestrator.enqueue(bot.orgId, { type: 'escalation_notify', targetRole: 'staff', ticketId: draft.ticketId, dedupKey: `escalate:${draft.ticketId}:${input.decision}`, payload: { assignee: input.decision === 'escalate_kris' ? 'kris' : 'yusuf', correctionNotes: input.correctionNotes ?? null } });
+      }
+    } catch { /* Orchestrierung ist best-effort; Entscheidung bleibt gültig. */ }
+
     return { id: approval.id, decision: approval.decision, draftId: draft.id, checksum: serverChecksum, valid: approval.valid };
   }
 

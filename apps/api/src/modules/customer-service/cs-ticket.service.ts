@@ -40,6 +40,49 @@ export class CsTicketService {
     return `FT-${Date.now()}`;
   }
 
+  /**
+   * Serverseitige Validierung der Eingangszeit (Punkt 4). Verhindert frei
+   * manipulierbare Zeitstempel: Zukunfts- und unplausible Zeiten werden abgelehnt
+   * (und blockieren damit die weitere Verarbeitung). Simulierte Zeitverläufe sind
+   * nur außerhalb des Produktivbetriebs zulässig und werden eindeutig als
+   * "simulated" gekennzeichnet. Im Produktivbetrieb muss der Zeitstempel aus einer
+   * vertrauenswürdigen Integration stammen (derzeit nicht angebunden → abgelehnt).
+   */
+  private resolveReceivedAt(raw: string | undefined, mode: string, forceSimulated: boolean): { date: Date; source: string } {
+    const SKEW_MS = 120_000; // 2 Min. Uhren-Toleranz
+    const prod = mode === 'production' && !forceSimulated;
+    if (raw == null || raw === '') {
+      return { date: new Date(), source: prod ? 'server' : 'simulated' };
+    }
+    const d = new Date(raw);
+    if (isNaN(d.getTime())) throw new BadRequestException('ungueltige_eingangszeit: Zeitstempel nicht interpretierbar.');
+    if (d.getTime() - Date.now() > SKEW_MS) throw new BadRequestException('eingangszeit_in_zukunft: Eingangszeit darf nicht in der Zukunft liegen.');
+    if (Date.now() - d.getTime() > 2 * 365 * 24 * 3600 * 1000) throw new BadRequestException('eingangszeit_unplausibel: Eingangszeit zu weit in der Vergangenheit.');
+    if (prod) {
+      // Produktiv: ein frei übergebener Zeitstempel ist keine vertrauenswürdige Quelle.
+      throw new BadRequestException('eingangszeit_keine_vertrauensquelle: Im Produktivbetrieb muss die Eingangszeit aus einer angebundenen Integration stammen.');
+    }
+    return { date: d, source: 'simulated' };
+  }
+
+  /**
+   * Korrektur einer relevanten Eingangszeit (Punkt 4): dokumentiert und entwertet
+   * bestehende offene Freigaben des Tickets (die auf der alten Zeit beruhten).
+   */
+  async correctReceivedAt(orgId: string, ticketId: string, newReceivedAt: string, actor: { name?: string | null; userId?: string }) {
+    const ticket = await this.prisma.csTicket.findFirst({ where: { id: ticketId, orgId } });
+    if (!ticket) throw new NotFoundException('Ticket nicht gefunden');
+    const settings = await this.prisma.csSettings.findUnique({ where: { orgId } });
+    const { date } = this.resolveReceivedAt(newReceivedAt, settings?.mode ?? 'setup', true);
+    const old = ticket.firstMessageAt;
+    await this.prisma.$transaction(async (tx) => {
+      await tx.csTicket.update({ where: { id: ticketId }, data: { firstMessageAt: date } });
+      await tx.csApproval.updateMany({ where: { orgId, ticketId, valid: true, usedAt: null }, data: { valid: false, invalidatedReason: 'received_at_corrected' } });
+    });
+    await this.audit.log(orgId, { actorType: 'user', actorId: actor.userId, actorName: actor.name, action: 'ticket.received_at_corrected', entityType: 'ticket', entityId: ticketId, ticketId, summary: `${ticket.ticketNo}: Eingangszeit ${old?.toISOString() ?? 'n/a'} → ${date.toISOString()}`, metadata: { old: old?.toISOString() ?? null, new: date.toISOString() } });
+    return { ticketId, firstMessageAt: date, invalidatedApprovals: true };
+  }
+
   private dedupKey(input: InboundInput): string | null {
     const ch = (input.channel || 'email').toLowerCase();
     if (input.externalThreadId) return `${ch}:thread:${input.externalThreadId}`;
@@ -55,6 +98,10 @@ export class CsTicketService {
   async createOrAppend(orgId: string, input: InboundInput, actor: { name?: string | null }, forceSimulated: boolean) {
     const dedup = this.dedupKey(input);
     const simulated = forceSimulated ? true : input.simulated ?? true;
+
+    // Eingangszeit serverseitig validieren (Zukunft/unplausibel → Ablehnung).
+    const settings = await this.prisma.csSettings.findUnique({ where: { orgId } });
+    const received = this.resolveReceivedAt(input.receivedAt, settings?.mode ?? 'setup', forceSimulated);
 
     let ticket = dedup ? await this.prisma.csTicket.findFirst({ where: { orgId, dedupKey: dedup } }) : null;
     let created = false;
@@ -76,7 +123,8 @@ export class CsTicketService {
           externalThreadId: input.externalThreadId ?? null,
           dedupKey: dedup,
           simulated,
-          firstMessageAt: input.receivedAt ? new Date(input.receivedAt) : new Date(),
+          receivedAtSource: received.source,
+          firstMessageAt: received.date,
           createdByName: actor.name ?? null,
         },
       });
@@ -101,7 +149,8 @@ export class CsTicketService {
         subject: input.subject ?? null,
         body: input.body ?? null,
         attachments: input.attachments ?? undefined,
-        receivedAt: input.receivedAt ? new Date(input.receivedAt) : new Date(),
+        receivedAt: received.date,
+        receivedAtSource: received.source,
       },
     });
     // Neue Kundennachricht → bestehende offene Freigaben dieses Tickets ungültig machen.

@@ -2,6 +2,8 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuthContext } from './cs-auth';
 import { CsAuditService } from './cs-audit.service';
+import { CsOrchestratorService } from './cs-orchestrator.service';
+import { computeKcReleaseSignature } from '../knowledge-center/kc-release.util';
 
 export type CsMode = 'setup' | 'test' | 'production';
 const MODES: CsMode[] = ['setup', 'test', 'production'];
@@ -9,7 +11,43 @@ const INTEGRATION_KEYS = ['email', 'shopify', 'dhl', 'tiktok', 'knowledge-center
 
 @Injectable()
 export class CsService {
-  constructor(private readonly prisma: PrismaService, private readonly audit: CsAuditService) {}
+  constructor(private readonly prisma: PrismaService, private readonly audit: CsAuditService, private readonly orchestrator: CsOrchestratorService) {}
+
+  /**
+   * Live-Systemstatus für Bots (Punkt 2): authentifiziert, AUSSCHLIESSLICH LESEND.
+   * Enthält keine Zugangsdaten/Geheimnisse (nur Booleans, ob etwas konfiguriert ist).
+   * Bots dürfen diese Werte lesen, aber nicht verändern.
+   */
+  async systemStatus(orgId: string) {
+    const s = await this.ensureSettings(orgId);
+    const [integrations, release, queue, counter] = await Promise.all([
+      this.prisma.csIntegration.findMany({ where: { orgId }, select: { key: true, status: true }, orderBy: { key: 'asc' } }),
+      computeKcReleaseSignature(this.prisma, orgId),
+      this.orchestrator.stats(orgId),
+      this.prisma.kcReleaseCounter.findUnique({ where: { orgId }, select: { revision: true } }),
+    ]);
+    return {
+      serverTimeUtc: new Date().toISOString(),
+      mode: s.mode,
+      notAus: s.killSwitch,
+      // „Echter E-Mail-Versand" nur dann, wenn Produktivbetrieb UND freigeschaltet.
+      realEmailSendEnabled: s.mode === 'production' && s.emailSendEnabled && !s.killSwitch,
+      emailSendConfigured: s.emailSendEnabled,
+      simulationActive: s.mode !== 'production' || s.killSwitch,
+      integrations: integrations.map((i) => ({ key: i.key, status: i.status })),
+      productiveIntegrationsConnected: integrations.filter((i) => i.key !== 'knowledge-center' && i.status === 'connected').map((i) => i.key),
+      emailWaitMinutes: s.waitMinutes,
+      firstReminderHours: s.firstReminderHours,
+      reminderIntervalHours: s.reminderIntervalHours,
+      recurringRemindersEnabled: s.reminderIntervalsEnabled,
+      knowledgeRelease: { signature: release.signature, revision: counter ? Number(counter.revision) : 0, activeCount: release.entryCount, lastUpdatedAt: release.lastUpdatedAt },
+      autoOrchestration: {
+        enabled: s.autoOrchestration,
+        webhookConfigured: { lea: !!s.webhookLeaUrl, grokbot: !!s.webhookGrokbotUrl, secret: !!s.webhookSecretHash },
+        queue,
+      },
+    };
+  }
 
   /** Einstellungen sicherstellen (Singleton je Org). Startet im EINRICHTUNGSMODUS. */
   async ensureSettings(orgId: string) {
@@ -43,15 +81,17 @@ export class CsService {
     return updated;
   }
 
-  async updateConfig(ctx: CsAuthContext, data: { waitMinutes?: number; firstReminderHours?: number; reminderIntervalsEnabled?: boolean; emailSendEnabled?: boolean }) {
+  async updateConfig(ctx: CsAuthContext, data: { waitMinutes?: number; firstReminderHours?: number; reminderIntervalHours?: number; reminderIntervalsEnabled?: boolean; emailSendEnabled?: boolean; autoOrchestration?: boolean }) {
     await this.ensureSettings(ctx.orgId);
     const updated = await this.prisma.csSettings.update({
       where: { orgId: ctx.orgId },
       data: {
         waitMinutes: data.waitMinutes,
         firstReminderHours: data.firstReminderHours,
+        reminderIntervalHours: data.reminderIntervalHours,
         reminderIntervalsEnabled: data.reminderIntervalsEnabled,
         emailSendEnabled: data.emailSendEnabled,
+        autoOrchestration: data.autoOrchestration,
         updatedBy: ctx.userId,
         updatedByName: ctx.name,
       },

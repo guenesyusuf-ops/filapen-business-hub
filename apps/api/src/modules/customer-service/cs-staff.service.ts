@@ -74,7 +74,8 @@ export class CsStaffService {
   async rollOverdue(orgId: string) {
     const settings = await this.prisma.csSettings.findUnique({ where: { orgId } });
     if (!settings?.reminderIntervalsEnabled) return;
-    const hours = settings.firstReminderHours ?? 48;
+    // Wiederkehrende Erinnerungen laufen im (separaten) Wiederholungsintervall.
+    const hours = settings.reminderIntervalHours ?? settings.firstReminderHours ?? 48;
     const now = new Date();
     const due = await this.prisma.csFollowup.findMany({ where: { orgId, status: 'pending', kind: 'staff_reminder', dueAt: { lte: now }, staffRequestId: { not: null } }, take: 200 });
     for (const f of due) {

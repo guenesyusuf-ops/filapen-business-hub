@@ -5,6 +5,7 @@ import { KcAuthContext } from './kc-auth-context';
 import { KcAuditService } from './kc-audit.service';
 import { KcBotAuthService, KcBotContext } from './kc-bot-auth.service';
 import { KcArticleService } from './kc-article.service';
+import { computeKcReleaseSignature } from './kc-release.util';
 
 const VALID_SCOPES = new Set(['read', 'suggest']);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -121,16 +122,49 @@ export class KcBotService {
     return { ok: true, bot: { name: ctx.name, scopes: ctx.scopes }, ...rel };
   }
 
-  async release(orgId: string) {
-    const [count, last] = await Promise.all([
+  /**
+   * Vollständige, deterministische Release-Signatur über ALLE aktiven Einträge
+   * (knowledgeId + aktuelle Version + Inhaltsprüfsumme), ohne Mengenbegrenzung,
+   * plus dauerhaft monoton steigende Revision (persistenter DB-Zähler).
+   *
+   * Günstiger Fingerprint (Anzahl + max. updatedAt) vermeidet die teure
+   * Voll-Neuberechnung, solange sich nichts geändert hat. Die Revision steigt
+   * ausschließlich, wenn sich die Inhalts-Signatur tatsächlich ändert — auch
+   * Archivieren/Wiederherstellen/Zurücksetzen ändert sie (und entwertet damit
+   * zuverlässig alte Freigaben, die auf der alten Signatur beruhten).
+   */
+  async releaseSignature(orgId: string): Promise<{ signature: string; revision: number; entryCount: number; lastUpdatedAt: Date | null }> {
+    const existing = await this.prisma.kcReleaseCounter.findUnique({ where: { orgId } });
+    // Günstiger Fingerprint zuerst — teure Voll-Neuberechnung nur bei Änderung.
+    const cheap = await Promise.all([
       this.prisma.kcArticle.count({ where: this.activeWhere(orgId) }),
-      this.prisma.kcArticle.aggregate({ where: { orgId, status: 'active' }, _max: { updatedAt: true } }),
+      this.prisma.kcArticle.aggregate({ where: this.activeWhere(orgId), _max: { updatedAt: true } }),
     ]);
-    const lastUpdatedAt = last._max.updatedAt ?? null;
-    // Monoton nicht-abnehmende Revision: Epoch-ms der letzten Änderung. Jede
-    // Aktualisierung/Statusänderung setzt updatedAt neu (>= bisher) → steigt.
-    const releaseRevision = lastUpdatedAt ? lastUpdatedAt.getTime() : 0;
-    return { knowledgeBaseId: orgId, activeCount: count, lastUpdatedAt, releaseRevision };
+    const cheapFp = `${cheap[0]}:${cheap[1]._max.updatedAt ? cheap[1]._max.updatedAt!.getTime() : 0}`;
+    if (existing && existing.fingerprint === cheapFp && existing.signature) {
+      return { signature: existing.signature, revision: Number(existing.revision), entryCount: cheap[0], lastUpdatedAt: cheap[1]._max.updatedAt ?? null };
+    }
+    const full = await computeKcReleaseSignature(this.prisma, orgId);
+    const prevRevision = existing ? Number(existing.revision) : 0;
+    // Revision steigt NUR, wenn sich die Inhalts-Signatur tatsächlich geändert hat (monoton, nie abnehmend).
+    const revision = existing && existing.signature === full.signature ? prevRevision : prevRevision + 1;
+    await this.prisma.kcReleaseCounter.upsert({
+      where: { orgId },
+      create: { orgId, revision, signature: full.signature, fingerprint: full.fingerprint, entryCount: full.entryCount },
+      update: { revision, signature: full.signature, fingerprint: full.fingerprint, entryCount: full.entryCount, computedAt: new Date() },
+    });
+    return { signature: full.signature, revision, entryCount: full.entryCount, lastUpdatedAt: full.lastUpdatedAt };
+  }
+
+  async release(orgId: string) {
+    const sig = await this.releaseSignature(orgId);
+    return {
+      knowledgeBaseId: orgId,
+      activeCount: sig.entryCount,
+      lastUpdatedAt: sig.lastUpdatedAt,
+      releaseSignature: sig.signature,
+      releaseRevision: sig.revision,
+    };
   }
 
   async listCategories(orgId: string) {

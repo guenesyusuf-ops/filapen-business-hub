@@ -4,6 +4,8 @@ import { CsTicketService } from './cs-ticket.service';
 import { CsDraftService } from './cs-draft.service';
 import { CsApprovalService } from './cs-approval.service';
 import { CsStaffService } from './cs-staff.service';
+import { CsService } from './cs.service';
+import { CsOrchestratorService } from './cs-orchestrator.service';
 
 /**
  * Lea (operativer Kundenservice). Rolle "lea". Darf Tickets dokumentieren,
@@ -18,6 +20,8 @@ export class CsLeaController {
     private readonly drafts: CsDraftService,
     private readonly approvals: CsApprovalService,
     private readonly staff: CsStaffService,
+    private readonly cs: CsService,
+    private readonly orchestrator: CsOrchestratorService,
   ) {}
 
   private async ctx(authHeader: string) {
@@ -30,6 +34,44 @@ export class CsLeaController {
   async ping(@Headers('authorization') a: string) {
     const c = await this.ctx(a);
     return { ok: true, bot: { name: c.name, role: c.role, scopes: c.scopes } };
+  }
+
+  /** Live-Systemstatus (nur lesend) — Sicherheitsvoraussetzungen vor einem Antrag. */
+  @Get('system-status')
+  async systemStatus(@Headers('authorization') a: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'ticket:read');
+    return this.cs.systemStatus(c.orgId);
+  }
+
+  /** Nächsten fälligen Auftrag beanspruchen (automatische Auftragsannahme). */
+  @Post('tasks/claim')
+  async claimTask(@Headers('authorization') a: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'ticket:read');
+    const task = await this.orchestrator.claimNext(c.orgId, 'lea', c.name);
+    return { task };
+  }
+
+  @Get('tasks')
+  async listTasks(@Headers('authorization') a: string, @Query('status') status?: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'ticket:read');
+    return this.orchestrator.list(c.orgId, { targetRole: 'lea', status });
+  }
+
+  @Post('tasks/:id/ack')
+  async ackTask(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: { result?: any }) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'ticket:write');
+    return this.orchestrator.ack(c.orgId, id, c.name, body?.result);
+  }
+
+  @Post('tasks/:id/fail')
+  async failTask(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: { error?: string }) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'ticket:write');
+    return this.orchestrator.fail(c.orgId, id, c.name, body?.error ?? 'unspecified');
   }
 
   @Post('tickets')
@@ -78,10 +120,14 @@ export class CsLeaController {
   }
 
   @Post('review-request')
-  async requestReview(@Headers('authorization') a: string, @Body() body: { ticketId: string }) {
+  async requestReview(@Headers('authorization') a: string, @Body() body: { ticketId: string; draftId?: string }) {
     const c = await this.ctx(a);
     this.botAuth.assertScope(c, 'review:request');
-    return this.tickets.setStatus(c.orgId, body.ticketId, 'waiting_for_review', { name: c.name, type: 'bot' });
+    const res = await this.tickets.setStatus(c.orgId, body.ticketId, 'waiting_for_review', { name: c.name, type: 'bot' });
+    // Prüfauftrag für Grokbot einreihen (automatische Zusammenarbeit) + optional ausliefern.
+    await this.orchestrator.enqueue(c.orgId, { type: 'review_request', targetRole: 'grokbot', ticketId: body.ticketId, draftId: body.draftId, dedupKey: `review:${body.ticketId}`, payload: { ticketId: body.ticketId, draftId: body.draftId ?? null } });
+    await this.orchestrator.dispatchWebhook(c.orgId, 'grokbot', body.ticketId, { kind: 'review_request', ticketId: body.ticketId });
+    return res;
   }
 
   @Post('staff-requests')

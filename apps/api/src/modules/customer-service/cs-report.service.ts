@@ -15,9 +15,28 @@ export class CsReportService {
    */
   async build(bot: CsBotContext, dateStr?: string) {
     const day = dateStr ? new Date(dateStr) : new Date(Date.now() - 24 * 60 * 60 * 1000);
+    return this.buildCore(bot.orgId, day, bot.botId, bot.name);
+  }
+
+  /**
+   * Zeitgesteuerter Tagesbericht (Punkt 7): Grokbots Qualitätsbericht wird um
+   * 08:00 Europe/Berlin für den Vortag erzeugt. Simuliert, KEIN E-Mail-Versand.
+   * Idempotent (ein Bericht je Tag). Vorläufiger Ersatz für produktiven Scheduler.
+   */
+  async ensureDailyDue(orgId: string) {
+    // Aktuelle Berliner Wanduhr bestimmen.
+    const berlinNow = new Date(new Date().toLocaleString('en-US', { timeZone: 'Europe/Berlin' }));
+    if (berlinNow.getHours() < 8) return { built: false, reason: 'vor_08_uhr_europe_berlin' };
+    const yesterday = new Date(berlinNow); yesterday.setDate(yesterday.getDate() - 1); yesterday.setHours(0, 0, 0, 0);
+    const existing = await this.prisma.csDailyReport.findUnique({ where: { orgId_reportDate: { orgId, reportDate: yesterday } } });
+    if (existing) return { built: false, reason: 'bereits_erstellt', date: yesterday.toISOString().slice(0, 10) };
+    const report = await this.buildCore(orgId, yesterday, null, 'system (08:00 Europe/Berlin)');
+    return { built: true, date: report.reportDate.toISOString().slice(0, 10), reportId: report.id };
+  }
+
+  private async buildCore(orgId: string, day: Date, createdByBotId: string | null, actorName: string) {
     const start = new Date(day); start.setHours(0, 0, 0, 0);
     const end = new Date(start); end.setDate(end.getDate() + 1);
-    const orgId = bot.orgId;
     const range = { gte: start, lt: end };
 
     const [incoming, resolved, open, escalations, overdue, rejected, approvals, errors] = await Promise.all([
@@ -55,10 +74,10 @@ export class CsReportService {
 
     const report = await this.prisma.csDailyReport.upsert({
       where: { orgId_reportDate: { orgId, reportDate: start } },
-      update: { content, markdown, recipients: RECIPIENTS, createdByBotId: bot.botId },
-      create: { orgId, reportDate: start, content, markdown, recipients: RECIPIENTS, emailSent: false, createdByBotId: bot.botId },
+      update: { content, markdown, recipients: RECIPIENTS, createdByBotId },
+      create: { orgId, reportDate: start, content, markdown, recipients: RECIPIENTS, emailSent: false, createdByBotId },
     });
-    await this.audit.log(orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'report.built', entityType: 'daily_report', entityId: report.id, summary: `Tagesbericht ${content.date} (nur archiviert)` });
+    await this.audit.log(orgId, { actorType: createdByBotId ? 'bot' : 'system', actorId: createdByBotId ?? undefined, actorName, action: 'report.built', entityType: 'daily_report', entityId: report.id, summary: `Tagesbericht ${content.date} (nur archiviert)` });
     return report;
   }
 

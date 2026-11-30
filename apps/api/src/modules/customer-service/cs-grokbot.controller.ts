@@ -4,6 +4,8 @@ import { CsDraftService } from './cs-draft.service';
 import { CsApprovalService } from './cs-approval.service';
 import { CsTicketService } from './cs-ticket.service';
 import { CsReportService } from './cs-report.service';
+import { CsService } from './cs.service';
+import { CsOrchestratorService } from './cs-orchestrator.service';
 
 /**
  * Grokbot (unabhängige Qualitätskontrolle + Berichte). Rolle "grokbot".
@@ -19,6 +21,8 @@ export class CsGrokbotController {
     private readonly approvals: CsApprovalService,
     private readonly tickets: CsTicketService,
     private readonly reports: CsReportService,
+    private readonly cs: CsService,
+    private readonly orchestrator: CsOrchestratorService,
   ) {}
 
   private async ctx(authHeader: string) {
@@ -31,6 +35,44 @@ export class CsGrokbotController {
   async ping(@Headers('authorization') a: string) {
     const c = await this.ctx(a);
     return { ok: true, bot: { name: c.name, role: c.role, scopes: c.scopes } };
+  }
+
+  /** Live-Systemstatus (nur lesend). */
+  @Get('system-status')
+  async systemStatus(@Headers('authorization') a: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'draft:read');
+    return this.cs.systemStatus(c.orgId);
+  }
+
+  /** Prüfauftrag automatisch beanspruchen (statt manueller Chatnachricht). */
+  @Post('tasks/claim')
+  async claimTask(@Headers('authorization') a: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'draft:read');
+    const task = await this.orchestrator.claimNext(c.orgId, 'grokbot', c.name);
+    return { task };
+  }
+
+  @Get('tasks')
+  async listTasks(@Headers('authorization') a: string, @Query('status') status?: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'draft:read');
+    return this.orchestrator.list(c.orgId, { targetRole: 'grokbot', status });
+  }
+
+  @Post('tasks/:id/ack')
+  async ackTask(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: { result?: any }) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'review:write');
+    return this.orchestrator.ack(c.orgId, id, c.name, body?.result);
+  }
+
+  @Post('tasks/:id/fail')
+  async failTask(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: { error?: string }) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'review:write');
+    return this.orchestrator.fail(c.orgId, id, c.name, body?.error ?? 'unspecified');
   }
 
   @Get('drafts')

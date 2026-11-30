@@ -7,6 +7,8 @@ import { CsStaffService } from './cs-staff.service';
 import { CsReportService } from './cs-report.service';
 import { CsBotCredService } from './cs-botcred.service';
 import { CsAuditService } from './cs-audit.service';
+import { CsApprovalService } from './cs-approval.service';
+import { CsOrchestratorService } from './cs-orchestrator.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { buildCsOpenApi } from './cs-openapi';
 
@@ -24,6 +26,8 @@ export class CustomerServiceController {
     private readonly reports: CsReportService,
     private readonly botCred: CsBotCredService,
     private readonly audit: CsAuditService,
+    private readonly approvals: CsApprovalService,
+    private readonly orchestrator: CsOrchestratorService,
     private readonly prisma: PrismaService,
   ) {}
 
@@ -108,6 +112,56 @@ export class CustomerServiceController {
   async reportsList(@Headers('authorization') a: string) {
     const { orgId } = extractAuthContext(a, this.auth);
     return this.reports.list(orgId);
+  }
+
+  @Get('system-status')
+  async systemStatus(@Headers('authorization') a: string) {
+    const { orgId } = extractAuthContext(a, this.auth);
+    return this.cs.systemStatus(orgId);
+  }
+
+  /** Pflichtbedingung (manual_check) einer Freigabe bestätigen (Owner/Admin). */
+  @Post('approvals/:id/confirm-condition')
+  async confirmCondition(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: { conditionKey: string; note?: string }) {
+    const ctx = extractAuthContext(a, this.auth);
+    assertOwnerOrAdmin(ctx.role);
+    return this.approvals.confirmCondition(ctx, id, body?.conditionKey, body?.note);
+  }
+
+  /** Eingangszeit eines Tickets korrigieren (dokumentiert, entwertet offene Freigaben). */
+  @Post('tickets/:id/correct-received-at')
+  async correctReceivedAt(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: { receivedAt: string }) {
+    const ctx = extractAuthContext(a, this.auth);
+    assertOwnerOrAdmin(ctx.role);
+    return this.tickets.correctReceivedAt(ctx.orgId, id, body?.receivedAt, { name: ctx.name, userId: ctx.userId });
+  }
+
+  // --- Orchestrierung (Hub-Einsicht + simulierte Zeitsteuerung) -------------
+  @Get('orchestration/tasks')
+  async orchestrationTasks(@Headers('authorization') a: string, @Query('status') status?: string, @Query('targetRole') targetRole?: string, @Query('ticketId') ticketId?: string) {
+    const { orgId } = extractAuthContext(a, this.auth);
+    return this.orchestrator.list(orgId, { status, targetRole, ticketId });
+  }
+
+  @Get('orchestration/stats')
+  async orchestrationStats(@Headers('authorization') a: string) {
+    const { orgId } = extractAuthContext(a, this.auth);
+    return this.orchestrator.stats(orgId);
+  }
+
+  /**
+   * Simulierte zeitgesteuerte Verarbeitung (Punkt 7): rollt fällige Wiedervorlagen
+   * weiter und erzeugt – falls fällig – den Tagesbericht. KEIN echter Versand.
+   * Nur Owner/Admin; ersetzt vorläufig einen produktiven Scheduler.
+   */
+  @Post('orchestration/tick')
+  async orchestrationTick(@Headers('authorization') a: string) {
+    const ctx = extractAuthContext(a, this.auth);
+    assertOwnerOrAdmin(ctx.role);
+    const reclaimed = await this.orchestrator.reclaimExpired(ctx.orgId);
+    await this.staff.listFollowups(ctx.orgId, {}); // löst rollOverdue (wiederkehrende 48h-Erinnerungen) aus
+    const report = await this.reports.ensureDailyDue(ctx.orgId);
+    return { ok: true, reclaimed, dailyReport: report };
   }
 
   @Get('audit')

@@ -9,6 +9,7 @@ import { CsApprovalService } from './cs-approval.service';
 import { CsStaffService } from './cs-staff.service';
 import { CsReportService } from './cs-report.service';
 import { CsBotCredService } from './cs-botcred.service';
+import { CsOrchestratorService } from './cs-orchestrator.service';
 import { CustomerServiceController } from './customer-service.controller';
 import { CsLeaController } from './cs-lea.controller';
 import { CsGrokbotController } from './cs-grokbot.controller';
@@ -31,6 +32,7 @@ import { CsGrokbotController } from './cs-grokbot.controller';
     CsStaffService,
     CsReportService,
     CsBotCredService,
+    CsOrchestratorService,
   ],
 })
 export class CustomerServiceModule {}
