@@ -451,6 +451,7 @@ const NAV_ITEMS: NavItem[] = [
       { labelKey: 'nav.csStaff', href: '/customer-service/staff-requests', icon: Users2 },
       { labelKey: 'nav.csFollowups', href: '/customer-service/followups', icon: Bell },
       { labelKey: 'nav.csBotActivities', href: '/customer-service/bot-activities', icon: Bot },
+      { labelKey: 'nav.csOrchestration', href: '/customer-service/orchestration', icon: Workflow },
       { labelKey: 'nav.csReports', href: '/customer-service/reports', icon: FileText },
       { labelKey: 'nav.csIntegrations', href: '/customer-service/integrations', icon: Plug },
       { labelKey: 'nav.csSettings', href: '/customer-service/settings', icon: Settings },

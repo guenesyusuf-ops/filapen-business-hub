@@ -151,6 +151,12 @@ export class CustomerServiceController {
     return this.orchestrator.stats(orgId);
   }
 
+  @Get('orchestration/conditions')
+  async orchestrationConditions(@Headers('authorization') a: string) {
+    const { orgId } = extractAuthContext(a, this.auth);
+    return this.approvals.listConditions(orgId);
+  }
+
   /**
    * Simulierte zeitgesteuerte Verarbeitung (Punkt 7): rollt fällige Wiedervorlagen
    * weiter und erzeugt – falls fällig – den Tagesbericht. KEIN echter Versand.

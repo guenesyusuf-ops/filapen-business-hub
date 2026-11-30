@@ -41,9 +41,32 @@ export const CS_STATUS_LABELS: Record<CsTicketStatus, string> = {
 
 export interface CsSettings {
   mode: CsMode; killSwitch: boolean; emailSendEnabled: boolean;
-  waitMinutes: number; firstReminderHours: number; reminderIntervalsEnabled: boolean;
+  waitMinutes: number; firstReminderHours: number; reminderIntervalHours?: number; reminderIntervalsEnabled: boolean;
+  autoOrchestration?: boolean; simulatedAutomation?: boolean;
   updatedByName: string | null; updatedAt: string;
 }
+
+export interface CsSystemStatus {
+  serverTimeUtc: string; mode: CsMode; notAus: boolean;
+  realEmailSendEnabled: boolean; emailSendConfigured: boolean; simulationActive: boolean;
+  integrations: Array<{ key: string; status: string }>; productiveIntegrationsConnected: string[];
+  emailWaitMinutes: number; firstReminderHours: number; reminderIntervalHours: number; recurringRemindersEnabled: boolean;
+  knowledgeRelease: { signature: string; revision: number; activeCount: number; lastUpdatedAt: string | null };
+  autoOrchestration: {
+    enabled: boolean; simulatedAutomation: boolean; mode: 'off' | 'simulated' | 'live';
+    webhookConfigured: { grokbot: boolean; lea: boolean };
+    lastActivation: { grokbot: string | null; lea: string | null };
+    queue: Record<string, number>;
+  };
+}
+
+export interface CsBotTask {
+  id: string; type: string; targetRole: string; status: string; priority: number;
+  attempts: number; maxAttempts: number; availableAt: string; leaseExpiresAt: string | null;
+  claimedBy: string | null; dedupKey: string | null; ticketId: string | null; draftId: string | null;
+  approvalId: string | null; lastError: string | null; dispatchedAt: string | null; createdAt: string; updatedAt: string;
+}
+export type CsOrchStats = Record<string, number>;
 
 export interface CsDashboard {
   mode: CsMode; killSwitch: boolean; since: string;
@@ -81,8 +104,14 @@ export const csApi = {
   getSettings: () => call<CsSettings>('/settings'),
   setMode: (mode: CsMode) => call<CsSettings>('/settings/mode', { method: 'POST', body: JSON.stringify({ mode }) }),
   setKillSwitch: (on: boolean) => call<CsSettings>('/settings/kill-switch', { method: 'POST', body: JSON.stringify({ on }) }),
-  updateConfig: (body: Partial<Pick<CsSettings, 'waitMinutes' | 'firstReminderHours' | 'reminderIntervalsEnabled' | 'emailSendEnabled'>>) =>
+  updateConfig: (body: Partial<Pick<CsSettings, 'waitMinutes' | 'firstReminderHours' | 'reminderIntervalHours' | 'reminderIntervalsEnabled' | 'emailSendEnabled' | 'autoOrchestration' | 'simulatedAutomation'>>) =>
     call<CsSettings>('/settings/config', { method: 'POST', body: JSON.stringify(body) }),
+  systemStatus: () => call<CsSystemStatus>('/system-status'),
+  orchestrationTasks: (filter: { status?: string; targetRole?: string; ticketId?: string } = {}) => call<CsBotTask[]>(`/orchestration/tasks${qs(filter)}`),
+  orchestrationStats: () => call<CsOrchStats>('/orchestration/stats'),
+  orchestrationConditions: () => call<Array<{ approvalId: string; ticketId: string; createdAt: string; conditions: any[] }>>('/orchestration/conditions'),
+  orchestrationTick: () => call<{ ok: boolean; reclaimed: any; dueExecutions: any; dailyReport: any }>('/orchestration/tick', { method: 'POST' }),
+  webhookConnectionTest: (target: 'grokbot' | 'lea') => call<any>('/webhook-connection-test', { method: 'POST', body: JSON.stringify({ target }) }),
   listIntegrations: () => call<CsIntegration[]>('/integrations'),
   listTickets: (filter: { status?: string; assignee?: string; q?: string } = {}) => call<CsTicket[]>(`/tickets${qs(filter)}`),
   getTicket: (id: string) => call<CsTicketDetail>(`/tickets/${id}`),

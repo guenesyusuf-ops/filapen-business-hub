@@ -114,6 +114,37 @@ export class CsApprovalService {
     return { id: conf.id, conditionKey, confirmedAt: conf.createdAt };
   }
 
+  /**
+   * Kompakte Übersicht strukturierter Pflichtbedingungen aller gültigen Freigaben
+   * (für die Hub-Anzeige). manual_check-Bedingungen zeigen den Bestätigungsstatus
+   * aus cs_condition_confirmations; übrige Typen werden serverseitig bei der
+   * Ausführung geprüft (fulfillment: 'server_checked').
+   */
+  async listConditions(orgId: string) {
+    const approvals = await this.prisma.csApproval.findMany({
+      where: { orgId, valid: true, usedAt: null, NOT: { requiredConditions: { equals: [] as any } } },
+      select: { id: true, ticketId: true, decision: true, requiredConditions: true, createdAt: true },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+    const out: Array<{ approvalId: string; ticketId: string; createdAt: Date; conditions: any[] }> = [];
+    for (const a of approvals) {
+      const conds = Array.isArray(a.requiredConditions) ? (a.requiredConditions as any[]) : [];
+      if (!conds.length) continue;
+      const mapped = [];
+      for (const c of conds) {
+        if (c?.type === 'manual_check') {
+          const conf = await this.prisma.csConditionConfirmation.findFirst({ where: { orgId, ticketId: a.ticketId, conditionKey: String(c.key) }, select: { confirmedBy: true, createdAt: true } });
+          mapped.push({ type: 'manual_check', key: c.key, label: c.label ?? c.key, fulfilled: !!conf, confirmedBy: conf?.confirmedBy ?? null, confirmedAt: conf?.createdAt ?? null });
+        } else {
+          mapped.push({ type: c?.type, label: c?.label ?? c?.type, fulfillment: 'server_checked' });
+        }
+      }
+      out.push({ approvalId: a.id, ticketId: a.ticketId, createdAt: a.createdAt, conditions: mapped });
+    }
+    return out;
+  }
+
   async submitDecision(
     bot: CsBotContext,
     input: { draftId: string; decision: string; correctionNotes?: string; approvedActions?: Array<{ type: string; params?: any }>; reviewedKnowledge?: any; requiredConditions?: any[]; waitExemption?: boolean; waitExemptionReason?: string },
