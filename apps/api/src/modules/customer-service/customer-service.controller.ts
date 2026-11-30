@@ -164,6 +164,20 @@ export class CustomerServiceController {
     return { ok: true, reclaimed, dailyReport: report };
   }
 
+  /**
+   * EINMALIGER Webhook-Verbindungstest (Owner/Admin). Liest GROKBOT_WEBHOOK_URL /
+   * GROKBOT_WEBHOOK_SECRET aus der Serverumgebung und sendet genau EINEN POST
+   * (Bearer, Body {"event":"connection_test"}). Keine Wiederholung, nur https,
+   * keine Weiterleitung, kein Secret/keine vollständige URL im Ergebnis. Ändert
+   * keine Tickets/Freigaben, aktiviert keine Auftragsauslieferung.
+   */
+  @Post('webhook-connection-test')
+  async webhookConnectionTest(@Headers('authorization') a: string) {
+    const ctx = extractAuthContext(a, this.auth);
+    assertOwnerOrAdmin(ctx.role);
+    return this.orchestrator.webhookConnectionTest(ctx.orgId, { type: 'human', name: ctx.name ?? ctx.email ?? 'owner' });
+  }
+
   @Get('audit')
   async auditList(
     @Headers('authorization') a: string,

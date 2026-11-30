@@ -125,6 +125,74 @@ export class CsOrchestratorService {
   }
 
   /**
+   * EINMALIGER Webhook-Verbindungstest (Punkt B der Bot-Aktivierung).
+   *
+   * Liest die Gegenstelle AUSSCHLIESSLICH aus den Railway-Serverumgebungsvariablen
+   * GROKBOT_WEBHOOK_URL / GROKBOT_WEBHOOK_SECRET (nicht aus cs_settings, nicht aus
+   * dem Request-Body). Führt GENAU EINEN POST aus, Bearer-Auth mit dem Secret,
+   * Body {"event":"connection_test"}. Keine Wiederholung.
+   *
+   * Sicherheit: nur https; Weiterleitungen werden NICHT gefolgt (redirect:'manual')
+   * → keine Umleitung an andere Hosts; 8 s Timeout; es werden WEDER das Secret NOCH
+   * die vollständige URL zurückgegeben/protokolliert (nur der Host). Ändert keine
+   * Tickets/Freigaben und aktiviert KEINE automatische Auftragsauslieferung.
+   */
+  async webhookConnectionTest(orgId: string, actor: { type: 'human' | 'bot'; name: string }) {
+    const rawUrl = (process.env.GROKBOT_WEBHOOK_URL ?? '').trim();
+    const rawSecret = (process.env.GROKBOT_WEBHOOK_SECRET ?? '').trim();
+    const envVars = { GROKBOT_WEBHOOK_URL: rawUrl.length > 0, GROKBOT_WEBHOOK_SECRET: rawSecret.length > 0 };
+    const base = { actorType: (actor.type === 'human' ? 'user' : 'bot') as 'user' | 'bot', actorName: actor.name, action: 'webhook.connection_test', entityType: 'webhook' };
+
+    if (!envVars.GROKBOT_WEBHOOK_URL || !envVars.GROKBOT_WEBHOOK_SECRET) {
+      await this.audit.log(orgId, { ...base, summary: `Env fehlt (url=${envVars.GROKBOT_WEBHOOK_URL}, secret=${envVars.GROKBOT_WEBHOOK_SECRET})` });
+      return { envVars, performed: false, reason: 'env_vars_missing', calledAt: null, httpStatus: null, ok: false, error: null };
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      await this.audit.log(orgId, { ...base, summary: 'URL nicht parsebar' });
+      return { envVars, performed: false, reason: 'url_invalid', calledAt: null, httpStatus: null, ok: false, error: null };
+    }
+    if (parsed.protocol !== 'https:') {
+      await this.audit.log(orgId, { ...base, summary: `Kein https (${parsed.protocol})` });
+      return { envVars, performed: false, reason: 'url_not_https', host: parsed.host, calledAt: null, httpStatus: null, ok: false, error: null };
+    }
+
+    const calledAt = new Date().toISOString();
+    try {
+      const res = await fetch(parsed.toString(), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${rawSecret}` },
+        body: JSON.stringify({ event: 'connection_test' }),
+        redirect: 'manual', // Keine Weiterleitung an andere Hosts zulassen.
+        signal: AbortSignal.timeout(8000),
+      });
+
+      if ((res as any).type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        await this.audit.log(orgId, { ...base, summary: `host=${parsed.host} Weiterleitung blockiert` });
+        return { envVars, performed: true, calledAt, host: parsed.host, httpStatus: res.status || null, redirectBlocked: true, ok: false, responseExcerpt: null, error: 'redirect_not_followed', note: 'Die Gegenstelle antwortete mit einer Weiterleitung — aus Sicherheitsgründen nicht gefolgt.' };
+      }
+
+      let excerpt: string | null = null;
+      try {
+        excerpt = (await res.text()).slice(0, 300);
+        if (rawSecret) excerpt = excerpt.split(rawSecret).join('***'); // defensiv: evtl. Echo maskieren
+      } catch {
+        excerpt = null;
+      }
+
+      await this.audit.log(orgId, { ...base, summary: `host=${parsed.host} status=${res.status}` });
+      return { envVars, performed: true, calledAt, host: parsed.host, httpStatus: res.status, ok: res.status >= 200 && res.status < 300, redirectBlocked: false, responseExcerpt: excerpt || null, error: null };
+    } catch (e: any) {
+      const kind = e?.name === 'TimeoutError' || e?.name === 'AbortError' ? 'timeout_8s' : e?.name === 'TypeError' ? 'netzwerk_oder_dns' : (e?.name ?? 'fehler');
+      await this.audit.log(orgId, { ...base, summary: `host=${parsed.host} Fehler=${kind}` });
+      return { envVars, performed: true, calledAt, host: parsed.host, httpStatus: null, ok: false, redirectBlocked: false, responseExcerpt: null, error: `${kind}: ${String(e?.message ?? e).slice(0, 180)}` };
+    }
+  }
+
+  /**
    * Optionale aktive Auslieferung an eine hinterlegte Webhook-Gegenstelle (signiert,
    * HMAC-SHA256). Standardmäßig AUS (keine URL hinterlegt → kein Netzwerkzugriff).
    * Nur aktiv bei autoOrchestration + konfigurierter URL + gesetztem Secret.

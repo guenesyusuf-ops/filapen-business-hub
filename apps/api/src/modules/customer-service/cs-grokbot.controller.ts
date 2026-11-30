@@ -75,6 +75,18 @@ export class CsGrokbotController {
     return this.orchestrator.fail(c.orgId, id, c.name, body?.error ?? 'unspecified');
   }
 
+  /**
+   * Grokbots lesende Routine: einmaliger Webhook-Verbindungstest gegen die in der
+   * Serverumgebung hinterlegte Gegenstelle (GROKBOT_WEBHOOK_URL/-SECRET). Genau ein
+   * POST, keine Wiederholung, keine Weiterleitung, kein Secret/keine URL im Ergebnis.
+   */
+  @Post('webhook-test')
+  async webhookTest(@Headers('authorization') a: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'draft:read');
+    return this.orchestrator.webhookConnectionTest(c.orgId, { type: 'bot', name: c.name });
+  }
+
   @Get('drafts')
   async listDrafts(@Headers('authorization') a: string, @Query('ticketId') ticketId?: string) {
     const c = await this.ctx(a);
