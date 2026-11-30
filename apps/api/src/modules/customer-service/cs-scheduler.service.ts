@@ -63,14 +63,35 @@ export class CsSchedulerService {
   async enqueueDueExecutions(orgId: string) {
     const s = await this.prisma.csSettings.findUnique({ where: { orgId } });
     const waitMin = s?.waitMinutes ?? 60;
-    const cutoff = new Date(Date.now() - waitMin * 60000);
-    const due = await this.prisma.csApproval.findMany({
-      where: { orgId, decision: 'approved', valid: true, usedAt: null, createdAt: { lte: cutoff } },
-      select: { id: true, ticketId: true, draftId: true },
-      take: 100,
+    const live = !!s?.autoOrchestration;
+    const cutoffMs = Date.now() - waitMin * 60000;
+
+    // Kandidaten: freigegeben, gültig, noch nicht verwendet. Außerhalb des Live-Betriebs
+    // AUSSCHLIESSLICH simulierte Tickets (Sandbox-Schutz).
+    const approvals = await this.prisma.csApproval.findMany({
+      where: {
+        orgId, decision: 'approved', valid: true, usedAt: null,
+        ...(live ? {} : { ticket: { is: { simulated: true } } }),
+      },
+      select: { id: true, ticketId: true, draftId: true, waitExemption: true, ticket: { select: { firstMessageAt: true, createdAt: true } } },
+      take: 200,
     });
+
+    let candidates = 0;
     let enqueued = 0;
-    for (const a of due) {
+    for (const a of approvals) {
+      // Wartezeit mit DERSELBEN Referenz wie die Freigabekontrolle: ticket.firstMessageAt
+      // (sonst ticket.createdAt). Wartezeit-Ausnahme → sofort fällig.
+      const ref = a.ticket?.firstMessageAt ?? a.ticket?.createdAt;
+      const due = a.waitExemption || (ref != null && new Date(ref).getTime() <= cutoffMs);
+      if (!due) continue;
+      candidates++;
+
+      // GENAU EIN execute_check je Freigabe — auch über erledigte/tote Aufträge hinweg.
+      // Verhindert wiederholte execute_check nach einer (erwarteten) Not-Aus-Sperre.
+      const existing = await this.prisma.csBotTask.findFirst({ where: { orgId, type: 'execute_check', approvalId: a.id }, select: { id: true } });
+      if (existing) continue;
+
       const r = await this.orchestrator.enqueue(orgId, {
         type: 'execute_check',
         targetRole: 'lea',
@@ -78,13 +99,13 @@ export class CsSchedulerService {
         draftId: a.draftId,
         approvalId: a.id,
         dedupKey: `execcheck:${a.id}`,
-        payload: { approvalId: a.id },
+        payload: { approvalId: a.id, trigger: 'wait_elapsed' },
       });
       if (!r.deduplicated) {
         enqueued++;
         await this.orchestrator.dispatchWebhook(orgId, 'lea', r.id); // Aktivierung nur (gated)
       }
     }
-    return { candidates: due.length, enqueued };
+    return { candidates, enqueued };
   }
 }

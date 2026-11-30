@@ -9,7 +9,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
     openapi: '3.1.0',
     info: {
       title: 'Filapen KI-Kundenservice — Bot API (Lea + Grokbot)',
-      version: '1.3.0-phase1e',
+      version: '1.3.1-phase1e',
       description:
         'Getrennte Bot-Identitäten (csb_-Token, nur SHA-256-Hash gespeichert). Identität kommt ausschließlich aus dem Token. ' +
         'Lea (Rolle lea): operativer Service — Tickets, Entwürfe, Prüfanforderung, Mitarbeiteranfragen, Aktionsanforderung, automatische Auftragsannahme. ' +
@@ -45,10 +45,10 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
     paths: {
       '/lea': { get: { tags: ['Lea'], operationId: 'leaPing', summary: 'Verbindung & Token prüfen (Rolle lea)', responses: { '200': { description: 'OK' }, '401': err(401, 'Token ungültig'), '403': err(403, 'Falsche Rolle') } } },
       '/lea/system-status': { get: { tags: ['Lea'], operationId: 'leaSystemStatus', summary: 'Live-Systemstatus (nur lesend)', description: 'Betriebsmodus, Not-Aus, echter E-Mail-Versand, Integrationsstatus, Wartezeit, Erinnerungsintervalle, aktueller KC-Release (Signatur+Revision), UTC-Serverzeit, Status der automatischen Auftragssteuerung. Enthält KEINE Geheimnisse. Nur lesend.', responses: { '200': { description: 'SystemStatus', content: { 'application/json': { schema: { $ref: '#/components/schemas/SystemStatus' } } } } } } },
-      '/lea/tasks/claim': { post: { tags: ['Lea'], operationId: 'leaClaimTask', summary: 'Nächsten fälligen Auftrag beanspruchen (automatische Auftragsannahme)', description: 'Beansprucht atomar den nächsten Auftrag für Lea (z. B. decision_ready, revise) inkl. Bearbeitungs-Lease. Leeres task=null, wenn nichts ansteht.', responses: { '200': { description: '{ task }' } } } },
+      '/lea/tasks/claim': { post: { tags: ['Lea'], operationId: 'leaClaimTask', summary: 'Nächsten fälligen Auftrag beanspruchen (automatische Auftragsannahme)', description: 'Beansprucht atomar den nächsten Auftrag für Lea (z. B. decision_ready, revise) inkl. Bearbeitungs-Lease. Leeres task=null, wenn nichts ansteht.', responses: { '200': { description: 'Beanspruchter Auftrag oder null', content: { 'application/json': { schema: { $ref: '#/components/schemas/TaskClaimResult' } } } } } } },
       '/lea/tasks': { get: { tags: ['Lea'], operationId: 'leaListTasks', summary: 'Eigene Aufträge auflisten', parameters: [{ name: 'status', in: 'query', schema: { type: 'string' } }], responses: { '200': { description: 'OK' } } } },
-      '/lea/tasks/{id}/ack': { post: { tags: ['Lea'], operationId: 'leaAckTask', summary: 'Auftrag erfolgreich abschließen', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { result: { type: 'object' } } } } } }, responses: { '200': { description: 'OK' } } } },
-      '/lea/tasks/{id}/fail': { post: { tags: ['Lea'], operationId: 'leaFailTask', summary: 'Auftrag als fehlgeschlagen melden (Wiederholung/Backoff oder Dead-Letter)', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { error: { type: 'string' }, permanent: { type: 'boolean', description: 'true = sofort Dead-Letter ohne Wiederholung (dauerhaft blockierte Ausführung).' } } } } } }, responses: { '200': { description: 'OK' } } } },
+      '/lea/tasks/{id}/ack': { post: { tags: ['Lea'], operationId: 'leaAckTask', summary: 'Auftrag erfolgreich abschließen', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { result: { type: 'object' } } } } } }, responses: { '200': { description: 'Ergebnis', content: { 'application/json': { schema: { $ref: '#/components/schemas/TaskAckFailResult' } } } } } } },
+      '/lea/tasks/{id}/fail': { post: { tags: ['Lea'], operationId: 'leaFailTask', summary: 'Auftrag als fehlgeschlagen melden (Wiederholung/Backoff oder Dead-Letter)', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { error: { type: 'string' }, permanent: { type: 'boolean', description: 'true = sofort Dead-Letter ohne Wiederholung (dauerhaft blockierte Ausführung).' } } } } } }, responses: { '200': { description: 'Ergebnis', content: { 'application/json': { schema: { $ref: '#/components/schemas/TaskAckFailResult' } } } } } } },
       '/lea/tickets': {
         get: { tags: ['Lea'], operationId: 'leaListTickets', summary: 'Tickets auflisten', parameters: [{ name: 'status', in: 'query', schema: { type: 'string' } }, { name: 'q', in: 'query', schema: { type: 'string' } }], responses: { '200': { description: 'OK' } } },
         post: { tags: ['Lea'], operationId: 'leaCreateTicket', summary: 'Ticket aus eingehender Nachricht erzeugen/anhängen (dedupliziert, simuliert)', requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/InboundInput' } } } }, responses: { '200': { description: 'Ticket' } } },
@@ -82,10 +82,10 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
       },
       '/grokbot': { get: { tags: ['Grokbot'], operationId: 'grokPing', summary: 'Verbindung & Token prüfen (Rolle grokbot)', responses: { '200': { description: 'OK' } } } },
       '/grokbot/system-status': { get: { tags: ['Grokbot'], operationId: 'grokSystemStatus', summary: 'Live-Systemstatus (nur lesend)', description: 'Identisch zu /lea/system-status. Enthält keine Geheimnisse.', responses: { '200': { description: 'SystemStatus', content: { 'application/json': { schema: { $ref: '#/components/schemas/SystemStatus' } } } } } } },
-      '/grokbot/tasks/claim': { post: { tags: ['Grokbot'], operationId: 'grokClaimTask', summary: 'Nächsten Prüfauftrag beanspruchen (automatische Auftragsannahme)', description: 'Beansprucht atomar den nächsten review_request-Auftrag inkl. Lease. task=null, wenn nichts ansteht.', responses: { '200': { description: '{ task }' } } } },
+      '/grokbot/tasks/claim': { post: { tags: ['Grokbot'], operationId: 'grokClaimTask', summary: 'Nächsten Prüfauftrag beanspruchen (automatische Auftragsannahme)', description: 'Beansprucht atomar den nächsten review_request-Auftrag inkl. Lease. task=null, wenn nichts ansteht.', responses: { '200': { description: 'Beanspruchter Auftrag oder null', content: { 'application/json': { schema: { $ref: '#/components/schemas/TaskClaimResult' } } } } } } },
       '/grokbot/tasks': { get: { tags: ['Grokbot'], operationId: 'grokListTasks', summary: 'Eigene Aufträge auflisten', parameters: [{ name: 'status', in: 'query', schema: { type: 'string' } }], responses: { '200': { description: 'OK' } } } },
-      '/grokbot/tasks/{id}/ack': { post: { tags: ['Grokbot'], operationId: 'grokAckTask', summary: 'Auftrag erfolgreich abschließen', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { result: { type: 'object' } } } } } }, responses: { '200': { description: 'OK' } } } },
-      '/grokbot/tasks/{id}/fail': { post: { tags: ['Grokbot'], operationId: 'grokFailTask', summary: 'Auftrag als fehlgeschlagen melden', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { error: { type: 'string' }, permanent: { type: 'boolean', description: 'true = sofort Dead-Letter ohne Wiederholung (dauerhaft blockierte Ausführung).' } } } } } }, responses: { '200': { description: 'OK' } } } },
+      '/grokbot/tasks/{id}/ack': { post: { tags: ['Grokbot'], operationId: 'grokAckTask', summary: 'Auftrag erfolgreich abschließen', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { result: { type: 'object' } } } } } }, responses: { '200': { description: 'Ergebnis', content: { 'application/json': { schema: { $ref: '#/components/schemas/TaskAckFailResult' } } } } } } },
+      '/grokbot/tasks/{id}/fail': { post: { tags: ['Grokbot'], operationId: 'grokFailTask', summary: 'Auftrag als fehlgeschlagen melden', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { error: { type: 'string' }, permanent: { type: 'boolean', description: 'true = sofort Dead-Letter ohne Wiederholung (dauerhaft blockierte Ausführung).' } } } } } }, responses: { '200': { description: 'Ergebnis', content: { 'application/json': { schema: { $ref: '#/components/schemas/TaskAckFailResult' } } } } } } },
       '/grokbot/drafts': { get: { tags: ['Grokbot'], operationId: 'grokListDrafts', summary: 'Zu prüfende Entwürfe', parameters: [{ name: 'ticketId', in: 'query', schema: { type: 'string' } }], responses: { '200': { description: 'OK' } } } },
       '/grokbot/drafts/{id}': { get: { tags: ['Grokbot'], operationId: 'grokGetDraft', summary: 'Entwurf abrufen', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { '200': { description: 'OK' } } } },
       '/grokbot/tickets/{id}': { get: { tags: ['Grokbot'], operationId: 'grokGetTicket', summary: 'Ticket inkl. Verlauf, Entwürfe, Freigaben abrufen (für die Prüfung)', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: { '200': { description: 'OK' }, '404': err(404, 'Ticket nicht gefunden') } } },
@@ -129,6 +129,23 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
       },
       schemas: {
         Error: { type: 'object', properties: { statusCode: { type: 'integer' }, message: { type: 'string' } } },
+        BotTask: {
+          type: 'object', nullable: true,
+          description: 'Ein beanspruchter Auftrag aus der Warteschlange. null = aktuell nichts fällig.',
+          properties: {
+            id: { type: 'string', format: 'uuid' },
+            type: { type: 'string', enum: ['review_request', 'decision_ready', 'revise', 'staff_answered', 'execute_check', 'escalation_notify'], description: 'review_request→Grokbot; decision_ready/revise/staff_answered/execute_check→Lea; escalation_notify→Mitarbeiterprozess (nicht von Bots beanspruchbar).' },
+            ticketId: { type: 'string', format: 'uuid', nullable: true },
+            draftId: { type: 'string', format: 'uuid', nullable: true },
+            approvalId: { type: 'string', format: 'uuid', nullable: true },
+            payload: { type: 'object', nullable: true, description: 'Nur steuernde Metadaten (z. B. trigger), keine Kundendaten.' },
+            attempts: { type: 'integer', description: 'Bisherige Beanspruchungen (dieser inkl.).' },
+            maxAttempts: { type: 'integer' },
+            leaseExpiresAt: { type: 'string', format: 'date-time', description: 'Ende der Bearbeitungs-Lease. ack/fail danach → lease_expired.' },
+          },
+        },
+        TaskClaimResult: { type: 'object', properties: { task: { $ref: '#/components/schemas/BotTask' } } },
+        TaskAckFailResult: { type: 'object', properties: { ok: { type: 'boolean' }, reason: { type: 'string', nullable: true, description: 'z. B. not_found, not_claimed_by_you, lease_expired' }, dead: { type: 'boolean', nullable: true, description: 'true, wenn der Auftrag in Dead-Letter liegt (max. Versuche oder permanent).' } } },
         WebhookConnectionTestResult: {
           type: 'object',
           description: 'Ergebnis des einmaligen Webhook-Verbindungstests. Enthält bewusst KEIN Secret und KEINE vollständige URL (nur den Host).',
