@@ -14,9 +14,19 @@ const ACTION_INTEGRATION: Record<string, string> = {
   dhl_label: 'dhl',
   tiktok_update: 'tiktok',
 };
-// Aktionen, für die die 60-Minuten-Wartezeit per Grokbot-Freigabe entfallen darf
-// (verbindliche Unternehmensentscheidung: falsche Lieferadresse).
+// Tatsächliche Adressänderungs-Aktionen (für den Bestellstatus-Recheck).
 const ADDRESS_ACTIONS = new Set(['shopify_address_change', 'address_change']);
+// Zulässige, serverseitig geprüfte Gründe für eine zeitkritische Kundenantwort
+// bei Lieferadress-Fällen. Die Ausnahme hängt NICHT von einer Adressänderungs-
+// Aktion ab — sie gilt für die von Grokbot freigegebene Antwort selbst.
+const WAIT_EXEMPTION_REASONS = new Set([
+  'delivery_address',            // allgemeiner Lieferadress-Fall
+  'address_missing',             // neue Adresse fehlt noch
+  'address_incomplete',          // einzelne Adressangaben fehlen
+  'identity_check',              // Identität muss noch geprüft werden
+  'already_shipped',            // Bestellung bereits versendet (Kunde informieren)
+  'address_change_confirmation', // erfolgreiche Änderung bestätigen
+]);
 
 @Injectable()
 export class CsApprovalService {
@@ -78,15 +88,22 @@ export class CsApprovalService {
       customerMessageId: draft.customerMessageId,
     });
 
-    // Wartezeit-Ausnahme NUR zulässig, wenn freigegeben UND eine Adress-Aktion
-    // ausdrücklich geprüft wurde. Der Ausnahmegrund wird nachvollziehbar gespeichert.
-    const approvedTypes = Array.isArray(input.approvedActions) ? input.approvedActions.map((a) => a?.type) : [];
-    const addressApproved = approvedTypes.some((t) => ADDRESS_ACTIONS.has(t));
-    const waitExemption = input.decision === 'approved' && !!input.waitExemption && addressApproved;
-    if (input.waitExemption && !addressApproved) {
-      throw new BadRequestException('Wartezeit-Ausnahme nur für Adressänderungen zulässig (approvedActions muss eine Adress-Aktion enthalten).');
+    // Wartezeit-Ausnahme für eine ZEITKRITISCHE KUNDENANTWORT (Lieferadress-Fall).
+    // Entkoppelt von der tatsächlichen Adressänderungs-Aktion: gilt für die von
+    // Grokbot freigegebene Antwort selbst, gebunden an diesen Entwurf + dessen
+    // Kunden-Nachrichten-ID. Der Grund wird serverseitig gegen eine feste Liste
+    // geprüft. Lea kann die Ausnahme nicht setzen.
+    let waitExemption = false;
+    let waitExemptionReason: string | null = null;
+    if (input.waitExemption) {
+      if (input.decision !== 'approved') throw new BadRequestException('Wartezeit-Ausnahme nur bei Freigabe (approved) möglich.');
+      const reason = (input.waitExemptionReason ?? '').trim();
+      if (!WAIT_EXEMPTION_REASONS.has(reason)) {
+        throw new BadRequestException(`Ungültiger/fehlender Ausnahmegrund. Zulässig: ${[...WAIT_EXEMPTION_REASONS].join(', ')}.`);
+      }
+      waitExemption = true;
+      waitExemptionReason = reason;
     }
-    const waitExemptionReason = waitExemption ? input.waitExemptionReason?.slice(0, 120) || 'falsche_lieferadresse' : null;
 
     const releaseSig = await this.kcReleaseSig(bot.orgId);
     const approval = await this.prisma.$transaction(async (tx) => {
@@ -267,7 +284,10 @@ export class CsApprovalService {
     const waitMin = settings?.waitMinutes ?? 60;
     const refTime = ticket!.firstMessageAt ?? ticket!.createdAt;
     checks.waitElapsed = Date.now() - new Date(refTime).getTime() >= waitMin * 60 * 1000;
-    const waitExemptionApplies = isAddressAction && approval!.waitExemption === true;
+    // Ausnahme gilt für die von Grokbot freigegebene (zeitkritische) Antwort selbst —
+    // unabhängig vom Aktionstyp. So darf Lea z. B. auch bei fehlender Adresse, offener
+    // Identitätsprüfung oder bereits versendeter Bestellung sofort antworten.
+    const waitExemptionApplies = approval!.waitExemption === true;
     checks.waitExemptionApplies = waitExemptionApplies;
     if (!checks.waitElapsed && !waitExemptionApplies) return block('wartezeit_nicht_abgelaufen', checks);
 

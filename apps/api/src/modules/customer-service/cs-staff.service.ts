@@ -55,6 +55,9 @@ export class CsStaffService {
       const u = await tx.csStaffRequest.update({ where: { id }, data: { status: 'answered', answer, answeredBy: ctx.name ?? ctx.email, answeredAt: new Date() } });
       await tx.csTicketMessage.create({ data: { orgId: ctx.orgId, ticketId: req.ticketId, direction: 'internal', author: 'staff', subject: `Antwort: ${req.reason ?? 'Mitarbeiteranfrage'}`, body: answer } });
       await tx.csFollowup.updateMany({ where: { orgId: ctx.orgId, staffRequestId: id, status: 'pending' }, data: { status: 'cancelled' } });
+      // Neue Mitarbeiterinformation → offene Freigaben dieses Tickets entwerten
+      // (der Entwurf muss die neue Info berücksichtigen und neu geprüft werden).
+      await tx.csApproval.updateMany({ where: { orgId: ctx.orgId, ticketId: req.ticketId, valid: true, usedAt: null }, data: { valid: false, invalidatedReason: 'new_staff_info' } });
       await tx.csTicket.update({ where: { id: req.ticketId }, data: { status: 'in_progress' } });
       return u;
     });
@@ -62,7 +65,35 @@ export class CsStaffService {
     return updated;
   }
 
+  /**
+   * Wiederkehrende interne Erinnerungen: überfällige, offene Wiedervorlagen eine
+   * Stufe weiterrollen (alle firstReminderHours) BIS zur Mitarbeiterantwort.
+   * Nur aktiv, wenn „Weitere Erinnerungsintervalle" eingeschaltet ist. Ohne
+   * Scheduler: wird beim Abruf der Wiedervorlagen lazy ausgeführt (idempotent).
+   */
+  async rollOverdue(orgId: string) {
+    const settings = await this.prisma.csSettings.findUnique({ where: { orgId } });
+    if (!settings?.reminderIntervalsEnabled) return;
+    const hours = settings.firstReminderHours ?? 48;
+    const now = new Date();
+    const due = await this.prisma.csFollowup.findMany({ where: { orgId, status: 'pending', kind: 'staff_reminder', dueAt: { lte: now }, staffRequestId: { not: null } }, take: 200 });
+    for (const f of due) {
+      const sr = f.staffRequestId ? await this.prisma.csStaffRequest.findFirst({ where: { id: f.staffRequestId, orgId }, select: { status: true } }) : null;
+      if (!sr || sr.status !== 'open') {
+        await this.prisma.csFollowup.update({ where: { id: f.id }, data: { status: 'cancelled' } }).catch(() => undefined);
+        continue;
+      }
+      // nur eine nächste offene Erinnerung je Anfrage
+      const hasFuture = await this.prisma.csFollowup.findFirst({ where: { orgId, staffRequestId: f.staffRequestId, status: 'pending', dueAt: { gt: now } }, select: { id: true } });
+      await this.prisma.csFollowup.update({ where: { id: f.id }, data: { status: 'sent', sentAt: now } }).catch(() => undefined);
+      if (!hasFuture) {
+        await this.prisma.csFollowup.create({ data: { orgId, ticketId: f.ticketId, staffRequestId: f.staffRequestId, kind: 'staff_reminder', dueAt: new Date(now.getTime() + hours * 3600000), status: 'pending' } }).catch(() => undefined);
+      }
+    }
+  }
+
   async listFollowups(orgId: string, filter: { status?: string; dueOnly?: boolean } = {}) {
+    await this.rollOverdue(orgId);
     const where: any = { orgId };
     if (filter.status) where.status = filter.status;
     if (filter.dueOnly) { where.status = 'pending'; where.dueAt = { lte: new Date() }; }

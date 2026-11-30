@@ -8,7 +8,7 @@ export function buildBotOpenApi(baseUrl = 'https://business.filapen.de/api/knowl
     openapi: '3.1.0',
     info: {
       title: 'Filapen Knowledge Center — Bot API',
-      version: '1.3.0',
+      version: '1.4.0',
       description:
         'Nur-Lese-Zugriff auf freigegebenes (aktives) Unternehmenswissen für KI-Assistenten ' +
         '(z. B. Grokbot, Kundenservice-Bot „Lea"). Liefert ausschließlich AKTIVE, gültige ' +
@@ -319,6 +319,7 @@ export function buildBotOpenApi(baseUrl = 'https://business.filapen.de/api/knowl
             knowledgeBaseId: { type: 'string', format: 'uuid' },
             activeCount: { type: 'integer' },
             lastUpdatedAt: { type: 'string', format: 'date-time', nullable: true },
+            releaseRevision: { type: 'integer' },
           },
         },
         Release: {
@@ -327,6 +328,7 @@ export function buildBotOpenApi(baseUrl = 'https://business.filapen.de/api/knowl
             knowledgeBaseId: { type: 'string', format: 'uuid' },
             activeCount: { type: 'integer' },
             lastUpdatedAt: { type: 'string', format: 'date-time', nullable: true },
+            releaseRevision: { type: 'integer', description: 'Monoton nicht-abnehmende Revision (Epoch-ms der letzten Änderung) zur Änderungserkennung.' },
           },
         },
         EntryListItem: {

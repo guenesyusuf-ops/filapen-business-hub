@@ -126,7 +126,11 @@ export class KcBotService {
       this.prisma.kcArticle.count({ where: this.activeWhere(orgId) }),
       this.prisma.kcArticle.aggregate({ where: { orgId, status: 'active' }, _max: { updatedAt: true } }),
     ]);
-    return { knowledgeBaseId: orgId, activeCount: count, lastUpdatedAt: last._max.updatedAt ?? null };
+    const lastUpdatedAt = last._max.updatedAt ?? null;
+    // Monoton nicht-abnehmende Revision: Epoch-ms der letzten Änderung. Jede
+    // Aktualisierung/Statusänderung setzt updatedAt neu (>= bisher) → steigt.
+    const releaseRevision = lastUpdatedAt ? lastUpdatedAt.getTime() : 0;
+    return { knowledgeBaseId: orgId, activeCount: count, lastUpdatedAt, releaseRevision };
   }
 
   async listCategories(orgId: string) {
