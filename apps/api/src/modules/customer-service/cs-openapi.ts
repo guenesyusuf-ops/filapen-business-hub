@@ -9,7 +9,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
     openapi: '3.1.0',
     info: {
       title: 'Filapen KI-Kundenservice — Bot API (Lea + Grokbot)',
-      version: '1.1.1-phase1c',
+      version: '1.1.2-phase1c',
       description:
         'Getrennte Bot-Identitäten (csb_-Token, nur SHA-256-Hash gespeichert). Identität kommt ausschließlich aus dem Token. ' +
         'Lea (Rolle lea): operativer Service — Tickets, Entwürfe, Prüfanforderung, Mitarbeiteranfragen, Aktionsanforderung, automatische Auftragsannahme. ' +
@@ -52,6 +52,15 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
       '/lea/tickets/{id}/messages': { post: { tags: ['Lea'], operationId: 'leaAppendMessage', summary: 'Nachricht an Ticket anhängen', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/InboundInput' } } } }, responses: { '200': { description: 'OK' } } } },
       '/lea/tickets/{id}/status': { post: { tags: ['Lea'], operationId: 'leaSetStatus', summary: 'Ticketstatus dokumentieren', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', properties: { status: { type: 'string', enum: ['new', 'in_progress', 'waiting_for_review', 'revision_required', 'approved', 'waiting_for_send', 'waiting_for_customer', 'waiting_for_yusuf', 'waiting_for_kris', 'blocked', 'resolved'] } } } } } }, responses: { '200': { description: 'OK' } } } },
       '/lea/drafts': { post: { tags: ['Lea'], operationId: 'leaSubmitDraft', summary: 'Antwortentwurf einreichen (neue Version bei Änderung; serverseitige SHA-256)', requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/DraftInput' } } } }, responses: { '200': { description: 'Entwurf (id, draftGroupId, versionNum, checksum)' } } } },
+      '/lea/webhook-test': {
+        post: {
+          tags: ['Lea'], operationId: 'leaWebhookTest',
+          summary: 'Einmaliger Webhook-Verbindungstest (lesende Lea-Routine)',
+          description: 'Wie /grokbot/webhook-test, jedoch gegen Leas Gegenstelle: liest LEA_WEBHOOK_URL / LEA_WEBHOOK_SECRET aus der Serverumgebung (niemals aus dem Request-Body) und sendet GENAU EINEN POST (Authorization: Bearer <LEA_WEBHOOK_SECRET>, Body {"event":"connection_test"}). Keine Wiederholung; nur https; keine Weiterleitung (redirect:manual); 8 s Timeout; kein Secret / keine vollständige URL im Ergebnis (nur Host). Ändert keine Tickets/Freigaben, aktiviert keine Auftragsauslieferung. Authentifizierung: CS-Bot-Token (csb_). Berechtigung: Rolle lea + Recht ticket:read.',
+          security: [{ CsBotToken: [] }],
+          responses: { '200': { description: 'Ergebnis des Verbindungstests', content: { 'application/json': { schema: { $ref: '#/components/schemas/WebhookConnectionTestResult' } } } }, '401': err(401, 'Token ungültig'), '403': err(403, 'Falsche Rolle/Recht') },
+        },
+      },
       '/lea/review-request': { post: { tags: ['Lea'], operationId: 'leaRequestReview', summary: 'Prüfung durch Grokbot anfordern (Ticket → waiting_for_review; reiht Prüfauftrag ein)', requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['ticketId'], properties: { ticketId: { type: 'string' }, draftId: { type: 'string' } } } } } }, responses: { '200': { description: 'OK' } } } },
       '/lea/staff-requests': { post: { tags: ['Lea'], operationId: 'leaStaffRequest', summary: 'Mitarbeiteranfrage vorbereiten (Eskalation + Wiedervorlage)', requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/StaffRequestInput' } } } }, responses: { '200': { description: 'OK' } } } },
       '/lea/execute': {
@@ -101,8 +110,9 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
         post: {
           tags: ['Hub'], operationId: 'hubWebhookConnectionTest',
           summary: 'Einmaliger Webhook-Verbindungstest (Operator, Owner/Admin)',
-          description: 'Identisch zum Grokbot-Verbindungstest, jedoch als Operator-Endpunkt über den Hub-Login. Liest GROKBOT_WEBHOOK_URL / GROKBOT_WEBHOOK_SECRET aus der Serverumgebung und sendet GENAU EINEN POST (Bearer, Body {"event":"connection_test"}). Keine Wiederholung; nur https; keine Weiterleitung; 8 s Timeout; kein Secret / keine vollständige URL im Ergebnis (nur Host). Ändert keine Tickets/Freigaben, aktiviert keine Auftragsauslieferung. Authentifizierung: Hub-Login (JWT, Bearer). Berechtigung: nur Owner/Admin.',
+          description: 'Operator-Endpunkt über den Hub-Login für beide Gegenstellen. Mit target wählbar: "grokbot" (Standard) → GROKBOT_WEBHOOK_URL/-SECRET, "lea" → LEA_WEBHOOK_URL/-SECRET. Liest ausschließlich aus der Serverumgebung und sendet GENAU EINEN POST (Bearer, Body {"event":"connection_test"}). Keine Wiederholung; nur https; keine Weiterleitung; 8 s Timeout; kein Secret / keine vollständige URL im Ergebnis (nur Host). Ändert keine Tickets/Freigaben, aktiviert keine Auftragsauslieferung. Authentifizierung: Hub-Login (JWT, Bearer). Berechtigung: nur Owner/Admin.',
           security: [{ HubJwt: [] }],
+          requestBody: { required: false, content: { 'application/json': { schema: { type: 'object', properties: { target: { type: 'string', enum: ['grokbot', 'lea'], default: 'grokbot', description: 'Welche Gegenstelle getestet wird.' } } } } } },
           responses: { '200': { description: 'Ergebnis des Verbindungstests', content: { 'application/json': { schema: { $ref: '#/components/schemas/WebhookConnectionTestResult' } } } }, '401': err(401, 'Kein/ungültiges Token'), '403': err(403, 'Nur Owner/Admin') },
         },
       },
@@ -118,7 +128,8 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
           type: 'object',
           description: 'Ergebnis des einmaligen Webhook-Verbindungstests. Enthält bewusst KEIN Secret und KEINE vollständige URL (nur den Host).',
           properties: {
-            envVars: { type: 'object', description: 'Verfügbarkeit der Serverumgebungsvariablen (nur Vorhandensein, keine Werte).', properties: { GROKBOT_WEBHOOK_URL: { type: 'boolean' }, GROKBOT_WEBHOOK_SECRET: { type: 'boolean' } } },
+            target: { type: 'string', enum: ['grokbot', 'lea'], description: 'Getestete Gegenstelle.' },
+            envVars: { type: 'object', additionalProperties: { type: 'boolean' }, description: 'Verfügbarkeit der zugehörigen Serverumgebungsvariablen (nur Vorhandensein, keine Werte). Schlüssel je nach target: GROKBOT_WEBHOOK_URL/-SECRET bzw. LEA_WEBHOOK_URL/-SECRET.' },
             performed: { type: 'boolean', description: 'true, wenn der eine Aufruf tatsächlich gesendet wurde.' },
             reason: { type: 'string', nullable: true, enum: ['env_vars_missing', 'url_invalid', 'url_not_https'], description: 'Grund, falls kein Aufruf erfolgte (performed=false).' },
             calledAt: { type: 'string', format: 'date-time', nullable: true, description: 'Zeitpunkt des Aufrufs (UTC).' },

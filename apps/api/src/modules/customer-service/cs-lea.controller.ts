@@ -44,6 +44,18 @@ export class CsLeaController {
     return this.cs.systemStatus(c.orgId);
   }
 
+  /**
+   * Leas lesende Routine: einmaliger Webhook-Verbindungstest gegen die in der
+   * Serverumgebung hinterlegte Gegenstelle (LEA_WEBHOOK_URL/-SECRET). Genau ein
+   * POST, keine Wiederholung, keine Weiterleitung, kein Secret/keine URL im Ergebnis.
+   */
+  @Post('webhook-test')
+  async webhookTest(@Headers('authorization') a: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'ticket:read');
+    return this.orchestrator.webhookConnectionTest(c.orgId, { type: 'bot', name: c.name }, 'lea');
+  }
+
   /** Nächsten fälligen Auftrag beanspruchen (automatische Auftragsannahme). */
   @Post('tasks/claim')
   async claimTask(@Headers('authorization') a: string) {

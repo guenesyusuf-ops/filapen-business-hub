@@ -172,10 +172,11 @@ export class CustomerServiceController {
    * keine Tickets/Freigaben, aktiviert keine Auftragsauslieferung.
    */
   @Post('webhook-connection-test')
-  async webhookConnectionTest(@Headers('authorization') a: string) {
+  async webhookConnectionTest(@Headers('authorization') a: string, @Body() body: { target?: 'grokbot' | 'lea' }) {
     const ctx = extractAuthContext(a, this.auth);
     assertOwnerOrAdmin(ctx.role);
-    return this.orchestrator.webhookConnectionTest(ctx.orgId, { type: 'human', name: ctx.name ?? ctx.email ?? 'owner' });
+    const target = body?.target === 'lea' ? 'lea' : 'grokbot';
+    return this.orchestrator.webhookConnectionTest(ctx.orgId, { type: 'human', name: ctx.name ?? ctx.email ?? 'owner' }, target);
   }
 
   @Get('audit')

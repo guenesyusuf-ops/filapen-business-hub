@@ -84,7 +84,7 @@ export class CsGrokbotController {
   async webhookTest(@Headers('authorization') a: string) {
     const c = await this.ctx(a);
     this.botAuth.assertScope(c, 'draft:read');
-    return this.orchestrator.webhookConnectionTest(c.orgId, { type: 'bot', name: c.name });
+    return this.orchestrator.webhookConnectionTest(c.orgId, { type: 'bot', name: c.name }, 'grokbot');
   }
 
   @Get('drafts')
