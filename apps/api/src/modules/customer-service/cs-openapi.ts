@@ -9,7 +9,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
     openapi: '3.1.0',
     info: {
       title: 'Filapen KI-Kundenservice — Bot API (Lea + Grokbot)',
-      version: '1.3.1-phase1e',
+      version: '1.4.0-phase1f',
       description:
         'Getrennte Bot-Identitäten (csb_-Token, nur SHA-256-Hash gespeichert). Identität kommt ausschließlich aus dem Token. ' +
         'Lea (Rolle lea): operativer Service — Tickets, Entwürfe, Prüfanforderung, Mitarbeiteranfragen, Aktionsanforderung, automatische Auftragsannahme. ' +
@@ -33,7 +33,9 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
         'EINZIGE Konfigurationsquelle ist die Serverumgebung (GROKBOT_WEBHOOK_URL/-SECRET, LEA_WEBHOOK_URL/-SECRET) — dieselben Variablen wie der Verbindungstest; keine parallelen Konfigurationsmechanismen. Authentifizierung: Authorization: Bearer <SECRET>. Der Webhook dient AUSSCHLIESSLICH zur Aktivierung: Payload {"event":"task_available","target":"grokbot|lea","ts":<ms>} — keine Kundendaten, Entwürfe, IDs, Zugangsdaten oder Arbeitsanweisungen. Der Bot ruft den tatsächlichen Auftrag danach authentifiziert über /{rolle}/tasks/claim ab. Ein erfolgreicher Webhook ist NICHT der Abschluss — erst ack/fail gilt als bestätigte Bearbeitung. ' +
         'Betriebsarten: live (autoOrchestration) → echte Auslieferung für ALLE Tickets; sandbox (sandboxAutomation) → ECHTE Aktivierung der Bots, aber nur außerhalb des Produktivbetriebs UND ausschließlich für SIMULIERTE Tickets (geschützter End-to-End-Test); simuliert (simulatedAutomation) → nur interne Protokollierung ohne Netzwerkaufruf; aus. In JEDEM Fall bleiben Not-Aus/Einrichtungsmodus unberührt — die eigentliche Kundenaktion läuft immer durch die Freigabekontrolle.\n\n' +
         '## Auftragsabsicherung\n' +
-        'ack/fail werden nach Ablauf der Bearbeitungs-Lease abgelehnt (lease_expired) → kein verspätetes Bestätigen eines evtl. neu vergebenen Auftrags. Gleichzeitiger Webhook + Scheduler verarbeiten denselben Auftrag nicht doppelt (atomares FOR UPDATE SKIP LOCKED + dedupKey). Entscheidungen sind idempotent: eine identische Entscheidung für dieselbe Entwurfsversion erzeugt keine zweite Freigabe (idempotent:true). fail mit permanent=true legt den Auftrag SOFORT in Dead-Letter (keine automatischen Wiederholungen bei dauerhaft blockierten Ausführungen). Korrekturschleifen sind je Ticket begrenzt; danach automatische Eskalation an Kris. Wichtig: ein erfolgreich bearbeiteter AUFTRAG (task ack) ist NICHT dasselbe wie eine erfolgreich ausgeführte KUNDENAKTION (execute allowed & nicht simuliert).',
+        'ack/fail werden nach Ablauf der Bearbeitungs-Lease abgelehnt (lease_expired) → kein verspätetes Bestätigen eines evtl. neu vergebenen Auftrags. Gleichzeitiger Webhook + Scheduler verarbeiten denselben Auftrag nicht doppelt (atomares FOR UPDATE SKIP LOCKED + dedupKey). Entscheidungen sind idempotent: eine identische Entscheidung für dieselbe Entwurfsversion erzeugt keine zweite Freigabe (idempotent:true). fail mit permanent=true legt den Auftrag SOFORT in Dead-Letter (keine automatischen Wiederholungen bei dauerhaft blockierten Ausführungen). Korrekturschleifen sind je Ticket begrenzt; danach automatische Eskalation an Kris. Wichtig: ein erfolgreich bearbeiteter AUFTRAG (task ack) ist NICHT dasselbe wie eine erfolgreich ausgeführte KUNDENAKTION (execute allowed & nicht simuliert).\n\n' +
+        '## Wartezeit\n' +
+        'Die 60-Minuten-Wartezeit wird ab der LETZTEN relevanten Kundennachricht berechnet (ticket.lastCustomerMessageAt, sonst firstMessageAt) — Freigabekontrolle und Scheduler verwenden dieselbe Grundlage. Jede neue Kundennachricht entwertet offene Freigaben (new_customer_message). Die von Grokbot gesetzte Wartezeit-Ausnahme (waitExemption) hebt NUR die Wartezeit für die freigegebene Antwort auf — sie erlaubt NIEMALS automatisch eine Shopify-Adressänderung: die Adress-Aktion braucht weiterhin ihre eigene Freigabe (approvedActions) sowie Versandstatus-, Identitäts- und Adressprüfung.',
     },
     servers: [{ url: base }],
     security: [{ CsBotToken: [] }],
@@ -67,7 +69,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
         },
       },
       '/lea/review-request': { post: { tags: ['Lea'], operationId: 'leaRequestReview', summary: 'Prüfung durch Grokbot anfordern (Ticket → waiting_for_review; reiht Prüfauftrag ein)', requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['ticketId'], properties: { ticketId: { type: 'string' }, draftId: { type: 'string' } } } } } }, responses: { '200': { description: 'OK' } } } },
-      '/lea/staff-requests': { post: { tags: ['Lea'], operationId: 'leaStaffRequest', summary: 'Mitarbeiteranfrage vorbereiten (Eskalation + Wiedervorlage)', requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/StaffRequestInput' } } } }, responses: { '200': { description: 'OK' } } } },
+      '/lea/staff-requests': { post: { tags: ['Lea'], operationId: 'leaStaffRequest', summary: 'Mitarbeiteranfrage vorbereiten (Eskalation + Wiedervorlage)', description: 'Antwort auf die Anfrage erfolgt im Hub ausschließlich durch Owner/Admin (authentifizierte Identität; Freitextsignaturen verleihen keine Berechtigung; Übernahme wird im Audit dokumentiert).', requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/StaffRequestInput' } } } }, responses: { '201': { description: 'Angelegte Mitarbeiteranfrage' } } } },
       '/lea/execute': {
         post: {
           tags: ['Lea'], operationId: 'leaExecute',

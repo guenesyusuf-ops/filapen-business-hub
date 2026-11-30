@@ -62,7 +62,17 @@ export class CsStaffService {
       await tx.csTicket.update({ where: { id: req.ticketId }, data: { status: 'in_progress' } });
       return u;
     });
-    await this.audit.log(ctx.orgId, { actorType: 'user', actorId: ctx.userId, actorName: ctx.name, action: 'staff_request.answered', entityType: 'staff_request', entityId: id, ticketId: req.ticketId });
+    // Dokumentiere tatsächlichen Antwortenden (authentifizierter Hub-Benutzer), ursprünglichen
+    // Zuständigen und – falls abweichend – die Übernahme. Die Antwort-Freitextsignatur ist reiner
+    // Inhalt und verleiht keine Berechtigung; maßgeblich ist ausschließlich ctx.
+    const responder = ctx.name ?? ctx.email ?? ctx.userId;
+    const takeover = (req.assignee ?? null) !== null; // Owner/Admin beantwortet eine zugewiesene Anfrage → Übernahme
+    await this.audit.log(ctx.orgId, {
+      actorType: 'user', actorId: ctx.userId, actorName: ctx.name, action: 'staff_request.answered',
+      entityType: 'staff_request', entityId: id, ticketId: req.ticketId,
+      summary: `Zugewiesen: ${req.assignee ?? '—'} · beantwortet von ${responder} [${ctx.role}]${takeover ? ' (Übernahme)' : ''}`,
+      metadata: { originalAssignee: req.assignee ?? null, actualResponder: responder, responderUserId: ctx.userId, responderRole: ctx.role, takeover },
+    });
 
     // AUTOMATISCHE AUFTRAGSSTEUERUNG: Mitarbeiterentscheidung liegt vor → Lea aktivieren,
     // damit sie den Entwurf mit der neuen Information fortführt (best-effort; Aktivierung nur).

@@ -60,6 +60,22 @@ export class CsSchedulerService {
    * Lea). Die eigentliche Ausführung läuft weiter durch die Freigabekontrolle — im
    * Einrichtungsmodus/Not-Aus blockiert/simuliert, niemals echter Versand.
    */
+  /**
+   * Darf nach einem Block erneut geprüft werden? true NUR, wenn die Sperre vorübergehend
+   * war UND die Ursache inzwischen entfallen ist. Dauerhafte Sperren oder fortbestehende
+   * Ursachen → false (keine Endlosschleife). Pflichtbedingungen werden ausschließlich über
+   * die explizite Bestätigung (confirmCondition) erneut geprüft.
+   */
+  private isRecheckable(reason: string, s: { killSwitch?: boolean; mode?: string } | null): boolean {
+    switch (reason) {
+      case 'not_aus_aktiv': return !s?.killSwitch; // Not-Aus aufgehoben
+      case 'einrichtungsmodus_kein_versand': return s?.mode !== 'setup'; // Einrichtungsmodus verlassen
+      case 'wartezeit_nicht_abgelaufen': return true; // Kandidat ist ohnehin bereits fällig
+      case 'bedingung_nicht_erfuellt': return false; // nur via confirmCondition
+      default: return false; // dauerhaft/unbekannt → keine automatische Wiederholung
+    }
+  }
+
   async enqueueDueExecutions(orgId: string) {
     const s = await this.prisma.csSettings.findUnique({ where: { orgId } });
     const waitMin = s?.waitMinutes ?? 60;
@@ -73,24 +89,40 @@ export class CsSchedulerService {
         orgId, decision: 'approved', valid: true, usedAt: null,
         ...(live ? {} : { ticket: { is: { simulated: true } } }),
       },
-      select: { id: true, ticketId: true, draftId: true, waitExemption: true, ticket: { select: { firstMessageAt: true, createdAt: true } } },
+      select: { id: true, ticketId: true, draftId: true, waitExemption: true, ticket: { select: { lastCustomerMessageAt: true, firstMessageAt: true, createdAt: true } } },
       take: 200,
     });
 
     let candidates = 0;
     let enqueued = 0;
     for (const a of approvals) {
-      // Wartezeit mit DERSELBEN Referenz wie die Freigabekontrolle: ticket.firstMessageAt
-      // (sonst ticket.createdAt). Wartezeit-Ausnahme → sofort fällig.
-      const ref = a.ticket?.firstMessageAt ?? a.ticket?.createdAt;
+      // Wartezeit mit DERSELBEN Referenz wie die Freigabekontrolle: letzte Kundennachricht
+      // (sonst erste Nachricht / Erstellzeit). Wartezeit-Ausnahme → sofort fällig.
+      const ref = a.ticket?.lastCustomerMessageAt ?? a.ticket?.firstMessageAt ?? a.ticket?.createdAt;
       const due = a.waitExemption || (ref != null && new Date(ref).getTime() <= cutoffMs);
       if (!due) continue;
       candidates++;
 
-      // GENAU EIN execute_check je Freigabe — auch über erledigte/tote Aufträge hinweg.
-      // Verhindert wiederholte execute_check nach einer (erwarteten) Not-Aus-Sperre.
-      const existing = await this.prisma.csBotTask.findFirst({ where: { orgId, type: 'execute_check', approvalId: a.id }, select: { id: true } });
-      if (existing) continue;
+      // Kontrollierte erneute Prüfung ohne Endlosschleife:
+      //  - läuft bereits ein execute_check → nichts tun.
+      //  - letzte Ausführung dauerhaft blockiert → NIE automatisch wiederholen.
+      //  - letzte Ausführung vorübergehend blockiert UND Ursache besteht fort → warten.
+      //  - letzte Ausführung vorübergehend blockiert UND Ursache entfallen → genau eine erneute Prüfung.
+      //  - noch kein execute_check → erste Prüfung.
+      const activeCheck = await this.prisma.csBotTask.findFirst({ where: { orgId, type: 'execute_check', approvalId: a.id, status: { in: ['queued', 'claimed', 'processing'] } }, select: { id: true } });
+      if (activeCheck) continue;
+
+      const lastExec = await this.prisma.csExecution.findFirst({ where: { orgId, ticketId: a.ticketId }, orderBy: { createdAt: 'desc' }, select: { status: true, detail: true } });
+      if (lastExec) {
+        if (lastExec.status === 'succeeded') continue; // bereits ausgeführt
+        const reason = (lastExec.detail as any)?.reason as string | undefined;
+        if (reason && !this.isRecheckable(reason, s)) continue; // dauerhaft blockiert oder Ursache besteht fort → keine Schleife
+        // sonst: Ursache (vorübergehend) entfallen → kontrollierte erneute Prüfung
+      } else {
+        // noch keine Ausführung: existiert bereits ein (unverarbeiteter) execute_check, nicht erneut erstellen.
+        const anyCheck = await this.prisma.csBotTask.findFirst({ where: { orgId, type: 'execute_check', approvalId: a.id }, select: { id: true } });
+        if (anyCheck) continue;
+      }
 
       const r = await this.orchestrator.enqueue(orgId, {
         type: 'execute_check',

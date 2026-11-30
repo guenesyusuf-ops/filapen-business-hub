@@ -5870,6 +5870,7 @@ model CsTicket {
   simulated       Boolean   @default(true)
   receivedAtSource String   @default("simulated") @map("received_at_source") @db.VarChar(20)
   firstMessageAt  DateTime? @map("first_message_at") @db.Timestamptz
+  lastCustomerMessageAt DateTime? @map("last_customer_message_at") @db.Timestamptz
   resolvedAt      DateTime? @map("resolved_at") @db.Timestamptz
   metadata        Json?     @db.JsonB
   createdByName   String?   @map("created_by_name") @db.VarChar(255)

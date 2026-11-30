@@ -416,7 +416,9 @@ export class CsApprovalService {
     // 60-Minuten-Sperre. Lea kann die Ausnahme NICHT selbst setzen — maßgeblich ist
     // ausschließlich die serverseitig gespeicherte Freigabe.
     const waitMin = settings?.waitMinutes ?? 60;
-    const refTime = ticket!.firstMessageAt ?? ticket!.createdAt;
+    // Wartezeit ab der LETZTEN relevanten Kundennachricht (nicht der ersten) — gemeinsame
+    // Berechnungsgrundlage mit dem Scheduler (cs-scheduler.enqueueDueExecutions).
+    const refTime = ticket!.lastCustomerMessageAt ?? ticket!.firstMessageAt ?? ticket!.createdAt;
     checks.waitElapsed = Date.now() - new Date(refTime).getTime() >= waitMin * 60 * 1000;
     // Ausnahme gilt für die von Grokbot freigegebene (zeitkritische) Antwort selbst —
     // unabhängig vom Aktionstyp. So darf Lea z. B. auch bei fehlender Adresse, offener

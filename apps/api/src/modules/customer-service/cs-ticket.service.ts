@@ -76,7 +76,7 @@ export class CsTicketService {
     const { date } = this.resolveReceivedAt(newReceivedAt, settings?.mode ?? 'setup', true);
     const old = ticket.firstMessageAt;
     await this.prisma.$transaction(async (tx) => {
-      await tx.csTicket.update({ where: { id: ticketId }, data: { firstMessageAt: date } });
+      await tx.csTicket.update({ where: { id: ticketId }, data: { firstMessageAt: date, lastCustomerMessageAt: date } });
       await tx.csApproval.updateMany({ where: { orgId, ticketId, valid: true, usedAt: null }, data: { valid: false, invalidatedReason: 'received_at_corrected' } });
     });
     await this.audit.log(orgId, { actorType: 'user', actorId: actor.userId, actorName: actor.name, action: 'ticket.received_at_corrected', entityType: 'ticket', entityId: ticketId, ticketId, summary: `${ticket.ticketNo}: Eingangszeit ${old?.toISOString() ?? 'n/a'} → ${date.toISOString()}`, metadata: { old: old?.toISOString() ?? null, new: date.toISOString() } });
@@ -125,6 +125,7 @@ export class CsTicketService {
           simulated,
           receivedAtSource: received.source,
           firstMessageAt: received.date,
+          lastCustomerMessageAt: received.date,
           createdByName: actor.name ?? null,
         },
       });
@@ -153,6 +154,8 @@ export class CsTicketService {
         receivedAtSource: received.source,
       },
     });
+    // Letzte Kundennachricht als Wartezeit-Basis fortschreiben (gilt für create + append).
+    await this.prisma.csTicket.update({ where: { id: ticket.id }, data: { lastCustomerMessageAt: received.date } });
     // Neue Kundennachricht → bestehende offene Freigaben dieses Tickets ungültig machen.
     if (!created) {
       await this.prisma.csApproval.updateMany({

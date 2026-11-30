@@ -1,6 +1,6 @@
 import { Body, Controller, Get, Headers, Param, Post, Query } from '@nestjs/common';
 import { AuthService } from '../auth/auth.service';
-import { extractAuthContext, assertCanWrite, assertOwnerOrAdmin } from './cs-auth';
+import { extractAuthContext, assertOwnerOrAdmin } from './cs-auth';
 import { CsService } from './cs.service';
 import { CsTicketService } from './cs-ticket.service';
 import { CsStaffService } from './cs-staff.service';
@@ -100,7 +100,10 @@ export class CustomerServiceController {
   @Post('staff-requests/:id/answer')
   async answerStaffRequest(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: { answer: string }) {
     const ctx = extractAuthContext(a, this.auth);
-    assertCanWrite(ctx.role);
+    // Entscheidungen über zugewiesene Mitarbeiteranfragen dürfen ausschließlich Owner/Admin
+    // treffen (bzw. übernehmen). Die Identität stammt allein aus dem authentifizierten
+    // Hub-Benutzer — eine Freitextsignatur in der Antwort verleiht keine Berechtigung.
+    assertOwnerOrAdmin(ctx.role);
     return this.staff.answer(ctx, id, body?.answer);
   }
 
