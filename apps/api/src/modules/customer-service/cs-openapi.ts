@@ -9,7 +9,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
     openapi: '3.1.0',
     info: {
       title: 'Filapen KI-Kundenservice — Bot API (Lea + Grokbot)',
-      version: '1.1.0-phase1c',
+      version: '1.1.1-phase1c',
       description:
         'Getrennte Bot-Identitäten (csb_-Token, nur SHA-256-Hash gespeichert). Identität kommt ausschließlich aus dem Token. ' +
         'Lea (Rolle lea): operativer Service — Tickets, Entwürfe, Prüfanforderung, Mitarbeiteranfragen, Aktionsanforderung, automatische Auftragsannahme. ' +
@@ -35,6 +35,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
     tags: [
       { name: 'Lea', description: 'Operativer Kundenservice (Rolle lea)' },
       { name: 'Grokbot', description: 'Qualitätskontrolle & Berichte (Rolle grokbot)' },
+      { name: 'Hub', description: 'Operator-Endpunkte (Mensch, Hub-Login/JWT; nur Owner/Admin)' },
     ],
     paths: {
       '/lea': { get: { tags: ['Lea'], operationId: 'leaPing', summary: 'Verbindung & Token prüfen (Rolle lea)', responses: { '200': { description: 'OK' }, '401': err(401, 'Token ungültig'), '403': err(403, 'Falsche Rolle') } } },
@@ -87,11 +88,49 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
         get: { tags: ['Grokbot'], operationId: 'grokListReports', summary: 'Archivierte Tagesberichte', responses: { '200': { description: 'OK' } } },
         post: { tags: ['Grokbot'], operationId: 'grokBuildReport', summary: 'Tagesbericht erstellen (nur archiviert, kein E-Mail-Versand)', requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { date: { type: 'string', format: 'date' } } } } } }, responses: { '200': { description: 'OK' } } },
       },
+      '/grokbot/webhook-test': {
+        post: {
+          tags: ['Grokbot'], operationId: 'grokWebhookTest',
+          summary: 'Einmaliger Webhook-Verbindungstest (lesende Grokbot-Routine)',
+          description: 'Sendet GENAU EINEN POST an die in der Serverumgebung hinterlegte Gegenstelle (gelesen aus GROKBOT_WEBHOOK_URL / GROKBOT_WEBHOOK_SECRET — niemals aus dem Request-Body). Authorization: Bearer <GROKBOT_WEBHOOK_SECRET>, Content-Type application/json, Body {"event":"connection_test"}. Keine Wiederholung; nur https; Weiterleitungen werden NICHT gefolgt (redirect:manual → keine Umleitung an andere Hosts); 8 s Timeout. Das Ergebnis enthält WEDER das Secret NOCH die vollständige URL (nur den Host). Ändert keine Tickets/Freigaben und aktiviert KEINE automatische Auftragsauslieferung. Authentifizierung: CS-Bot-Token (csb_). Berechtigung: Rolle grokbot + Recht draft:read.',
+          security: [{ CsBotToken: [] }],
+          responses: { '200': { description: 'Ergebnis des Verbindungstests', content: { 'application/json': { schema: { $ref: '#/components/schemas/WebhookConnectionTestResult' } } } }, '401': err(401, 'Token ungültig'), '403': err(403, 'Falsche Rolle/Recht') },
+        },
+      },
+      '/webhook-connection-test': {
+        post: {
+          tags: ['Hub'], operationId: 'hubWebhookConnectionTest',
+          summary: 'Einmaliger Webhook-Verbindungstest (Operator, Owner/Admin)',
+          description: 'Identisch zum Grokbot-Verbindungstest, jedoch als Operator-Endpunkt über den Hub-Login. Liest GROKBOT_WEBHOOK_URL / GROKBOT_WEBHOOK_SECRET aus der Serverumgebung und sendet GENAU EINEN POST (Bearer, Body {"event":"connection_test"}). Keine Wiederholung; nur https; keine Weiterleitung; 8 s Timeout; kein Secret / keine vollständige URL im Ergebnis (nur Host). Ändert keine Tickets/Freigaben, aktiviert keine Auftragsauslieferung. Authentifizierung: Hub-Login (JWT, Bearer). Berechtigung: nur Owner/Admin.',
+          security: [{ HubJwt: [] }],
+          responses: { '200': { description: 'Ergebnis des Verbindungstests', content: { 'application/json': { schema: { $ref: '#/components/schemas/WebhookConnectionTestResult' } } } }, '401': err(401, 'Kein/ungültiges Token'), '403': err(403, 'Nur Owner/Admin') },
+        },
+      },
     },
     components: {
-      securitySchemes: { CsBotToken: { type: 'http', scheme: 'bearer', bearerFormat: 'csb_<token>', description: 'CS-Bot-Token (csb_). Rolle & Rechte serverseitig aus dem Token.' } },
+      securitySchemes: {
+        CsBotToken: { type: 'http', scheme: 'bearer', bearerFormat: 'csb_<token>', description: 'CS-Bot-Token (csb_). Rolle & Rechte serverseitig aus dem Token.' },
+        HubJwt: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT', description: 'Hub-Login (Mensch). Nur Owner/Admin für Operator-Endpunkte.' },
+      },
       schemas: {
         Error: { type: 'object', properties: { statusCode: { type: 'integer' }, message: { type: 'string' } } },
+        WebhookConnectionTestResult: {
+          type: 'object',
+          description: 'Ergebnis des einmaligen Webhook-Verbindungstests. Enthält bewusst KEIN Secret und KEINE vollständige URL (nur den Host).',
+          properties: {
+            envVars: { type: 'object', description: 'Verfügbarkeit der Serverumgebungsvariablen (nur Vorhandensein, keine Werte).', properties: { GROKBOT_WEBHOOK_URL: { type: 'boolean' }, GROKBOT_WEBHOOK_SECRET: { type: 'boolean' } } },
+            performed: { type: 'boolean', description: 'true, wenn der eine Aufruf tatsächlich gesendet wurde.' },
+            reason: { type: 'string', nullable: true, enum: ['env_vars_missing', 'url_invalid', 'url_not_https'], description: 'Grund, falls kein Aufruf erfolgte (performed=false).' },
+            calledAt: { type: 'string', format: 'date-time', nullable: true, description: 'Zeitpunkt des Aufrufs (UTC).' },
+            host: { type: 'string', nullable: true, description: 'Nur der Host der Gegenstelle — niemals die vollständige URL.' },
+            httpStatus: { type: 'integer', nullable: true, description: 'HTTP-Statuscode der Gegenstelle.' },
+            ok: { type: 'boolean', description: 'true bei 2xx.' },
+            redirectBlocked: { type: 'boolean', nullable: true, description: 'true, wenn die Gegenstelle eine Weiterleitung sendete, der aus Sicherheitsgründen nicht gefolgt wurde.' },
+            responseExcerpt: { type: 'string', nullable: true, description: 'Gekürzter Antworttext (max. 300 Zeichen); ein evtl. Echo des Secrets wird maskiert.' },
+            error: { type: 'string', nullable: true, description: 'Technischer Fehler (z. B. timeout_8s, netzwerk_oder_dns), falls vorhanden.' },
+            note: { type: 'string', nullable: true },
+          },
+        },
         SystemStatus: { type: 'object', description: 'Nur lesender Live-Status; keine Geheimnisse.', properties: { serverTimeUtc: { type: 'string', format: 'date-time' }, mode: { type: 'string', enum: ['setup', 'test', 'production'] }, notAus: { type: 'boolean' }, realEmailSendEnabled: { type: 'boolean' }, emailSendConfigured: { type: 'boolean' }, simulationActive: { type: 'boolean' }, integrations: { type: 'array', items: { type: 'object', properties: { key: { type: 'string' }, status: { type: 'string' } } } }, productiveIntegrationsConnected: { type: 'array', items: { type: 'string' } }, emailWaitMinutes: { type: 'integer' }, firstReminderHours: { type: 'integer' }, reminderIntervalHours: { type: 'integer' }, recurringRemindersEnabled: { type: 'boolean' }, knowledgeRelease: { type: 'object', properties: { signature: { type: 'string' }, revision: { type: 'integer' }, activeCount: { type: 'integer' }, lastUpdatedAt: { type: 'string', format: 'date-time', nullable: true } } }, autoOrchestration: { type: 'object', properties: { enabled: { type: 'boolean' }, webhookConfigured: { type: 'object', properties: { lea: { type: 'boolean' }, grokbot: { type: 'boolean' }, secret: { type: 'boolean' } } }, queue: { type: 'object' } } } } },
         InboundInput: { type: 'object', properties: { channel: { type: 'string' }, customerName: { type: 'string' }, customerEmail: { type: 'string' }, orderNumber: { type: 'string' }, product: { type: 'string' }, subject: { type: 'string' }, externalThreadId: { type: 'string' }, externalMessageId: { type: 'string' }, body: { type: 'string' }, attachments: { type: 'array', items: { type: 'object' } }, receivedAt: { type: 'string', format: 'date-time', description: 'Eingangszeit. Serverseitig validiert: Zukunft (>2 Min.) und unplausible Zeiten werden abgelehnt (eingangszeit_in_zukunft / ungueltige_eingangszeit / eingangszeit_unplausibel). Außerhalb des Produktivbetriebs als "simulated" gekennzeichnet; im Produktivbetrieb nur aus vertrauenswürdiger Integration zulässig.' }, priority: { type: 'string' } } },
         DraftInput: { type: 'object', required: ['ticketId'], properties: { ticketId: { type: 'string' }, draftGroupId: { type: 'string', description: 'Gesetzt = neue Version eines bestehenden Entwurfs' }, customerMessageId: { type: 'string' }, subject: { type: 'string' }, body: { type: 'string' }, recipients: { type: 'array', items: { type: 'string' } }, attachments: { type: 'array', items: { type: 'object' } }, plannedActions: { type: 'array', items: { type: 'object', properties: { type: { type: 'string' }, params: { type: 'object' } } } }, knowledgeRefs: { type: 'array', items: { type: 'object', properties: { knowledgeId: { type: 'string' }, versionNum: { type: 'integer' } } } }, kcRelease: { type: 'object' } } },
