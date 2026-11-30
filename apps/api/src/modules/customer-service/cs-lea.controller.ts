@@ -80,10 +80,10 @@ export class CsLeaController {
   }
 
   @Post('tasks/:id/fail')
-  async failTask(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: { error?: string }) {
+  async failTask(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: { error?: string; permanent?: boolean }) {
     const c = await this.ctx(a);
     this.botAuth.assertScope(c, 'ticket:write');
-    return this.orchestrator.fail(c.orgId, id, c.name, body?.error ?? 'unspecified');
+    return this.orchestrator.fail(c.orgId, id, c.name, body?.error ?? 'unspecified', !!body?.permanent);
   }
 
   @Post('tickets')

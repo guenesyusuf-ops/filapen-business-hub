@@ -81,30 +81,47 @@ export class CsOrchestratorService {
     return task;
   }
 
+  /**
+   * Prüft, ob der Aufrufer den Auftrag aktuell gültig beansprucht (gleicher claimedBy,
+   * Status 'claimed' UND Lease nicht abgelaufen). Verhindert verspätetes ack/fail nach
+   * Lease-Ablauf (der Auftrag ist dann evtl. schon wieder vergeben → Doppelverarbeitung).
+   */
+  private claimGuard(t: { claimedBy: string | null; status: string; leaseExpiresAt: Date | null }, claimedBy: string): string | null {
+    if (t.claimedBy !== claimedBy || t.status !== 'claimed') return 'not_claimed_by_you';
+    if (t.leaseExpiresAt && t.leaseExpiresAt.getTime() < Date.now()) return 'lease_expired';
+    return null;
+  }
+
   /** Auftrag erfolgreich abschließen. */
   async ack(orgId: string, taskId: string, claimedBy: string, result?: any) {
     const t = await this.prisma.csBotTask.findFirst({ where: { id: taskId, orgId } });
     if (!t) return { ok: false, reason: 'not_found' };
-    if (t.claimedBy !== claimedBy || t.status !== 'claimed') return { ok: false, reason: 'not_claimed_by_you' };
+    const bad = this.claimGuard(t, claimedBy);
+    if (bad) return { ok: false, reason: bad };
     await this.prisma.csBotTask.update({ where: { id: taskId }, data: { status: 'done', result: result ?? undefined, leaseExpiresAt: null } });
     await this.audit.log(orgId, { actorType: 'bot', actorName: claimedBy, action: 'task.done', entityType: 'task', entityId: taskId, ticketId: t.ticketId ?? undefined, summary: t.type });
     return { ok: true };
   }
 
-  /** Auftrag fehlgeschlagen: Wiederholen (Backoff) oder nach max. Versuchen Dead-Letter. */
-  async fail(orgId: string, taskId: string, claimedBy: string, error: string) {
+  /**
+   * Auftrag fehlgeschlagen: Wiederholen (Backoff) oder Dead-Letter.
+   * permanent=true → SOFORT Dead-Letter ohne Wiederholung (für dauerhaft blockierte
+   * Ausführungen, z. B. aktion_nicht_freigegeben — keine automatischen Wiederholungen).
+   */
+  async fail(orgId: string, taskId: string, claimedBy: string, error: string, permanent = false) {
     const t = await this.prisma.csBotTask.findFirst({ where: { id: taskId, orgId } });
     if (!t) return { ok: false, reason: 'not_found' };
-    if (t.claimedBy !== claimedBy || t.status !== 'claimed') return { ok: false, reason: 'not_claimed_by_you' };
-    const dead = t.attempts >= t.maxAttempts;
+    const bad = this.claimGuard(t, claimedBy);
+    if (bad) return { ok: false, reason: bad };
+    const dead = permanent || t.attempts >= t.maxAttempts;
     const backoff = new Date(Date.now() + BACKOFF_BASE_MS * Math.pow(2, Math.max(0, t.attempts - 1)));
     await this.prisma.csBotTask.update({
       where: { id: taskId },
       data: dead
-        ? { status: 'dead', lastError: error.slice(0, 500), leaseExpiresAt: null }
+        ? { status: 'dead', lastError: `${permanent ? '[permanent] ' : ''}${error}`.slice(0, 500), leaseExpiresAt: null }
         : { status: 'queued', claimedBy: null, leaseExpiresAt: null, availableAt: backoff, lastError: error.slice(0, 500) },
     });
-    await this.audit.log(orgId, { actorType: 'bot', actorName: claimedBy, action: dead ? 'task.dead' : 'task.retry', entityType: 'task', entityId: taskId, ticketId: t.ticketId ?? undefined, summary: `${t.type}: ${error.slice(0, 120)}` });
+    await this.audit.log(orgId, { actorType: 'bot', actorName: claimedBy, action: dead ? 'task.dead' : 'task.retry', entityType: 'task', entityId: taskId, ticketId: t.ticketId ?? undefined, summary: `${t.type}: ${(permanent ? '[permanent] ' : '') + error.slice(0, 110)}` });
     return { ok: true, dead };
   }
 
@@ -200,6 +217,15 @@ export class CsOrchestratorService {
     await this.prisma.csSettings.update({ where: { orgId }, data }).catch(() => undefined);
   }
 
+  /** Gehört der Auftrag zu einem SIMULIERTEN Ticket? (Sandbox-Schutz: nur simulierte Daten.) */
+  private async isSimulatedTask(orgId: string, taskId?: string): Promise<boolean> {
+    if (!taskId) return false;
+    const task = await this.prisma.csBotTask.findFirst({ where: { id: taskId, orgId }, select: { ticketId: true } });
+    if (!task?.ticketId) return false;
+    const ticket = await this.prisma.csTicket.findFirst({ where: { id: task.ticketId, orgId }, select: { simulated: true } });
+    return ticket?.simulated === true;
+  }
+
   /**
    * AKTIVIERUNG der externen Bot-Routine (Phase 1D, vereinheitlicht).
    *
@@ -212,15 +238,17 @@ export class CsOrchestratorService {
    * oder Arbeitsanweisungen. Der Bot ruft den tatsächlichen Auftrag anschließend
    * authentifiziert über /{rolle}/tasks/claim ab.
    *
-   * Betriebsarten (Punkt 3 — eindeutige Trennung intern/extern):
-   *  - autoOrchestration=true  → ECHTE externe Auslieferung (https, keine Weiterleitung, 8 s Timeout).
-   *  - simulatedAutomation=true (und autoOrchestration=false) → NUR interner Audit-Eintrag,
-   *    KEIN Netzwerkaufruf an die echten Bots (interne simulierte Zusammenarbeit).
+   * Betriebsarten (eindeutige Trennung intern/extern):
+   *  - autoOrchestration=true  → LIVE: echte externe Auslieferung für ALLE Tickets.
+   *  - sandboxAutomation=true   → SANDBOX: ECHTE externe Auslieferung, aber NUR außerhalb
+   *    des Produktivbetriebs UND nur für SIMULIERTE Tickets (geschützter End-to-End-Test
+   *    mit simulierten Kundendaten). Für echte/nicht-simulierte Tickets: übersprungen.
+   *  - simulatedAutomation=true → NUR interner Audit-Eintrag, KEIN Netzwerkaufruf.
    *  - sonst → nichts (deaktiviert).
-   * Not-Aus/Einrichtungsmodus bleiben davon unberührt; die eigentliche Kundenaktion
-   * läuft weiterhin ausschließlich durch die Freigabekontrolle (cs-approval requestExecution).
+   * In JEDEM Fall bleibt die eigentliche Kundenaktion durch die Freigabekontrolle
+   * (cs-approval requestExecution) gesperrt — Not-Aus/Einrichtungsmodus unberührt.
    */
-  async dispatchWebhook(orgId: string, targetRole: string, taskId?: string): Promise<{ dispatched: boolean; reason?: string; statusCode?: number | null; simulated?: boolean; redirectBlocked?: boolean }> {
+  async dispatchWebhook(orgId: string, targetRole: string, taskId?: string): Promise<{ dispatched: boolean; reason?: string; statusCode?: number | null; simulated?: boolean; redirectBlocked?: boolean; sandbox?: boolean }> {
     if (targetRole !== 'grokbot' && targetRole !== 'lea') return { dispatched: false, reason: 'no_external_target' };
     const role = targetRole as 'grokbot' | 'lea';
     const s = await this.prisma.csSettings.findUnique({ where: { orgId } });
@@ -231,15 +259,29 @@ export class CsOrchestratorService {
     const secret = (process.env[secretVar] ?? '').trim();
     const configured = url.length > 0 && secret.length > 0;
 
-    // Simulierte interne Zusammenarbeit: KEINE externe Auslieferung, nur Protokoll.
-    if (s?.simulatedAutomation && !s?.autoOrchestration) {
+    // Betriebsart bestimmen. Reihenfolge: live > sandbox > simuliert > aus.
+    let sandbox = false;
+    if (s?.autoOrchestration) {
+      // LIVE: echte Auslieferung für alle Tickets.
+    } else if (s?.sandboxAutomation) {
+      // SANDBOX: echte Auslieferung NUR außerhalb Produktiv UND nur für simulierte Tickets.
+      sandbox = true;
+      if (s.mode === 'production') return { dispatched: false, reason: 'sandbox_blocked_in_production', sandbox: true };
+      const simulated = await this.isSimulatedTask(orgId, taskId);
+      if (!simulated) {
+        await this.audit.log(orgId, { actorType: 'system', action: 'task.activation_skipped', entityType: 'task', entityId: taskId ?? null, summary: `[sandbox] übersprungen (kein simuliertes Ticket) → ${role}` });
+        return { dispatched: false, reason: 'sandbox_non_simulated_skipped', sandbox: true };
+      }
+    } else if (s?.simulatedAutomation) {
+      // Nur interne Protokollierung, kein Netzwerkaufruf.
       await this.touchLastActivation(orgId, role);
       await this.audit.log(orgId, { actorType: 'system', action: 'task.activation_simulated', entityType: 'task', entityId: taskId ?? null, summary: `Simulierte Aktivierung → ${role}` });
       return { dispatched: false, simulated: true, reason: 'simulated' };
+    } else {
+      return { dispatched: false, reason: 'auto_orchestration_off' };
     }
 
-    if (!s?.autoOrchestration) return { dispatched: false, reason: 'auto_orchestration_off' };
-    if (!configured) return { dispatched: false, reason: 'no_webhook_configured' };
+    if (!configured) return { dispatched: false, reason: 'no_webhook_configured', sandbox: sandbox || undefined };
 
     let parsed: URL;
     try {
@@ -266,8 +308,8 @@ export class CsOrchestratorService {
       const redirected = (res as any).type === 'opaqueredirect' || (res.status >= 300 && res.status < 400);
       if (taskId) await this.prisma.csBotTask.update({ where: { id: taskId }, data: { dispatchedAt: new Date() } }).catch(() => undefined);
       await this.touchLastActivation(orgId, role);
-      await this.audit.log(orgId, { actorType: 'system', action: 'task.dispatched', entityType: 'task', entityId: taskId ?? null, summary: `Aktivierung → ${role} host=${parsed.host} (${res.status})${redirected ? ' Weiterleitung blockiert' : ''}` });
-      return { dispatched: !redirected, statusCode: res.status || null, redirectBlocked: redirected || undefined };
+      await this.audit.log(orgId, { actorType: 'system', action: 'task.dispatched', entityType: 'task', entityId: taskId ?? null, summary: `${sandbox ? '[sandbox] ' : ''}Aktivierung → ${role} host=${parsed.host} (${res.status})${redirected ? ' Weiterleitung blockiert' : ''}` });
+      return { dispatched: !redirected, statusCode: res.status || null, redirectBlocked: redirected || undefined, sandbox: sandbox || undefined };
     } catch (e: any) {
       await this.audit.log(orgId, { actorType: 'system', action: 'task.dispatch_failed', entityType: 'task', entityId: taskId ?? null, summary: `[${role}] ${String(e?.message ?? e).slice(0, 180)}` });
       return { dispatched: false, reason: 'dispatch_error' };

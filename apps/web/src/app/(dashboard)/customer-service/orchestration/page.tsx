@@ -90,18 +90,24 @@ export default function CsOrchestrationPage() {
               <div>
                 <div className="text-[13px] text-[var(--text-secondary)]">Betriebsart der Auftragssteuerung</div>
                 <div className="mt-0.5">
-                  <StatusPill tone={auto?.mode === 'live' ? 'ok' : auto?.mode === 'simulated' ? 'warn' : 'neutral'}>
-                    {auto?.mode === 'live' ? 'Live (echte Auslieferung)' : auto?.mode === 'simulated' ? 'Simuliert (nur intern)' : 'Inaktiv'}
+                  <StatusPill tone={auto?.mode === 'live' ? 'ok' : auto?.mode === 'sandbox' ? 'info' : auto?.mode === 'simulated' ? 'warn' : 'neutral'}>
+                    {auto?.mode === 'live' ? 'Live (echte Auslieferung)' : auto?.mode === 'sandbox' ? 'Sandbox (echte Aktivierung, nur simulierte Tickets)' : auto?.mode === 'simulated' ? 'Simuliert (nur intern)' : 'Inaktiv'}
                   </StatusPill>
                 </div>
               </div>
             </div>
-            <div className="flex items-center gap-6">
+            <div className="flex items-center gap-6 flex-wrap">
               <div className="flex items-center gap-2">
                 <Toggle checked={!!auto?.simulatedAutomation}
                   onChange={(v) => act('sim', () => csApi.updateConfig({ simulatedAutomation: v }), v ? 'Simulierter Automatikmodus aktiviert.' : 'Simulierter Automatikmodus deaktiviert.')}
                   label="Simulierter Automatikmodus" />
-                <span className="text-[13px]">Simulierter Automatikmodus</span>
+                <span className="text-[13px]">Simuliert (nur Protokoll)</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <Toggle checked={!!auto?.sandboxAutomation}
+                  onChange={(v) => act('sandbox', () => csApi.updateConfig({ sandboxAutomation: v }), v ? 'Sandbox aktiviert: echte Aktivierung, nur simulierte Tickets.' : 'Sandbox deaktiviert.')}
+                  label="Sandbox-Modus" />
+                <span className="text-[13px]">Sandbox (echte Aktivierung, simulierte Tickets)</span>
               </div>
               <Button size="sm" variant="secondary" disabled={busy !== null}
                 onClick={() => act('tick', () => csApi.orchestrationTick(), 'Tick ausgeführt (Leases, Erinnerungen, fällige Ausführungen, Tagesbericht).')}>
@@ -110,8 +116,8 @@ export default function CsOrchestrationPage() {
             </div>
           </div>
           <div className="mt-3 text-[12.5px] text-[var(--text-secondary)] leading-relaxed">
-            Echte externe Auslieferung ist <span className="font-semibold text-[var(--text-primary)]">{auto?.enabled ? 'AKTIV' : 'deaktiviert'}</span>.
-            Im simulierten Modus wird die Aktivierung nur protokolliert — kein Netzwerkaufruf an die echten Bots. Not-Aus und Einrichtungsmodus bleiben unberührt; die eigentliche Kundenaktion läuft immer durch die Freigabekontrolle.
+            Echte externe Auslieferung (Live) ist <span className="font-semibold text-[var(--text-primary)]">{auto?.enabled ? 'AKTIV' : 'deaktiviert'}</span>.
+            <span className="block mt-1"><b>Sandbox:</b> ruft die echten Bots per Webhook auf, aber nur außerhalb des Produktivbetriebs und ausschließlich für simulierte Tickets. <b>Simuliert:</b> protokolliert die Aktivierung nur, ohne Netzwerkaufruf. In allen Fällen bleiben Not-Aus und Einrichtungsmodus unberührt — die eigentliche Kundenaktion läuft immer durch die Freigabekontrolle und bleibt gesperrt.</span>
           </div>
         </CardBody>
       </Card>

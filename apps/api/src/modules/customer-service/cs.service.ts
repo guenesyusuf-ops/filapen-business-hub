@@ -44,7 +44,8 @@ export class CsService {
       autoOrchestration: {
         enabled: s.autoOrchestration,
         simulatedAutomation: s.simulatedAutomation,
-        mode: s.autoOrchestration ? 'live' : s.simulatedAutomation ? 'simulated' : 'off',
+        sandboxAutomation: s.sandboxAutomation,
+        mode: s.autoOrchestration ? 'live' : s.sandboxAutomation ? 'sandbox' : s.simulatedAutomation ? 'simulated' : 'off',
         // EINZIGE Konfigurationsquelle: Serverumgebung (gleiche Variablen wie der Verbindungstest).
         webhookConfigured: {
           grokbot: !!((process.env.GROKBOT_WEBHOOK_URL ?? '').trim() && (process.env.GROKBOT_WEBHOOK_SECRET ?? '').trim()),
@@ -88,7 +89,7 @@ export class CsService {
     return updated;
   }
 
-  async updateConfig(ctx: CsAuthContext, data: { waitMinutes?: number; firstReminderHours?: number; reminderIntervalHours?: number; reminderIntervalsEnabled?: boolean; emailSendEnabled?: boolean; autoOrchestration?: boolean; simulatedAutomation?: boolean }) {
+  async updateConfig(ctx: CsAuthContext, data: { waitMinutes?: number; firstReminderHours?: number; reminderIntervalHours?: number; reminderIntervalsEnabled?: boolean; emailSendEnabled?: boolean; autoOrchestration?: boolean; simulatedAutomation?: boolean; sandboxAutomation?: boolean }) {
     await this.ensureSettings(ctx.orgId);
     const updated = await this.prisma.csSettings.update({
       where: { orgId: ctx.orgId },
@@ -100,6 +101,7 @@ export class CsService {
         emailSendEnabled: data.emailSendEnabled,
         autoOrchestration: data.autoOrchestration,
         simulatedAutomation: data.simulatedAutomation,
+        sandboxAutomation: data.sandboxAutomation,
         updatedBy: ctx.userId,
         updatedByName: ctx.name,
       },

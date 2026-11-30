@@ -35,6 +35,8 @@ const WAIT_EXEMPTION_REASONS = new Set([
 // unvollständige Bedingungen werden bei der Freigabe abgelehnt und im Gate als
 // „nicht erfüllt" behandelt (fail-safe → Ausführung blockiert).
 const CONDITION_TYPES = new Set(['staff_answered', 'escalation_completed', 'manual_check', 'ticket_status', 'order_not_shipped']);
+// Verbindliche Obergrenze für Korrekturschleifen je Ticket; danach Eskalation an Kris.
+const MAX_REVISION_CYCLES = 3;
 
 function validateConditions(conds: any[]): void {
   for (const c of conds) {
@@ -111,6 +113,14 @@ export class CsApprovalService {
       data: { orgId: ctx.orgId, ticketId: approval.ticketId, approvalId, conditionKey, confirmedBy: ctx.name ?? ctx.email, confirmedById: ctx.userId, note: note ?? null },
     });
     await this.audit.log(ctx.orgId, { actorType: 'user', actorId: ctx.userId, actorName: ctx.name, action: 'condition.confirmed', entityType: 'approval', entityId: approvalId, ticketId: approval.ticketId, summary: `Pflichtbedingung bestätigt: ${conditionKey}` });
+
+    // Gezielte erneute Ausführungsprüfung anstoßen (Lea), da eine Pflichtbedingung
+    // nun erfüllt ist. Die Ausführung läuft weiter durch die Freigabekontrolle.
+    try {
+      const t = await this.orchestrator.enqueue(ctx.orgId, { type: 'execute_check', targetRole: 'lea', ticketId: approval.ticketId, draftId: approval.draftId, approvalId, dedupKey: `execcheck:${approvalId}`, payload: { approvalId, trigger: 'condition_confirmed' } });
+      await this.orchestrator.dispatchWebhook(ctx.orgId, 'lea', t.id);
+    } catch { /* best-effort */ }
+
     return { id: conf.id, conditionKey, confirmedAt: conf.createdAt };
   }
 
@@ -155,6 +165,16 @@ export class CsApprovalService {
     const draft = await this.prisma.csDraft.findFirst({ where: { id: input.draftId, orgId: bot.orgId } });
     if (!draft) throw new NotFoundException('Entwurf nicht gefunden');
     if (draft.createdByBotId === bot.botId) throw new ForbiddenException('Selbstfreigabe ist nicht erlaubt');
+
+    // Idempotenz gegen Doppel-Entscheidung bei Wiederholung nach Netzwerkfehler:
+    // existiert bereits eine identische Entscheidung für genau diese Entwurfsversion,
+    // wird sie unverändert zurückgegeben (keine zweite Freigabe/Entscheidung).
+    const dupe = await this.prisma.csApproval.findFirst({
+      where: { orgId: bot.orgId, draftId: draft.id, draftVersionNum: draft.versionNum, decision: input.decision, ...(input.decision === 'approved' ? { valid: true, usedAt: null } : {}) },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (dupe) return { id: dupe.id, decision: dupe.decision, draftId: draft.id, checksum: dupe.checksum, valid: dupe.valid, idempotent: true };
+
     if (draft.status !== 'submitted') throw new BadRequestException('Nur der aktuelle eingereichte Entwurf kann geprüft werden');
 
     if (input.decision !== 'approved' && !input.correctionNotes?.trim()) {
@@ -253,8 +273,17 @@ export class CsApprovalService {
         const t = await this.orchestrator.enqueue(bot.orgId, { type: 'decision_ready', targetRole: 'lea', ticketId: draft.ticketId, draftId: draft.id, approvalId: approval.id, dedupKey: `decision:${approval.id}`, payload: { decision: 'approved' } });
         await this.orchestrator.dispatchWebhook(bot.orgId, 'lea', t.id); // Aktivierung nur (keine IDs/Daten im Payload)
       } else if (input.decision === 'revision_required') {
-        const t = await this.orchestrator.enqueue(bot.orgId, { type: 'revise', targetRole: 'lea', ticketId: draft.ticketId, draftId: draft.id, dedupKey: `revise:${draft.id}`, payload: { correctionNotes: input.correctionNotes ?? null } });
-        await this.orchestrator.dispatchWebhook(bot.orgId, 'lea', t.id);
+        // Obergrenze für Korrekturschleifen: ab MAX_REVISION_CYCLES keine weitere Korrektur,
+        // sondern Eskalation an Kris (verhindert Endlos-Korrekturschleifen je Ticket).
+        const revCount = await this.prisma.csApproval.count({ where: { orgId: bot.orgId, ticketId: draft.ticketId, decision: 'revision_required' } });
+        if (revCount >= MAX_REVISION_CYCLES) {
+          await this.prisma.csTicket.update({ where: { id: draft.ticketId }, data: { status: 'waiting_for_kris', assignee: 'kris' } }).catch(() => undefined);
+          await this.orchestrator.enqueue(bot.orgId, { type: 'escalation_notify', targetRole: 'staff', ticketId: draft.ticketId, dedupKey: `escalate:${draft.ticketId}:max_revisions`, payload: { assignee: 'kris', reason: 'max_revision_cycles', cycles: revCount } });
+          await this.audit.log(bot.orgId, { actorType: 'system', action: 'approval.revision_cap_escalated', entityType: 'ticket', entityId: draft.ticketId, ticketId: draft.ticketId, summary: `Korrekturschleifen-Obergrenze (${MAX_REVISION_CYCLES}) erreicht → Eskalation an Kris` });
+        } else {
+          const t = await this.orchestrator.enqueue(bot.orgId, { type: 'revise', targetRole: 'lea', ticketId: draft.ticketId, draftId: draft.id, dedupKey: `revise:${draft.id}`, payload: { correctionNotes: input.correctionNotes ?? null } });
+          await this.orchestrator.dispatchWebhook(bot.orgId, 'lea', t.id);
+        }
       } else if (input.decision === 'escalate_kris' || input.decision === 'escalate_yusuf') {
         await this.orchestrator.enqueue(bot.orgId, { type: 'escalation_notify', targetRole: 'staff', ticketId: draft.ticketId, dedupKey: `escalate:${draft.ticketId}:${input.decision}`, payload: { assignee: input.decision === 'escalate_kris' ? 'kris' : 'yusuf', correctionNotes: input.correctionNotes ?? null } });
       }

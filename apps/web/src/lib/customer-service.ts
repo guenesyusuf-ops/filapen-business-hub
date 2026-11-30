@@ -42,7 +42,7 @@ export const CS_STATUS_LABELS: Record<CsTicketStatus, string> = {
 export interface CsSettings {
   mode: CsMode; killSwitch: boolean; emailSendEnabled: boolean;
   waitMinutes: number; firstReminderHours: number; reminderIntervalHours?: number; reminderIntervalsEnabled: boolean;
-  autoOrchestration?: boolean; simulatedAutomation?: boolean;
+  autoOrchestration?: boolean; simulatedAutomation?: boolean; sandboxAutomation?: boolean;
   updatedByName: string | null; updatedAt: string;
 }
 
@@ -53,7 +53,7 @@ export interface CsSystemStatus {
   emailWaitMinutes: number; firstReminderHours: number; reminderIntervalHours: number; recurringRemindersEnabled: boolean;
   knowledgeRelease: { signature: string; revision: number; activeCount: number; lastUpdatedAt: string | null };
   autoOrchestration: {
-    enabled: boolean; simulatedAutomation: boolean; mode: 'off' | 'simulated' | 'live';
+    enabled: boolean; simulatedAutomation: boolean; sandboxAutomation: boolean; mode: 'off' | 'simulated' | 'sandbox' | 'live';
     webhookConfigured: { grokbot: boolean; lea: boolean };
     lastActivation: { grokbot: string | null; lea: string | null };
     queue: Record<string, number>;
@@ -104,7 +104,7 @@ export const csApi = {
   getSettings: () => call<CsSettings>('/settings'),
   setMode: (mode: CsMode) => call<CsSettings>('/settings/mode', { method: 'POST', body: JSON.stringify({ mode }) }),
   setKillSwitch: (on: boolean) => call<CsSettings>('/settings/kill-switch', { method: 'POST', body: JSON.stringify({ on }) }),
-  updateConfig: (body: Partial<Pick<CsSettings, 'waitMinutes' | 'firstReminderHours' | 'reminderIntervalHours' | 'reminderIntervalsEnabled' | 'emailSendEnabled' | 'autoOrchestration' | 'simulatedAutomation'>>) =>
+  updateConfig: (body: Partial<Pick<CsSettings, 'waitMinutes' | 'firstReminderHours' | 'reminderIntervalHours' | 'reminderIntervalsEnabled' | 'emailSendEnabled' | 'autoOrchestration' | 'simulatedAutomation' | 'sandboxAutomation'>>) =>
     call<CsSettings>('/settings/config', { method: 'POST', body: JSON.stringify(body) }),
   systemStatus: () => call<CsSystemStatus>('/system-status'),
   orchestrationTasks: (filter: { status?: string; targetRole?: string; ticketId?: string } = {}) => call<CsBotTask[]>(`/orchestration/tasks${qs(filter)}`),
