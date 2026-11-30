@@ -219,11 +219,11 @@ export class CsApprovalService {
     // damit die Entscheidung ohne manuelle Chatnachricht weiterläuft.
     try {
       if (input.decision === 'approved') {
-        await this.orchestrator.enqueue(bot.orgId, { type: 'decision_ready', targetRole: 'lea', ticketId: draft.ticketId, draftId: draft.id, approvalId: approval.id, dedupKey: `decision:${approval.id}`, payload: { decision: 'approved' } });
-        await this.orchestrator.dispatchWebhook(bot.orgId, 'lea', approval.id, { kind: 'decision_ready', ticketId: draft.ticketId, draftId: draft.id });
+        const t = await this.orchestrator.enqueue(bot.orgId, { type: 'decision_ready', targetRole: 'lea', ticketId: draft.ticketId, draftId: draft.id, approvalId: approval.id, dedupKey: `decision:${approval.id}`, payload: { decision: 'approved' } });
+        await this.orchestrator.dispatchWebhook(bot.orgId, 'lea', t.id); // Aktivierung nur (keine IDs/Daten im Payload)
       } else if (input.decision === 'revision_required') {
-        await this.orchestrator.enqueue(bot.orgId, { type: 'revise', targetRole: 'lea', ticketId: draft.ticketId, draftId: draft.id, dedupKey: `revise:${draft.id}`, payload: { correctionNotes: input.correctionNotes ?? null } });
-        await this.orchestrator.dispatchWebhook(bot.orgId, 'lea', draft.id, { kind: 'revise', ticketId: draft.ticketId, draftId: draft.id });
+        const t = await this.orchestrator.enqueue(bot.orgId, { type: 'revise', targetRole: 'lea', ticketId: draft.ticketId, draftId: draft.id, dedupKey: `revise:${draft.id}`, payload: { correctionNotes: input.correctionNotes ?? null } });
+        await this.orchestrator.dispatchWebhook(bot.orgId, 'lea', t.id);
       } else if (input.decision === 'escalate_kris' || input.decision === 'escalate_yusuf') {
         await this.orchestrator.enqueue(bot.orgId, { type: 'escalation_notify', targetRole: 'staff', ticketId: draft.ticketId, dedupKey: `escalate:${draft.ticketId}:${input.decision}`, payload: { assignee: input.decision === 'escalate_kris' ? 'kris' : 'yusuf', correctionNotes: input.correctionNotes ?? null } });
       }

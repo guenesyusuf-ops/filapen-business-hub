@@ -1,5 +1,4 @@
 import { Injectable } from '@nestjs/common';
-import { createHmac } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuditService } from './cs-audit.service';
 
@@ -195,25 +194,82 @@ export class CsOrchestratorService {
     }
   }
 
+  /** Zeitstempel der letzten automatischen Aktivierung je Bot (für die Hub-Anzeige). */
+  private async touchLastActivation(orgId: string, targetRole: 'grokbot' | 'lea') {
+    const data = targetRole === 'lea' ? { lastActivationLeaAt: new Date() } : { lastActivationGrokbotAt: new Date() };
+    await this.prisma.csSettings.update({ where: { orgId }, data }).catch(() => undefined);
+  }
+
   /**
-   * Optionale aktive Auslieferung an eine hinterlegte Webhook-Gegenstelle (signiert,
-   * HMAC-SHA256). Standardmäßig AUS (keine URL hinterlegt → kein Netzwerkzugriff).
-   * Nur aktiv bei autoOrchestration + konfigurierter URL + gesetztem Secret.
+   * AKTIVIERUNG der externen Bot-Routine (Phase 1D, vereinheitlicht).
+   *
+   * EINZIGE Konfigurationsquelle ist die Serverumgebung (GROKBOT_WEBHOOK_URL/-SECRET
+   * bzw. LEA_WEBHOOK_URL/-SECRET) — dieselben Variablen wie beim Verbindungstest.
+   * Authentifizierung: Authorization: Bearer <SECRET> (keine HMAC-Signatur mehr).
+   *
+   * Der Webhook dient AUSSCHLIESSLICH zur Aktivierung: Payload {"event":"task_available",
+   * "target": <rolle>, "ts": <ms>} — KEINE Kundendaten, Entwürfe, IDs, Zugangsdaten
+   * oder Arbeitsanweisungen. Der Bot ruft den tatsächlichen Auftrag anschließend
+   * authentifiziert über /{rolle}/tasks/claim ab.
+   *
+   * Betriebsarten (Punkt 3 — eindeutige Trennung intern/extern):
+   *  - autoOrchestration=true  → ECHTE externe Auslieferung (https, keine Weiterleitung, 8 s Timeout).
+   *  - simulatedAutomation=true (und autoOrchestration=false) → NUR interner Audit-Eintrag,
+   *    KEIN Netzwerkaufruf an die echten Bots (interne simulierte Zusammenarbeit).
+   *  - sonst → nichts (deaktiviert).
+   * Not-Aus/Einrichtungsmodus bleiben davon unberührt; die eigentliche Kundenaktion
+   * läuft weiterhin ausschließlich durch die Freigabekontrolle (cs-approval requestExecution).
    */
-  async dispatchWebhook(orgId: string, targetRole: string, taskId: string, body: any): Promise<{ dispatched: boolean; reason?: string; statusCode?: number }> {
+  async dispatchWebhook(orgId: string, targetRole: string, taskId?: string): Promise<{ dispatched: boolean; reason?: string; statusCode?: number | null; simulated?: boolean; redirectBlocked?: boolean }> {
+    if (targetRole !== 'grokbot' && targetRole !== 'lea') return { dispatched: false, reason: 'no_external_target' };
+    const role = targetRole as 'grokbot' | 'lea';
     const s = await this.prisma.csSettings.findUnique({ where: { orgId } });
+
+    const urlVar = role === 'lea' ? 'LEA_WEBHOOK_URL' : 'GROKBOT_WEBHOOK_URL';
+    const secretVar = role === 'lea' ? 'LEA_WEBHOOK_SECRET' : 'GROKBOT_WEBHOOK_SECRET';
+    const url = (process.env[urlVar] ?? '').trim();
+    const secret = (process.env[secretVar] ?? '').trim();
+    const configured = url.length > 0 && secret.length > 0;
+
+    // Simulierte interne Zusammenarbeit: KEINE externe Auslieferung, nur Protokoll.
+    if (s?.simulatedAutomation && !s?.autoOrchestration) {
+      await this.touchLastActivation(orgId, role);
+      await this.audit.log(orgId, { actorType: 'system', action: 'task.activation_simulated', entityType: 'task', entityId: taskId ?? null, summary: `Simulierte Aktivierung → ${role}` });
+      return { dispatched: false, simulated: true, reason: 'simulated' };
+    }
+
     if (!s?.autoOrchestration) return { dispatched: false, reason: 'auto_orchestration_off' };
-    const url = targetRole === 'grokbot' ? s.webhookGrokbotUrl : targetRole === 'lea' ? s.webhookLeaUrl : null;
-    if (!url || !s.webhookSecretHash) return { dispatched: false, reason: 'no_webhook_configured' };
+    if (!configured) return { dispatched: false, reason: 'no_webhook_configured' };
+
+    let parsed: URL;
     try {
-      const payload = JSON.stringify({ orgId, taskId, targetRole, body, ts: Date.now() });
-      const sig = createHmac('sha256', s.webhookSecretHash).update(payload).digest('hex');
-      const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-cs-signature': sig }, body: payload, signal: AbortSignal.timeout(8000) });
-      await this.prisma.csBotTask.update({ where: { id: taskId }, data: { dispatchedAt: new Date() } }).catch(() => undefined);
-      await this.audit.log(orgId, { actorType: 'system', action: 'task.dispatched', entityType: 'task', entityId: taskId, summary: `Webhook → ${targetRole} (${res.status})` });
-      return { dispatched: true, statusCode: res.status };
+      parsed = new URL(url);
+    } catch {
+      await this.audit.log(orgId, { actorType: 'system', action: 'task.dispatch_failed', entityType: 'task', entityId: taskId ?? null, summary: `[${role}] URL ungültig` });
+      return { dispatched: false, reason: 'url_invalid' };
+    }
+    if (parsed.protocol !== 'https:') {
+      await this.audit.log(orgId, { actorType: 'system', action: 'task.dispatch_failed', entityType: 'task', entityId: taskId ?? null, summary: `[${role}] kein https` });
+      return { dispatched: false, reason: 'url_not_https' };
+    }
+
+    try {
+      // Reine Aktivierung — keine Nutzlast über die Aktivierung hinaus.
+      const payload = JSON.stringify({ event: 'task_available', target: role, ts: Date.now() });
+      const res = await fetch(parsed.toString(), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${secret}` },
+        body: payload,
+        redirect: 'manual', // keine Weiterleitung an andere Hosts
+        signal: AbortSignal.timeout(8000),
+      });
+      const redirected = (res as any).type === 'opaqueredirect' || (res.status >= 300 && res.status < 400);
+      if (taskId) await this.prisma.csBotTask.update({ where: { id: taskId }, data: { dispatchedAt: new Date() } }).catch(() => undefined);
+      await this.touchLastActivation(orgId, role);
+      await this.audit.log(orgId, { actorType: 'system', action: 'task.dispatched', entityType: 'task', entityId: taskId ?? null, summary: `Aktivierung → ${role} host=${parsed.host} (${res.status})${redirected ? ' Weiterleitung blockiert' : ''}` });
+      return { dispatched: !redirected, statusCode: res.status || null, redirectBlocked: redirected || undefined };
     } catch (e: any) {
-      await this.audit.log(orgId, { actorType: 'system', action: 'task.dispatch_failed', entityType: 'task', entityId: taskId, summary: String(e?.message ?? e).slice(0, 200) });
+      await this.audit.log(orgId, { actorType: 'system', action: 'task.dispatch_failed', entityType: 'task', entityId: taskId ?? null, summary: `[${role}] ${String(e?.message ?? e).slice(0, 180)}` });
       return { dispatched: false, reason: 'dispatch_error' };
     }
   }

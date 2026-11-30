@@ -2,10 +2,11 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuditService } from './cs-audit.service';
 import { CsAuthContext, CsBotContext } from './cs-auth';
+import { CsOrchestratorService } from './cs-orchestrator.service';
 
 @Injectable()
 export class CsStaffService {
-  constructor(private readonly prisma: PrismaService, private readonly audit: CsAuditService) {}
+  constructor(private readonly prisma: PrismaService, private readonly audit: CsAuditService, private readonly orchestrator: CsOrchestratorService) {}
 
   /** Lea bereitet eine Mitarbeiteranfrage (Eskalation) vor. Erste Wiedervorlage nach firstReminderHours. */
   async create(bot: CsBotContext, input: { ticketId: string; assignee: string; reason?: string; summary?: string; customerHistory?: string; question?: string; urgency?: string }) {
@@ -62,6 +63,14 @@ export class CsStaffService {
       return u;
     });
     await this.audit.log(ctx.orgId, { actorType: 'user', actorId: ctx.userId, actorName: ctx.name, action: 'staff_request.answered', entityType: 'staff_request', entityId: id, ticketId: req.ticketId });
+
+    // AUTOMATISCHE AUFTRAGSSTEUERUNG: Mitarbeiterentscheidung liegt vor → Lea aktivieren,
+    // damit sie den Entwurf mit der neuen Information fortführt (best-effort; Aktivierung nur).
+    try {
+      const t = await this.orchestrator.enqueue(ctx.orgId, { type: 'staff_answered', targetRole: 'lea', ticketId: req.ticketId, dedupKey: `staffanswer:${id}`, payload: { staffRequestId: id } });
+      await this.orchestrator.dispatchWebhook(ctx.orgId, 'lea', t.id);
+    } catch { /* Orchestrierung best-effort */ }
+
     return updated;
   }
 

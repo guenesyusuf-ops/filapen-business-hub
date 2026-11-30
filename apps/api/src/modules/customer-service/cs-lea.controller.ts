@@ -137,8 +137,8 @@ export class CsLeaController {
     this.botAuth.assertScope(c, 'review:request');
     const res = await this.tickets.setStatus(c.orgId, body.ticketId, 'waiting_for_review', { name: c.name, type: 'bot' });
     // Prüfauftrag für Grokbot einreihen (automatische Zusammenarbeit) + optional ausliefern.
-    await this.orchestrator.enqueue(c.orgId, { type: 'review_request', targetRole: 'grokbot', ticketId: body.ticketId, draftId: body.draftId, dedupKey: `review:${body.ticketId}`, payload: { ticketId: body.ticketId, draftId: body.draftId ?? null } });
-    await this.orchestrator.dispatchWebhook(c.orgId, 'grokbot', body.ticketId, { kind: 'review_request', ticketId: body.ticketId });
+    const t = await this.orchestrator.enqueue(c.orgId, { type: 'review_request', targetRole: 'grokbot', ticketId: body.ticketId, draftId: body.draftId, dedupKey: `review:${body.ticketId}`, payload: { ticketId: body.ticketId, draftId: body.draftId ?? null } });
+    await this.orchestrator.dispatchWebhook(c.orgId, 'grokbot', t.id); // Aktivierung nur
     return res;
   }
 

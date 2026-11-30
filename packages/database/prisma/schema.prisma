@@ -5810,6 +5810,10 @@ model CsSettings {
   reminderIntervalsEnabled Boolean  @default(false) @map("reminder_intervals_enabled")
   reminderIntervalHours    Int      @default(48) @map("reminder_interval_hours")
   autoOrchestration        Boolean  @default(false) @map("auto_orchestration")
+  simulatedAutomation      Boolean  @default(false) @map("simulated_automation")
+  lastActivationGrokbotAt  DateTime? @map("last_activation_grokbot_at") @db.Timestamptz
+  lastActivationLeaAt      DateTime? @map("last_activation_lea_at") @db.Timestamptz
+  // Veraltet (Phase 1D): nicht mehr Konfigurationsquelle — Webhooks kommen aus der Serverumgebung.
   webhookLeaUrl            String?  @map("webhook_lea_url") @db.VarChar(500)
   webhookGrokbotUrl        String?  @map("webhook_grokbot_url") @db.VarChar(500)
   webhookSecretHash        String?  @map("webhook_secret_hash") @db.VarChar(128)

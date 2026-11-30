@@ -43,7 +43,14 @@ export class CsService {
       knowledgeRelease: { signature: release.signature, revision: counter ? Number(counter.revision) : 0, activeCount: release.entryCount, lastUpdatedAt: release.lastUpdatedAt },
       autoOrchestration: {
         enabled: s.autoOrchestration,
-        webhookConfigured: { lea: !!s.webhookLeaUrl, grokbot: !!s.webhookGrokbotUrl, secret: !!s.webhookSecretHash },
+        simulatedAutomation: s.simulatedAutomation,
+        mode: s.autoOrchestration ? 'live' : s.simulatedAutomation ? 'simulated' : 'off',
+        // EINZIGE Konfigurationsquelle: Serverumgebung (gleiche Variablen wie der Verbindungstest).
+        webhookConfigured: {
+          grokbot: !!((process.env.GROKBOT_WEBHOOK_URL ?? '').trim() && (process.env.GROKBOT_WEBHOOK_SECRET ?? '').trim()),
+          lea: !!((process.env.LEA_WEBHOOK_URL ?? '').trim() && (process.env.LEA_WEBHOOK_SECRET ?? '').trim()),
+        },
+        lastActivation: { grokbot: s.lastActivationGrokbotAt, lea: s.lastActivationLeaAt },
         queue,
       },
     };
@@ -81,7 +88,7 @@ export class CsService {
     return updated;
   }
 
-  async updateConfig(ctx: CsAuthContext, data: { waitMinutes?: number; firstReminderHours?: number; reminderIntervalHours?: number; reminderIntervalsEnabled?: boolean; emailSendEnabled?: boolean; autoOrchestration?: boolean }) {
+  async updateConfig(ctx: CsAuthContext, data: { waitMinutes?: number; firstReminderHours?: number; reminderIntervalHours?: number; reminderIntervalsEnabled?: boolean; emailSendEnabled?: boolean; autoOrchestration?: boolean; simulatedAutomation?: boolean }) {
     await this.ensureSettings(ctx.orgId);
     const updated = await this.prisma.csSettings.update({
       where: { orgId: ctx.orgId },
@@ -92,6 +99,7 @@ export class CsService {
         reminderIntervalsEnabled: data.reminderIntervalsEnabled,
         emailSendEnabled: data.emailSendEnabled,
         autoOrchestration: data.autoOrchestration,
+        simulatedAutomation: data.simulatedAutomation,
         updatedBy: ctx.userId,
         updatedByName: ctx.name,
       },

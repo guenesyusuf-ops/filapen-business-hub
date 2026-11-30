@@ -9,6 +9,7 @@ import { CsBotCredService } from './cs-botcred.service';
 import { CsAuditService } from './cs-audit.service';
 import { CsApprovalService } from './cs-approval.service';
 import { CsOrchestratorService } from './cs-orchestrator.service';
+import { CsSchedulerService } from './cs-scheduler.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { buildCsOpenApi } from './cs-openapi';
 
@@ -28,6 +29,7 @@ export class CustomerServiceController {
     private readonly audit: CsAuditService,
     private readonly approvals: CsApprovalService,
     private readonly orchestrator: CsOrchestratorService,
+    private readonly scheduler: CsSchedulerService,
     private readonly prisma: PrismaService,
   ) {}
 
@@ -158,10 +160,8 @@ export class CustomerServiceController {
   async orchestrationTick(@Headers('authorization') a: string) {
     const ctx = extractAuthContext(a, this.auth);
     assertOwnerOrAdmin(ctx.role);
-    const reclaimed = await this.orchestrator.reclaimExpired(ctx.orgId);
-    await this.staff.listFollowups(ctx.orgId, {}); // löst rollOverdue (wiederkehrende 48h-Erinnerungen) aus
-    const report = await this.reports.ensureDailyDue(ctx.orgId);
-    return { ok: true, reclaimed, dailyReport: report };
+    const r = await this.scheduler.runTick(ctx.orgId);
+    return { ok: true, ...r };
   }
 
   /**
