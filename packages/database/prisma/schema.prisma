@@ -5998,6 +5998,7 @@ model CsExecution {
   actionType     String    @map("action_type") @db.VarChar(60)
   status         String    @default("pending") @db.VarChar(20)
   simulated      Boolean   @default(true)
+  concernKey     String?   @map("concern_key") @db.VarChar(400)
   detail         Json?     @db.JsonB
   createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz
   completedAt    DateTime? @map("completed_at") @db.Timestamptz

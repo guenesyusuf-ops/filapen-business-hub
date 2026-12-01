@@ -21,22 +21,43 @@ export class CsService {
    */
   async systemStatus(orgId: string) {
     const s = await this.ensureSettings(orgId);
-    const [integrations, release, queue, counter] = await Promise.all([
+    const graphConfigured = !!(process.env.MS_GRAPH_TENANT_ID && process.env.MS_GRAPH_CLIENT_ID && process.env.MS_GRAPH_CLIENT_SECRET);
+    const [csIntegrations, emailAccts, shopify, release, queue, counter] = await Promise.all([
       this.prisma.csIntegration.findMany({ where: { orgId }, select: { key: true, status: true }, orderBy: { key: 'asc' } }),
+      this.prisma.csEmailAccount.findMany({ where: { orgId }, select: { inboundEnabled: true } }),
+      this.prisma.integration.findFirst({ where: { orgId, type: 'shopify' as any }, select: { status: true, scopes: true } }),
       computeKcReleaseSignature(this.prisma, orgId),
       this.orchestrator.stats(orgId),
       this.prisma.kcReleaseCounter.findUnique({ where: { orgId }, select: { revision: true } }),
     ]);
+    // TECHNISCHE Verbindung (echt) vs. PRODUKTIVE Freischaltung getrennt ausweisen.
+    const prod = s.mode === 'production' && !s.killSwitch;
+    const emailConnected = graphConfigured && emailAccts.length > 0;
+    const shopifyConnected = shopify?.status === 'connected';
+    const shopifyWriteGranted = shopifyConnected && ((shopify?.scopes as string[]) ?? []).includes('write_orders');
+    const emailActivated = prod && s.emailSendEnabled && emailConnected; // produktiver Versand wirksam
+    const shopifyActivated = prod && shopifyWriteGranted; // produktive Schreibaktion (Adresse) wirksam
+    const integrations = csIntegrations.map((i) => {
+      if (i.key === 'email') return { key: 'email', status: emailConnected ? 'connected' : 'not_connected', connected: emailConnected, activated: emailActivated };
+      if (i.key === 'shopify') return { key: 'shopify', status: shopifyConnected ? 'connected' : 'not_connected', connected: shopifyConnected, activated: shopifyActivated };
+      const conn = i.status === 'connected';
+      return { key: i.key, status: i.status, connected: conn, activated: i.key === 'knowledge-center' ? conn : false };
+    });
     return {
       serverTimeUtc: new Date().toISOString(),
       mode: s.mode,
       notAus: s.killSwitch,
-      // „Echter E-Mail-Versand" nur dann, wenn Produktivbetrieb UND freigeschaltet.
-      realEmailSendEnabled: s.mode === 'production' && s.emailSendEnabled && !s.killSwitch,
+      // „Echter E-Mail-Versand" nur dann, wenn Produktivbetrieb UND freigeschaltet UND technisch verbunden.
+      realEmailSendEnabled: emailActivated,
+      // Technische Verbindung (Microsoft Graph + Postfach vorhanden) — unabhängig von der Freischaltung.
+      emailConnected,
+      // Produktive Freischaltung des Versands (Flag) — NICHT die technische Verbindung.
       emailSendConfigured: s.emailSendEnabled,
-      simulationActive: s.mode !== 'production' || s.killSwitch,
-      integrations: integrations.map((i) => ({ key: i.key, status: i.status })),
-      productiveIntegrationsConnected: integrations.filter((i) => i.key !== 'knowledge-center' && i.status === 'connected').map((i) => i.key),
+      emailSendActivated: emailActivated,
+      simulationActive: !prod,
+      integrations, // status = TECHNISCHE Verbindung; zusätzlich je Eintrag connected + activated (produktiv)
+      integrationsConnected: integrations.filter((i) => i.key !== 'knowledge-center' && i.connected).map((i) => i.key),
+      productiveIntegrationsConnected: integrations.filter((i) => i.key !== 'knowledge-center' && i.activated).map((i) => i.key),
       emailWaitMinutes: s.waitMinutes,
       firstReminderHours: s.firstReminderHours,
       reminderIntervalHours: s.reminderIntervalHours,

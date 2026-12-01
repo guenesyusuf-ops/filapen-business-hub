@@ -423,14 +423,20 @@ export class CsApprovalService {
     // zwischenzeitlich bereits beantwortet wurde. Wenn ein Schwester-Ticket bereits eine
     // Kundenantwort versendet hat → BLOCK (nur eine Antwort). Ausnahme: Grokbot hat ein
     // ABWEICHENDES Anliegen bestätigt (requiredConditions {type:'distinct_concern'}) → zugelassen.
-    // Gilt nur für Kundenantworten (send_email) und nur bei vorhandener Bestellnummer+E-Mail.
-    if (input.actionType === 'send_email' && ticket!.customerEmail && ticket!.orderNumber) {
-      const siblings = await this.prisma.csTicket.findMany({ where: { orgId: bot.orgId, id: { not: ticket!.id }, customerEmail: { equals: ticket!.customerEmail, mode: 'insensitive' }, orderNumber: ticket!.orderNumber }, select: { id: true } });
+    // Gilt für Kundenantworten (send_email) bei vorhandener Kunden-E-Mail — AUCH OHNE Bestellnummer.
+    // Gruppierung: gleicher Kunde UND gleiche Bestellnummer (inkl. „keine Bestellnummer" als eigener
+    // Fall, null == null). Grokbots Bestätigung eines ABWEICHENDEN Anliegens (distinct_concern) hebt
+    // den Schutz auf. Der Schlüssel dient zugleich der race-sicheren Sperre unten.
+    const distinctConcern = conds.some((c: any) => c?.type === 'distinct_concern');
+    const concernKey = input.actionType === 'send_email' && ticket!.customerEmail && !distinctConcern
+      ? `${ticket!.customerEmail.toLowerCase()}::${ticket!.orderNumber ?? ''}`
+      : null;
+    if (concernKey) {
+      const siblings = await this.prisma.csTicket.findMany({ where: { orgId: bot.orgId, id: { not: ticket!.id }, customerEmail: { equals: ticket!.customerEmail!, mode: 'insensitive' }, orderNumber: ticket!.orderNumber ?? null }, select: { id: true } });
       if (siblings.length) {
-        const answered = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, ticketId: { in: siblings.map((s) => s.id) }, actionType: 'send_email', status: 'succeeded' }, select: { id: true } });
-        const distinctConcern = conds.some((c: any) => c?.type === 'distinct_concern');
-        checks.noDuplicateAnswer = !answered || distinctConcern;
-        if (answered && !distinctConcern) return block('anliegen_ggf_bereits_beantwortet', checks);
+        const answered = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, ticketId: { in: siblings.map((s) => s.id) }, actionType: 'send_email', status: { in: ['sending', 'succeeded'] } }, select: { id: true } });
+        checks.noDuplicateAnswer = !answered;
+        if (answered) return block('anliegen_ggf_bereits_beantwortet', checks);
       }
     }
 
@@ -511,6 +517,21 @@ export class CsApprovalService {
     if (realPlan) {
       try {
         if (realPlan.kind === 'email') {
+          // RACE-SICHERER Doppelantwort-Schutz: VOR dem Versand das Anliegen atomar beanspruchen.
+          // Der partielle Unique-Index uq_cs_answer_once (status in sending/succeeded, nicht simuliert)
+          // lässt nur EINE reale Antwort je concernKey zu — zwei gleichzeitig freigegebene Tickets
+          // zum selben Anliegen können NICHT doppelt versenden (der zweite scheitert hier → Block).
+          if (concernKey) {
+            // Verwaiste „sending" aus abgebrochenen Läufen (>5 Min) freigeben, dann beanspruchen.
+            await this.prisma.csExecution.updateMany({ where: { orgId: bot.orgId, concernKey, status: 'sending', createdAt: { lt: new Date(Date.now() - 5 * 60000) } }, data: { status: 'failed' } }).catch(() => undefined);
+            try {
+              await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'sending', simulated: false, concernKey } });
+            } catch {
+              await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'blocked', simulated: true, detail: { reason: 'anliegen_ggf_bereits_beantwortet', race: true, checks }, completedAt: new Date() } }).catch(() => undefined);
+              await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.blocked', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: 'anliegen_ggf_bereits_beantwortet (parallel)' });
+              return { allowed: false, reason: 'anliegen_ggf_bereits_beantwortet', race: true, executionId: execId, checks };
+            }
+          }
           const r = await this.outlook.sendReply(bot.orgId, realPlan.mailbox, realPlan.graphMessageId, draft!.body ?? '');
           if (!r.sent) throw new Error(r.error || 'email_send_failed');
           actionResult = { sent: true, mailbox: realPlan.mailbox };

@@ -48,8 +48,8 @@ export interface CsSettings {
 
 export interface CsSystemStatus {
   serverTimeUtc: string; mode: CsMode; notAus: boolean;
-  realEmailSendEnabled: boolean; emailSendConfigured: boolean; simulationActive: boolean;
-  integrations: Array<{ key: string; status: string }>; productiveIntegrationsConnected: string[];
+  realEmailSendEnabled: boolean; emailSendConfigured: boolean; emailSendActivated?: boolean; emailConnected?: boolean; simulationActive: boolean;
+  integrations: Array<{ key: string; status: string; connected?: boolean; activated?: boolean }>; productiveIntegrationsConnected: string[]; integrationsConnected?: string[];
   emailWaitMinutes: number; firstReminderHours: number; reminderIntervalHours: number; recurringRemindersEnabled: boolean;
   knowledgeRelease: { signature: string; revision: number; activeCount: number; lastUpdatedAt: string | null };
   autoOrchestration: {
