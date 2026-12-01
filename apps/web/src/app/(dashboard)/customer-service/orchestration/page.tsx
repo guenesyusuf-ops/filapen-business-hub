@@ -1,9 +1,9 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { Workflow, RefreshCw, Plug, PlayCircle } from 'lucide-react';
+import { Workflow, RefreshCw, Plug, PlayCircle, Mail } from 'lucide-react';
 import { PageHeader, Card, CardBody, KpiTile, StatusPill, Toggle, Button, EmptyState } from '@/components/ds';
-import { csApi, CsSystemStatus, CsBotTask, CsOrchStats } from '@/lib/customer-service';
+import { csApi, CsSystemStatus, CsBotTask, CsOrchStats, CsEmailAccountStatus, CsEmailTestResult } from '@/lib/customer-service';
 
 const dt = (d: string | null | undefined) => (d ? new Date(d).toLocaleString('de-DE') : '—');
 
@@ -23,6 +23,8 @@ export default function CsOrchestrationPage() {
   const [stats, setStats] = useState<CsOrchStats>({});
   const [tasks, setTasks] = useState<CsBotTask[]>([]);
   const [conditions, setConditions] = useState<Array<{ approvalId: string; ticketId: string; createdAt: string; conditions: any[] }>>([]);
+  const [email, setEmail] = useState<CsEmailAccountStatus | null>(null);
+  const [emailTest, setEmailTest] = useState<CsEmailTestResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -32,10 +34,11 @@ export default function CsOrchestrationPage() {
     setLoading(true);
     try {
       setError(null);
-      const [st, sc, tk, cd] = await Promise.all([
+      const [st, sc, tk, cd, em] = await Promise.all([
         csApi.systemStatus(), csApi.orchestrationStats(), csApi.orchestrationTasks({}), csApi.orchestrationConditions(),
+        csApi.emailAccountStatus().catch(() => null),
       ]);
-      setStatus(st); setStats(sc); setTasks(tk); setConditions(cd);
+      setStatus(st); setStats(sc); setTasks(tk); setConditions(cd); setEmail(em);
     } catch (e: any) { setError(e.message ?? 'Fehler'); } finally { setLoading(false); }
   }, []);
   useEffect(() => { load(); }, [load]);
@@ -127,6 +130,41 @@ export default function CsOrchestrationPage() {
         {webhookCard('grokbot', 'Grokbot')}
         {webhookCard('lea', 'Lea')}
       </div>
+
+      {/* Outlook-Postfächer (Microsoft Graph) */}
+      <Card>
+        <CardBody>
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-2 font-semibold text-[15px]"><Mail className="w-4 h-4" />Outlook-Postfächer (Lea)</div>
+            <div className="flex items-center gap-2">
+              <StatusPill tone={email?.appConfigured ? 'ok' : 'crit'}>{email?.appConfigured ? 'Microsoft-Graph-App konfiguriert' : 'App nicht konfiguriert'}</StatusPill>
+              <Button size="sm" variant="secondary" disabled={busy !== null || !email?.appConfigured || !(email?.accounts?.length)}
+                onClick={() => act('email-test', async () => { const r = await csApi.emailAccountTest(); setEmailTest(r); }, 'Verbindungstest Postfächer abgeschlossen.')}>
+                {busy === 'email-test' ? 'Teste…' : 'Verbindung testen'}
+              </Button>
+            </div>
+          </div>
+          <div className="mt-1 text-[12.5px] text-[var(--text-secondary)]">Nur-Lese-Test (GET /users/&#123;mailbox&#125;). Es werden keine E-Mails abgerufen oder versendet. Zugangsdaten nur aus der Serverumgebung.</div>
+          <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-2">
+            {(email?.accounts ?? []).map((a) => {
+              const res = emailTest?.results?.find((r) => r.mailbox === a.mailbox);
+              return (
+                <div key={a.mailbox} className="rounded-lg border border-[var(--border)] px-3 py-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[13px]">{a.mailbox}</span>
+                    <StatusPill tone={a.purpose === 'marketing' ? 'warn' : 'info'}>{a.purpose === 'marketing' ? 'Marketing' : 'Kundenservice'}</StatusPill>
+                  </div>
+                  <div className="mt-1 flex items-center gap-2 text-[12.5px] text-[var(--text-secondary)]">
+                    <StatusPill tone={a.inboundEnabled ? 'ok' : 'neutral'}>{a.inboundEnabled ? 'Abruf aktiv' : 'Abruf aus'}</StatusPill>
+                    {res && <StatusPill tone={res.ok ? 'ok' : 'crit'}>{res.ok ? `Verbindung OK${res.displayName ? ' · ' + res.displayName : ''}` : `Fehler: ${res.reason ?? res.error ?? 'unbekannt'}`}</StatusPill>}
+                  </div>
+                </div>
+              );
+            })}
+            {!(email?.accounts?.length) && <div className="text-[13px] text-[var(--text-secondary)]">Noch kein Postfach konfiguriert.</div>}
+          </div>
+        </CardBody>
+      </Card>
 
       {/* Warteschlangen-Kennzahlen */}
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
