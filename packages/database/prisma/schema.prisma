@@ -5834,6 +5834,7 @@ model CsEmailAccount {
   mailbox               String    @db.VarChar(320)
   purpose               String    @default("service") @db.VarChar(20)
   inboundEnabled        Boolean   @default(false) @map("inbound_enabled")
+  ingestAllowlist       String[]  @default([]) @map("ingest_allowlist")
   lastSyncedAt          DateTime? @map("last_synced_at") @db.Timestamptz
   lastMessageReceivedAt DateTime? @map("last_message_received_at") @db.Timestamptz
   lastSyncError         String?   @map("last_sync_error") @db.VarChar(500)

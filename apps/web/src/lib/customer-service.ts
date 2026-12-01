@@ -100,7 +100,7 @@ export interface CsIntegrationTestResult { key: string; ok?: boolean; connected?
 export interface CsAuditEntry { id: string; actorType: string; actorName: string | null; action: string; entityType: string | null; entityId: string | null; ticketId: string | null; summary: string | null; metadata: any; createdAt: string; }
 export interface CsBotCredential { id: string; name: string; botRole: string; tokenPrefix: string; scopes: string[]; active: boolean; status: 'active' | 'revoked' | 'expired'; expiresAt: string | null; lastUsedAt: string | null; requestCount: number; lastError: string | null; lastErrorAt: string | null; revokedAt: string | null; createdByName: string | null; createdAt: string; }
 
-export interface CsEmailAccount { mailbox: string; purpose: 'service' | 'marketing'; inboundEnabled: boolean; lastSyncedAt: string | null; lastMessageReceivedAt: string | null; lastSyncError: string | null; }
+export interface CsEmailAccount { mailbox: string; purpose: 'service' | 'marketing'; inboundEnabled: boolean; ingestAllowlist?: string[]; lastSyncedAt: string | null; lastMessageReceivedAt: string | null; lastSyncError: string | null; }
 export interface CsEmailAccountStatus { provider: string; appConfigured: boolean; accounts: CsEmailAccount[]; }
 export interface CsEmailTestResult { ok: boolean; reason?: string | null; results: Array<{ mailbox: string; ok: boolean; folderId?: string | null; reason?: string | null; error?: string | null }>; }
 
@@ -118,10 +118,10 @@ export const csApi = {
   orchestrationTick: () => call<{ ok: boolean; reclaimed: any; dueExecutions: any; dailyReport: any }>('/orchestration/tick', { method: 'POST' }),
   webhookConnectionTest: (target: 'grokbot' | 'lea') => call<any>('/webhook-connection-test', { method: 'POST', body: JSON.stringify({ target }) }),
   emailAccountStatus: () => call<CsEmailAccountStatus>('/email-account'),
-  emailAccountConfigure: (body: { mailbox: string; purpose?: 'service' | 'marketing'; inboundEnabled?: boolean }) => call<CsEmailAccountStatus>('/email-account', { method: 'POST', body: JSON.stringify(body) }),
+  emailAccountConfigure: (body: { mailbox: string; purpose?: 'service' | 'marketing'; inboundEnabled?: boolean; ingestAllowlist?: string[] }) => call<CsEmailAccountStatus>('/email-account', { method: 'POST', body: JSON.stringify(body) }),
   emailAccountTest: (mailbox?: string) => call<CsEmailTestResult>('/email-account/test', { method: 'POST', body: JSON.stringify(mailbox ? { mailbox } : {}) }),
   listIntegrations: () => call<CsIntegration[]>('/integrations'),
-  integrationTest: (key: string) => call<CsIntegrationTestResult>(`/integrations/${key}/test`, { method: 'POST' }),
+  integrationTest: (key: string, mailbox?: string) => call<CsIntegrationTestResult>(`/integrations/${key}/test`, { method: 'POST', body: JSON.stringify(mailbox ? { mailbox } : {}) }),
   listTickets: (filter: { status?: string; assignee?: string; q?: string } = {}) => call<CsTicket[]>(`/tickets${qs(filter)}`),
   getTicket: (id: string) => call<CsTicketDetail>(`/tickets/${id}`),
   listStaffRequests: (filter: { assignee?: string; status?: string } = {}) => call<CsStaffRequest[]>(`/staff-requests${qs(filter)}`),

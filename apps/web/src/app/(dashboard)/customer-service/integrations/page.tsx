@@ -12,7 +12,6 @@ const META: Record<string, { label: string; icon: any; desc: string }> = {
   tiktok: { label: 'TikTok Shop', icon: Music2, desc: 'Bestellungen & Kommunikation TikTok' },
   'knowledge-center': { label: 'Knowledge Center', icon: BookOpen, desc: 'Freigegebenes Unternehmenswissen (Bot-API)' },
 };
-// connected → grün, error → rot, sonst grau. Status nie nur über Farbe (Punkt + Text).
 const STATUS: Record<string, { tone: 'ok' | 'warn' | 'crit' | 'neutral'; label: string }> = {
   connected: { tone: 'ok', label: 'Verbunden' },
   not_connected: { tone: 'neutral', label: 'Nicht verbunden' },
@@ -27,6 +26,9 @@ export default function CsIntegrationsPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [results, setResults] = useState<Record<string, CsIntegrationTestResult>>({});
+  const [allowDraft, setAllowDraft] = useState<Record<string, string>>({});
+  const [negMailbox, setNegMailbox] = useState('');
+  const [negResult, setNegResult] = useState<CsIntegrationTestResult | null>(null);
 
   const load = useCallback(async () => {
     try { setError(null); setItems(await csApi.listIntegrations()); }
@@ -35,15 +37,11 @@ export default function CsIntegrationsPage() {
   }, []);
   useEffect(() => { load(); }, [load]);
 
-  const test = async (key: string) => {
+  const run = async (key: string, fn: () => Promise<any>) => {
     setBusy(key);
-    try {
-      const r = await csApi.integrationTest(key);
-      setResults((prev) => ({ ...prev, [key]: r }));
-      await load();
-    } catch (e: any) {
-      setResults((prev) => ({ ...prev, [key]: { key, ok: false, error: e.message ?? 'Fehler' } }));
-    } finally { setBusy(null); }
+    try { await fn(); await load(); }
+    catch (e: any) { setError(e.message ?? 'Fehler'); }
+    finally { setBusy(null); }
   };
 
   const testTone = (r: CsIntegrationTestResult): 'ok' | 'crit' => {
@@ -70,7 +68,7 @@ export default function CsIntegrationsPage() {
             const writeActions: string[] = i.writeActions ?? [];
             const mailboxes = i.key === 'email' ? (i.detail?.mailboxes ?? []) : [];
             return (
-              <Card key={i.id}>
+              <Card key={i.id} className={i.key === 'email' ? 'md:col-span-2' : ''}>
                 <CardBody>
                   <div className="flex items-center gap-2">
                     <Icon size={18} className="text-[var(--text-tertiary)]" />
@@ -89,20 +87,10 @@ export default function CsIntegrationsPage() {
                     )}
                   </div>
 
-                  {mailboxes.length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-1.5">
-                      {mailboxes.map((m: any) => (
-                        <StatusPill key={m.mailbox} tone={m.purpose === 'marketing' ? 'warn' : 'info'} dot={false}>
-                          <span className="font-mono">{m.mailbox}</span> · {m.purpose === 'marketing' ? 'Marketing' : 'Kundenservice'} · Abruf {m.inboundEnabled ? 'an' : 'aus'}
-                        </StatusPill>
-                      ))}
-                    </div>
-                  )}
-
                   {i.testable && (
                     <div className="mt-3 flex items-center gap-2 flex-wrap">
-                      <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => test(i.key)}>
-                        {busy === i.key ? 'Teste…' : 'Verbindung testen'}
+                      <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => run(`test-${i.key}`, async () => { const res = await csApi.integrationTest(i.key); setResults((p) => ({ ...p, [i.key]: res })); })}>
+                        {busy === `test-${i.key}` ? 'Teste…' : 'Verbindung testen'}
                       </Button>
                       {r && (
                         <StatusPill tone={testTone(r)}>
@@ -115,6 +103,65 @@ export default function CsIntegrationsPage() {
                       )}
                     </div>
                   )}
+
+                  {/* E-Mail: Live-Test-Steuerung pro Postfach + Admin-Negativtest */}
+                  {i.key === 'email' && (
+                    <div className="mt-3 border-t border-[var(--border)] pt-3 flex flex-col gap-3">
+                      {mailboxes.map((m: any) => {
+                        const key = `mb-${m.mailbox}`;
+                        const draft = allowDraft[m.mailbox] ?? (m.ingestAllowlist ?? []).join(', ');
+                        return (
+                          <div key={m.mailbox} className="rounded-lg border border-[var(--border)] px-3 py-2 flex flex-col gap-2">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <span className="font-mono text-[13px]">{m.mailbox} <span className="text-[var(--text-tertiary)]">· {m.purpose === 'marketing' ? 'Marketing' : 'Kundenservice'}</span></span>
+                              <div className="flex items-center gap-2">
+                                <StatusPill tone={m.inboundEnabled ? 'ok' : 'neutral'}>{m.inboundEnabled ? 'Abruf an' : 'Abruf aus'}</StatusPill>
+                                <Button size="sm" variant="secondary" disabled={busy !== null}
+                                  onClick={() => run(key, () => csApi.emailAccountConfigure({ mailbox: m.mailbox, inboundEnabled: !m.inboundEnabled }))}>
+                                  {busy === key ? '…' : m.inboundEnabled ? 'Abruf deaktivieren' : 'Abruf aktivieren'}
+                                </Button>
+                              </div>
+                            </div>
+                            <div className="flex items-end gap-2 flex-wrap">
+                              <label className="flex flex-col gap-1 flex-1 min-w-[220px]">
+                                <span className="text-[11.5px] text-[var(--text-tertiary)]">Nur diese Absender abrufen (Komma-getrennt; leer = alle)</span>
+                                <input className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[13px] font-mono"
+                                  placeholder="z. B. deine-test-adresse@…"
+                                  value={draft}
+                                  onChange={(e) => setAllowDraft((p) => ({ ...p, [m.mailbox]: e.target.value }))} />
+                              </label>
+                              <Button size="sm" variant="secondary" disabled={busy !== null}
+                                onClick={() => run(`al-${m.mailbox}`, () => csApi.emailAccountConfigure({ mailbox: m.mailbox, ingestAllowlist: draft.split(',').map((s) => s.trim()).filter(Boolean) }))}>
+                                {busy === `al-${m.mailbox}` ? '…' : 'Allowlist speichern'}
+                              </Button>
+                            </div>
+                            {(m.ingestAllowlist?.length ?? 0) > 0 && <span className="text-[11.5px] text-[rgb(var(--color-warning))]">Aktiv: nur {m.ingestAllowlist.join(', ')} werden verarbeitet.</span>}
+                            <span className="text-[11px] text-[var(--text-tertiary)]">Beim Aktivieren des Abrufs werden keine alten E-Mails verarbeitet (nur ab Aktivierung eingehende).</span>
+                          </div>
+                        );
+                      })}
+
+                      {/* Negativtest: nicht freigegebenes Postfach (z. B. Admin) — Erfolg = Zugriff verweigert */}
+                      <div className="rounded-lg border border-[var(--border)] px-3 py-2 flex flex-col gap-2">
+                        <span className="text-[12px] font-semibold">Negativtest: nicht freigegebenes Postfach</span>
+                        <span className="text-[11.5px] text-[var(--text-tertiary)]">Nur lesend, funktioniert auch bei aktivem Not-Aus. Erfolg = Zugriff wird VERWEIGERT (Exchange RBAC).</span>
+                        <div className="flex items-end gap-2 flex-wrap">
+                          <input className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[13px] font-mono flex-1 min-w-[220px]"
+                            placeholder="admin@filapen.de" value={negMailbox} onChange={(e) => setNegMailbox(e.target.value)} />
+                          <Button size="sm" variant="secondary" disabled={busy !== null || !negMailbox.trim()}
+                            onClick={() => run('neg', async () => setNegResult(await csApi.integrationTest('email', negMailbox.trim())))}>
+                            {busy === 'neg' ? 'Teste…' : 'Zugriff testen'}
+                          </Button>
+                        </div>
+                        {negResult && (() => {
+                          const res = negResult.results?.[0];
+                          const denied = res ? !res.ok : !(negResult.ok ?? negResult.connected);
+                          return <StatusPill tone={denied ? 'ok' : 'crit'}>{denied ? 'Zugriff verweigert ✓ (erwartet)' : '⚠ Zugriff möglich — RBAC prüfen!'}</StatusPill>;
+                        })()}
+                      </div>
+                    </div>
+                  )}
+
                   {!i.testable && i.status === 'not_connected' && (
                     <p className="text-[12px] text-[var(--text-tertiary)] mt-2 italic">Noch nicht implementiert — bewusst als „nicht verbunden" markiert.</p>
                   )}

@@ -52,20 +52,30 @@ export class CsOutlookService {
     return {
       provider: 'microsoft',
       appConfigured: this.appConfigured(),
-      accounts: accts.map((a) => ({ mailbox: a.mailbox, purpose: a.purpose, inboundEnabled: a.inboundEnabled, lastSyncedAt: a.lastSyncedAt, lastMessageReceivedAt: a.lastMessageReceivedAt, lastSyncError: a.lastSyncError })),
+      accounts: accts.map((a) => ({ mailbox: a.mailbox, purpose: a.purpose, inboundEnabled: a.inboundEnabled, ingestAllowlist: a.ingestAllowlist, lastSyncedAt: a.lastSyncedAt, lastMessageReceivedAt: a.lastMessageReceivedAt, lastSyncError: a.lastSyncError })),
     };
   }
 
   /** Postfach konfigurieren/freischalten (Owner/Admin). Mehrere je Org möglich. Speichert KEINE Zugangsdaten. */
-  async setAccount(ctx: CsAuthContext, input: { mailbox?: string; purpose?: string; inboundEnabled?: boolean }) {
+  async setAccount(ctx: CsAuthContext, input: { mailbox?: string; purpose?: string; inboundEnabled?: boolean; ingestAllowlist?: string[] }) {
     const mailbox = (input.mailbox ?? '').trim().toLowerCase();
     if (!mailbox) throw new ForbiddenException('mailbox erforderlich');
     const existing = await this.getAccountByMailbox(ctx.orgId, mailbox);
     const purpose = input.purpose === 'marketing' ? 'marketing' : input.purpose === 'service' ? 'service' : existing?.purpose ?? 'service';
+    const inboundEnabled = input.inboundEnabled ?? existing?.inboundEnabled ?? false;
+    const allowlist = input.ingestAllowlist !== undefined
+      ? input.ingestAllowlist.map((e) => e.trim().toLowerCase()).filter(Boolean)
+      : (existing?.ingestAllowlist ?? []);
+
+    // Beim ERSTMALIGEN/erneuten Einschalten des Abrufs die Wasserlinie auf JETZT setzen,
+    // damit KEINE alten E-Mails automatisch verarbeitet werden (nur ab Aktivierung eingehende).
+    const enablingNow = inboundEnabled && existing?.inboundEnabled !== true;
+    const watermark = enablingNow ? { lastMessageReceivedAt: new Date() } : {};
+
     const acct = existing
-      ? await this.prisma.csEmailAccount.update({ where: { id: existing.id }, data: { purpose, inboundEnabled: input.inboundEnabled ?? existing.inboundEnabled } })
-      : await this.prisma.csEmailAccount.create({ data: { orgId: ctx.orgId, mailbox, purpose, inboundEnabled: input.inboundEnabled ?? false, createdBy: ctx.userId, createdByName: ctx.name } });
-    await this.audit.log(ctx.orgId, { actorType: 'user', actorId: ctx.userId, actorName: ctx.name, action: 'email.account_configured', entityType: 'email', entityId: acct.id, summary: `Postfach ${acct.mailbox} (${acct.purpose}, inbound=${acct.inboundEnabled})` });
+      ? await this.prisma.csEmailAccount.update({ where: { id: existing.id }, data: { purpose, inboundEnabled, ingestAllowlist: allowlist, ...watermark } })
+      : await this.prisma.csEmailAccount.create({ data: { orgId: ctx.orgId, mailbox, purpose, inboundEnabled, ingestAllowlist: allowlist, createdBy: ctx.userId, createdByName: ctx.name, ...(inboundEnabled ? { lastMessageReceivedAt: new Date() } : {}) } });
+    await this.audit.log(ctx.orgId, { actorType: 'user', actorId: ctx.userId, actorName: ctx.name, action: 'email.account_configured', entityType: 'email', entityId: acct.id, summary: `Postfach ${acct.mailbox} (${acct.purpose}, inbound=${acct.inboundEnabled}, allowlist=${allowlist.length}${enablingNow ? ', Wasserlinie=jetzt' : ''})` });
     return this.status(ctx.orgId);
   }
 
@@ -149,9 +159,19 @@ export class CsOutlookService {
         const filter = encodeURIComponent(`receivedDateTime gt ${since.toISOString()}`);
         const data = await this.graph('GET', `/users/${encodeURIComponent(acct.mailbox)}/mailFolders/Inbox/messages?$top=25&$orderby=receivedDateTime%20asc&$filter=${filter}&$select=id,conversationId,subject,from,receivedDateTime,bodyPreview,internetMessageId`);
         const msgs: any[] = data?.value ?? [];
+        const allow = (acct.ingestAllowlist ?? []).map((e) => e.toLowerCase());
         let maxTs = since;
         for (const m of msgs) {
           const from = m.from?.emailAddress ?? {};
+          // Absender-Allowlist (kontrollierter Live-Test): ist sie gesetzt, werden NUR diese
+          // Absender verarbeitet. Nicht-zugelassene Mails werden übersprungen, aber die
+          // Wasserlinie rückt trotzdem vor (sie gelten als gesehen, nicht erneut geprüft).
+          const sender = (from.address ?? '').toLowerCase();
+          if (allow.length > 0 && !allow.includes(sender)) {
+            const ts0 = new Date(m.receivedDateTime);
+            if (ts0 > maxTs) maxTs = ts0;
+            continue;
+          }
           await this.tickets.createOrAppend(
             orgId,
             // mailbox = empfangendes Postfach → Reply geht später über dasselbe Postfach/denselben Thread.

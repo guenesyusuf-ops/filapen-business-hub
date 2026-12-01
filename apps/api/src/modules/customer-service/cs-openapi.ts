@@ -9,7 +9,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
     openapi: '3.1.0',
     info: {
       title: 'Filapen KI-Kundenservice — Bot API (Lea + Grokbot)',
-      version: '1.7.0-phase4-live-wiring',
+      version: '1.7.1-phase4-livetest',
       description:
         'Getrennte Bot-Identitäten (csb_-Token, nur SHA-256-Hash gespeichert). Identität kommt ausschließlich aus dem Token. ' +
         'Lea (Rolle lea): operativer Service — Tickets, Entwürfe, Prüfanforderung, Mitarbeiteranfragen, Aktionsanforderung, automatische Auftragsannahme. ' +
@@ -150,9 +150,10 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
         post: {
           tags: ['Hub'], operationId: 'hubIntegrationTest',
           summary: 'Integration aus der Übersicht testen (Owner/Admin, nur lesend)',
-          description: 'key=email → Microsoft-Graph-Test aller konfigurierten Postfächer (mail-geschützt). key=shopify → Shop-Erreichbarkeit (shop.json) + tatsächlich erteilte OAuth-Scopes (access_scopes.json, inkl. write_orders). Verändert nichts, ruft keine Mails ab, versendet nichts, ändert keine Bestellungen. Berechtigung: Owner/Admin.',
+          description: 'key=email → Microsoft-Graph-Test (mail-geschützt). Optional mailbox im Body testet EIN bestimmtes Postfach — auch ein NICHT freigegebenes (Negativtest Admin-Konto, erwartet ok:false/ErrorAccessDenied via Exchange RBAC). Ohne mailbox werden alle konfigurierten Postfächer getestet. key=shopify → Shop-Erreichbarkeit + tatsächlich erteilte OAuth-Scopes (inkl. write_orders). Rein lesend, unabhängig vom Not-Aus; verändert nichts, ruft keine Mails ab, versendet nichts, ändert keine Bestellungen. Berechtigung: Owner/Admin.',
           security: [{ HubJwt: [] }],
           parameters: [{ name: 'key', in: 'path', required: true, schema: { type: 'string', enum: ['email', 'shopify'] } }],
+          requestBody: { required: false, content: { 'application/json': { schema: { type: 'object', properties: { mailbox: { type: 'string', description: 'Nur bei key=email: einzelnes (auch nicht freigegebenes) Postfach testen.' } } } } } },
           responses: { '200': { description: 'Testergebnis (Form je nach key)' }, '401': err(401, 'Kein/ungültiges Token'), '403': err(403, 'Nur Owner/Admin') },
         },
       },
@@ -169,7 +170,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
           summary: 'Postfach konfigurieren/freischalten (Owner/Admin)',
           description: 'Legt ein Postfach an oder aktualisiert es (mehrere je Org möglich, eindeutig je mailbox). purpose ist ein Hinweis (service|marketing) — die inhaltliche Unterscheidung CS/Marketing trifft Lea über das Knowledge Center. inboundEnabled schaltet den produktiven Abruf frei (bleibt im Einrichtungsmodus wirkungslos). Speichert KEINE Zugangsdaten (App-Creds nur aus Serverumgebung). Berechtigung: Owner/Admin.',
           security: [{ HubJwt: [] }],
-          requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['mailbox'], properties: { mailbox: { type: 'string', example: 'info@filapen.de' }, purpose: { type: 'string', enum: ['service', 'marketing'], default: 'service' }, inboundEnabled: { type: 'boolean', default: false } } } } } },
+          requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['mailbox'], properties: { mailbox: { type: 'string', example: 'info@filapen.de' }, purpose: { type: 'string', enum: ['service', 'marketing'], default: 'service' }, inboundEnabled: { type: 'boolean', default: false, description: 'Beim Einschalten wird die Wasserlinie auf JETZT gesetzt → keine alten E-Mails.' }, ingestAllowlist: { type: 'array', items: { type: 'string' }, description: 'Nur diese Absender abrufen (leer = alle). Für den kontrollierten Live-Test z. B. nur die eigene Test-Adresse.' } } } } } },
           responses: { '200': { description: 'Aktualisierter Status', content: { 'application/json': { schema: { $ref: '#/components/schemas/EmailAccountStatus' } } } }, '401': err(401, 'Kein/ungültiges Token'), '403': err(403, 'Nur Owner/Admin') },
         },
       },

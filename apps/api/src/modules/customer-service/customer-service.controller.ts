@@ -89,10 +89,13 @@ export class CustomerServiceController {
    * Verändert nichts, ruft keine Mails ab und versendet nichts.
    */
   @Post('integrations/:key/test')
-  async testIntegration(@Headers('authorization') a: string, @Param('key') key: string) {
+  async testIntegration(@Headers('authorization') a: string, @Param('key') key: string, @Body() body: { mailbox?: string }) {
     const ctx = extractAuthContext(a, this.auth);
     assertOwnerOrAdmin(ctx.role);
-    if (key === 'email') return { key, ...(await this.outlook.testConnection(ctx.orgId)) };
+    // Rein lesende Verbindungstests — bewusst UNABHÄNGIG vom Not-Aus (ändern nichts, rufen
+    // keine Mails ab, versenden nichts). Mit mailbox testbar auch ein NICHT freigegebenes
+    // Postfach (Negativtest Admin-Konto → erwartet ok:false / ErrorAccessDenied via RBAC).
+    if (key === 'email') return { key, ...(await this.outlook.testConnection(ctx.orgId, body?.mailbox)) };
     if (key === 'shopify') return { key, ...(await this.shopify.testConnection(ctx.orgId, { userId: ctx.userId, name: ctx.name })) };
     return { key, ok: false, reason: 'not_testable' };
   }
@@ -216,7 +219,7 @@ export class CustomerServiceController {
 
   /** Postfach konfigurieren/freischalten (mehrere je Org möglich). Speichert KEINE Zugangsdaten (App-Creds nur aus Env). */
   @Post('email-account')
-  async setEmailAccount(@Headers('authorization') a: string, @Body() body: { mailbox?: string; purpose?: string; inboundEnabled?: boolean }) {
+  async setEmailAccount(@Headers('authorization') a: string, @Body() body: { mailbox?: string; purpose?: string; inboundEnabled?: boolean; ingestAllowlist?: string[] }) {
     const ctx = extractAuthContext(a, this.auth);
     assertOwnerOrAdmin(ctx.role);
     return this.outlook.setAccount(ctx, body ?? {});
