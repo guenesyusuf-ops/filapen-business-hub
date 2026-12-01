@@ -98,12 +98,16 @@ export class CsOutlookService {
     return ct.includes('application/json') ? res.json() : null;
   }
 
-  /** Verbindungstest EINES Postfachs (nur lesend): App-Creds + Postfach-Zugriff, lädt KEINE Mails. */
+  /**
+   * Verbindungstest EINES Postfachs (nur lesend). Nutzt die MAIL-geschützte Route
+   * GET /users/{mailbox}/mailFolders/inbox?$select=id — funktioniert mit eingeschränkten
+   * Mail-Rechten (Mail.Read), ohne Verzeichnis-Berechtigung (User.Read.All). Lädt KEINE Mails.
+   */
   private async testMailbox(orgId: string, mailbox: string) {
     try {
-      const u = await this.graph('GET', `/users/${encodeURIComponent(mailbox)}?$select=displayName,mail,userPrincipalName`);
+      const f = await this.graph('GET', `/users/${encodeURIComponent(mailbox)}/mailFolders/inbox?$select=id`);
       await this.audit.log(orgId, { actorType: 'user', action: 'email.connection_test', entityType: 'email', summary: `OK: ${mailbox}` });
-      return { mailbox, ok: true, displayName: u?.displayName ?? null };
+      return { mailbox, ok: true, folderId: f?.id ?? null };
     } catch (e: any) {
       return { mailbox, ok: false, reason: 'graph_error', error: String(e?.message ?? e).slice(0, 180) };
     }

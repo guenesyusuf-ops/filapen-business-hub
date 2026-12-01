@@ -101,7 +101,7 @@ export interface CsBotCredential { id: string; name: string; botRole: string; to
 
 export interface CsEmailAccount { mailbox: string; purpose: 'service' | 'marketing'; inboundEnabled: boolean; lastSyncedAt: string | null; lastMessageReceivedAt: string | null; lastSyncError: string | null; }
 export interface CsEmailAccountStatus { provider: string; appConfigured: boolean; accounts: CsEmailAccount[]; }
-export interface CsEmailTestResult { ok: boolean; reason?: string | null; results: Array<{ mailbox: string; ok: boolean; displayName?: string | null; reason?: string | null; error?: string | null }>; }
+export interface CsEmailTestResult { ok: boolean; reason?: string | null; results: Array<{ mailbox: string; ok: boolean; folderId?: string | null; reason?: string | null; error?: string | null }>; }
 
 export const csApi = {
   dashboard: (since?: string) => call<CsDashboard>(`/dashboard${qs({ since })}`),

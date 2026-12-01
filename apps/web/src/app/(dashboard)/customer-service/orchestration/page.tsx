@@ -144,7 +144,7 @@ export default function CsOrchestrationPage() {
               </Button>
             </div>
           </div>
-          <div className="mt-1 text-[12.5px] text-[var(--text-secondary)]">Nur-Lese-Test (GET /users/&#123;mailbox&#125;). Es werden keine E-Mails abgerufen oder versendet. Zugangsdaten nur aus der Serverumgebung.</div>
+          <div className="mt-1 text-[12.5px] text-[var(--text-secondary)]">Nur-Lese-Test des Posteingang-Ordners (mail-geschützt). Es werden keine E-Mails abgerufen oder versendet. Zugangsdaten nur aus der Serverumgebung.</div>
           <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-2">
             {(email?.accounts ?? []).map((a) => {
               const res = emailTest?.results?.find((r) => r.mailbox === a.mailbox);
@@ -156,7 +156,7 @@ export default function CsOrchestrationPage() {
                   </div>
                   <div className="mt-1 flex items-center gap-2 text-[12.5px] text-[var(--text-secondary)]">
                     <StatusPill tone={a.inboundEnabled ? 'ok' : 'neutral'}>{a.inboundEnabled ? 'Abruf aktiv' : 'Abruf aus'}</StatusPill>
-                    {res && <StatusPill tone={res.ok ? 'ok' : 'crit'}>{res.ok ? `Verbindung OK${res.displayName ? ' · ' + res.displayName : ''}` : `Fehler: ${res.reason ?? res.error ?? 'unbekannt'}`}</StatusPill>}
+                    {res && <StatusPill tone={res.ok ? 'ok' : 'crit'}>{res.ok ? 'Verbindung OK' : `Fehler: ${res.reason ?? res.error ?? 'unbekannt'}`}</StatusPill>}
                   </div>
                 </div>
               );
