@@ -112,6 +112,12 @@ export default function CsOrchestrationPage() {
                   label="Sandbox-Modus" />
                 <span className="text-[13px]">Sandbox (echte Aktivierung, simulierte Tickets)</span>
               </div>
+              <div className="flex items-center gap-2">
+                <Toggle checked={!!auto?.enabled}
+                  onChange={(v) => act('live', () => csApi.updateConfig({ autoOrchestration: v }), v ? 'Live-Auftragssteuerung aktiviert: echte Aktivierung von Lea & Grokbot für alle Tickets.' : 'Live-Auftragssteuerung deaktiviert.')}
+                  label="Live-Auftragssteuerung" />
+                <span className="text-[13px] font-semibold">Live (echte Aktivierung, alle Tickets)</span>
+              </div>
               <Button size="sm" variant="secondary" disabled={busy !== null}
                 onClick={() => act('tick', () => csApi.orchestrationTick(), 'Tick ausgeführt (Leases, Erinnerungen, fällige Ausführungen, Tagesbericht).')}>
                 <PlayCircle className="w-4 h-4" />{busy === 'tick' ? 'Läuft…' : 'Tick ausführen'}
