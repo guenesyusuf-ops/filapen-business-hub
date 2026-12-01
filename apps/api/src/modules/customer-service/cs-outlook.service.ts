@@ -147,7 +147,10 @@ export class CsOutlookService {
    */
   async ingestInbox(orgId: string): Promise<{ ingested: number; reason?: string; perMailbox?: Record<string, number> }> {
     const settings = await this.prisma.csSettings.findUnique({ where: { orgId } });
-    if (settings?.mode !== 'production' || settings?.killSwitch) return { ingested: 0, reason: 'not_production_or_notaus' };
+    // Abruf = INTERNES Einlesen, KEINE Kundenaktion → NICHT durch Not-Aus blockiert. Der Not-Aus
+    // sperrt ausschließlich die reale Kundenaktion (Versand) in der Freigabekontrolle. So kann im
+    // kontrollierten Live-Test die Test-Mail importiert werden, während der Versand gesperrt bleibt.
+    if (settings?.mode !== 'production') return { ingested: 0, reason: 'not_production' };
     if (!this.appConfigured()) return { ingested: 0, reason: 'graph_not_configured' };
     const accts = (await this.listAccounts(orgId)).filter((a) => a.inboundEnabled);
     if (accts.length === 0) return { ingested: 0, reason: 'disabled' };
@@ -228,7 +231,8 @@ export class CsOutlookService {
    */
   async ingestBacklog(orgId: string, opts: { maxPerMailbox?: number; sinceDays?: number } = {}): Promise<{ processed: number; reason?: string; perMailbox?: Record<string, any> }> {
     const settings = await this.prisma.csSettings.findUnique({ where: { orgId } });
-    if (settings?.mode !== 'production' || settings?.killSwitch) return { processed: 0, reason: 'not_production_or_notaus' };
+    // Abruf = internes Einlesen (keine Kundenaktion) → nicht durch Not-Aus blockiert (Versand bleibt gesperrt).
+    if (settings?.mode !== 'production') return { processed: 0, reason: 'not_production' };
     if (!this.appConfigured()) return { processed: 0, reason: 'graph_not_configured' };
     const accts = (await this.listAccounts(orgId)).filter((a) => a.inboundEnabled);
     if (accts.length === 0) return { processed: 0, reason: 'disabled' };

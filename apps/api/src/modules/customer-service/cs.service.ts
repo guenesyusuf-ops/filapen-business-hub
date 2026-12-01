@@ -28,7 +28,7 @@ export class CsService {
       this.prisma.integration.findFirst({ where: { orgId, type: 'shopify' as any }, select: { status: true, scopes: true } }),
       computeKcReleaseSignature(this.prisma, orgId),
       this.orchestrator.stats(orgId),
-      this.prisma.kcReleaseCounter.findUnique({ where: { orgId }, select: { revision: true } }),
+      this.prisma.kcReleaseCounter.findUnique({ where: { orgId }, select: { revision: true, signature: true } }),
     ]);
     // TECHNISCHE Verbindung (echt) vs. PRODUKTIVE Freischaltung getrennt ausweisen.
     const prod = s.mode === 'production' && !s.killSwitch;
@@ -62,7 +62,10 @@ export class CsService {
       firstReminderHours: s.firstReminderHours,
       reminderIntervalHours: s.reminderIntervalHours,
       recurringRemindersEnabled: s.reminderIntervalsEnabled,
-      knowledgeRelease: { signature: release.signature, revision: counter ? Number(counter.revision) : 0, activeCount: release.entryCount, lastUpdatedAt: release.lastUpdatedAt },
+      // Revision konsistent zur KC-Bot-Ansicht: der Zähler wird erst beim nächsten releaseSignature-
+      // Aufruf hochgezählt. Weicht die gespeicherte Signatur vom aktuellen Stand ab, steht bereits
+      // eine Erhöhung an → +1 anzeigen, damit CS und Knowledge Center nicht 7 vs. 8 zeigen.
+      knowledgeRelease: { signature: release.signature, revision: counter ? Number(counter.revision) + (counter.signature === release.signature ? 0 : 1) : (release.entryCount > 0 ? 1 : 0), activeCount: release.entryCount, lastUpdatedAt: release.lastUpdatedAt },
       autoOrchestration: {
         enabled: s.autoOrchestration,
         simulatedAutomation: s.simulatedAutomation,

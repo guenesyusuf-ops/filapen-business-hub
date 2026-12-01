@@ -476,7 +476,9 @@ export class CsApprovalService {
     const isProd = settings?.mode === 'production';
     type RealPlan = { kind: 'email'; mailbox: string; graphMessageId: string } | { kind: 'shopify'; orderExternalId: string; address: any };
     let realPlan: RealPlan | null = null;
-    if (isProd && integrationKey) {
+    // HARTE INVARIANTE: ein SIMULIERTES Ticket löst NIEMALS einen realen Effekt aus — unabhängig
+    // vom Betriebsmodus. Nur echte (simulated=false) Tickets können real ausgeführt werden.
+    if (isProd && integrationKey && ticket!.simulated === false) {
       if (integrationKey === 'email') {
         if (!settings?.emailSendEnabled) return block('produktiv_email_versand_nicht_aktiviert', checks);
         if (!this.outlook.appConfigured()) return block('produktiv_graph_nicht_konfiguriert', checks);
