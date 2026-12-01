@@ -444,19 +444,37 @@ export class CsApprovalService {
     checks.operatingModeAllows = settings?.mode === 'test' || settings?.mode === 'production';
     if (!checks.operatingModeAllows) return block('einrichtungsmodus_kein_versand', checks);
 
-    // Echter Effekt NUR im Produktivbetrieb (mode=production; Not-Aus ist bereits aus, Modus
-    // bereits geprüft) UND wenn die jeweilige ECHTE Integration verbunden + freigeschaltet ist.
-    // Im Einrichtungs-/Testmodus bleibt realEffect=false → alles simuliert, kein externer Effekt.
+    // Externer Effekt NUR im Produktivbetrieb. Im PRODUKTIVMODUS gilt: fehlen Voraussetzungen
+    // für die echte Aktion, wird die Ausführung ausdrücklich BLOCKIERT (VOR Freigabe-Verbrauch) —
+    // NIEMALS als „simuliert erfolgreich" gewertet. Im Testmodus bleibt alles simuliert.
     const integrationKey = ACTION_INTEGRATION[input.actionType];
-    let realEffect = false;
-    if (settings?.mode === 'production') {
+    const isProd = settings?.mode === 'production';
+    type RealPlan = { kind: 'email'; mailbox: string; graphMessageId: string } | { kind: 'shopify'; orderExternalId: string; address: any };
+    let realPlan: RealPlan | null = null;
+    if (isProd && integrationKey) {
       if (integrationKey === 'email') {
-        realEffect = !!settings?.emailSendEnabled && this.outlook.appConfigured() && !!ticket!.mailbox && !!(await this.outlook.getAccountByMailbox(bot.orgId, ticket!.mailbox));
+        if (!settings?.emailSendEnabled) return block('produktiv_email_versand_nicht_aktiviert', checks);
+        if (!this.outlook.appConfigured()) return block('produktiv_graph_nicht_konfiguriert', checks);
+        const acct = ticket!.mailbox ? await this.outlook.getAccountByMailbox(bot.orgId, ticket!.mailbox) : null;
+        if (!ticket!.mailbox || !acct) return block('produktiv_postfach_unbekannt', checks);
+        const graphMessageId = await this.resolveReplyMessageId(bot.orgId, input.ticketId);
+        if (!graphMessageId) return block('produktiv_kein_thread_bezug', checks);
+        realPlan = { kind: 'email', mailbox: ticket!.mailbox, graphMessageId };
       } else if (integrationKey === 'shopify') {
         const sh = await this.prisma.integration.findFirst({ where: { orgId: bot.orgId, type: 'shopify' as any } });
-        realEffect = !!sh && sh.status === 'connected' && ((sh.scopes as string[]) ?? []).includes('write_orders');
+        if (!sh || sh.status !== 'connected' || !((sh.scopes as string[]) ?? []).includes('write_orders')) return block('produktiv_shopify_nicht_bereit', checks);
+        if (isAddressAction) {
+          const act = (approval!.approvedActions as any[]).find((a) => a?.type === input.actionType) ?? {};
+          const orderExternalId = act.orderExternalId ?? (ticket!.metadata as any)?.orderExternalId ?? null;
+          const address = act.address ?? null;
+          if (!orderExternalId || !address) return block('produktiv_adresse_oder_bestellung_fehlt', checks);
+          realPlan = { kind: 'shopify', orderExternalId: String(orderExternalId), address };
+        } else {
+          return block('produktiv_keine_aktion_fuer_typ', checks);
+        }
       }
     }
+    const realEffect = realPlan !== null;
 
     // 7./8. Freigabe noch gültig und NICHT verwendet → atomar verbrauchen (Compare-and-Set).
     // Verbrauch VOR der Aktion = Schutz gegen doppelte/parallele Ausführung (zusätzlich zur
@@ -468,33 +486,19 @@ export class CsApprovalService {
 
     const exemptionUsed = waitExemptionApplies && !checks.waitElapsed;
 
-    // --- Ausführung: real (nur bei realEffect) sonst simuliert ---------------
-    let simulated = !realEffect;
+    // --- Ausführung: real (nur bei realPlan) sonst simuliert (nur Testmodus) -----
+    const simulated = !realPlan;
     let actionResult: any = null;
-    let fallbackReason: string | null = null;
-    if (realEffect) {
+    if (realPlan) {
       try {
-        if (integrationKey === 'email') {
-          const graphMessageId = await this.resolveReplyMessageId(bot.orgId, input.ticketId);
-          if (!graphMessageId) { simulated = true; fallbackReason = 'kein_thread_bezug'; }
-          else {
-            const r = await this.outlook.sendReply(bot.orgId, ticket!.mailbox!, graphMessageId, draft!.body ?? '');
-            if (!r.sent) throw new Error(r.error || 'email_send_failed');
-            actionResult = { sent: true, mailbox: ticket!.mailbox };
-          }
-        } else if (integrationKey === 'shopify' && isAddressAction) {
-          const act = (approval!.approvedActions as any[]).find((a) => a?.type === input.actionType) ?? {};
-          const orderExternalId = act.orderExternalId ?? (ticket!.metadata as any)?.orderExternalId ?? null;
-          const address = act.address ?? null;
-          if (!orderExternalId || !address) { simulated = true; fallbackReason = 'adresse_oder_bestellung_fehlt'; }
-          else {
-            const r = await this.shopify.updateShippingAddress(bot.orgId, String(orderExternalId), address, { botId: bot.botId, name: bot.name });
-            if (!r.ok) throw new Error(r.error || 'address_change_failed');
-            actionResult = { orderExternalId: String(orderExternalId), changed: true };
-          }
+        if (realPlan.kind === 'email') {
+          const r = await this.outlook.sendReply(bot.orgId, realPlan.mailbox, realPlan.graphMessageId, draft!.body ?? '');
+          if (!r.sent) throw new Error(r.error || 'email_send_failed');
+          actionResult = { sent: true, mailbox: realPlan.mailbox };
         } else {
-          // Produktiv, aber dieser actionType hat (noch) keine echte Umsetzung → simulieren.
-          simulated = true; fallbackReason = 'keine_produktivaktion_fuer_typ';
+          const r = await this.shopify.updateShippingAddress(bot.orgId, realPlan.orderExternalId, realPlan.address, { botId: bot.botId, name: bot.name });
+          if (!r.ok) throw new Error(r.error || 'address_change_failed');
+          actionResult = { orderExternalId: realPlan.orderExternalId, changed: true };
         }
       } catch (e: any) {
         // PRODUKTIVVERSUCH FEHLGESCHLAGEN → gilt NIEMALS als Erfolg. Execution 'failed',
@@ -506,8 +510,8 @@ export class CsApprovalService {
       }
     }
 
-    // Erfolg (real ODER simuliert) abschließen.
-    const effectReason = simulated ? (fallbackReason ? `simuliert_${fallbackReason}` : 'simuliert') : 'ausgefuehrt';
+    // Erfolg (real ODER simuliert im Testmodus) abschließen.
+    const effectReason = simulated ? 'simuliert' : 'ausgefuehrt';
     await this.prisma.$transaction([
       this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated, approvalId: approval!.id, detail: { reason: effectReason, realEffect, result: actionResult, waitExemption: exemptionUsed, waitExemptionReason: exemptionUsed ? approval!.waitExemptionReason : null, checks }, completedAt: new Date() } }),
       this.prisma.csDraft.update({ where: { id: draft!.id }, data: { status: 'sent' } }),
