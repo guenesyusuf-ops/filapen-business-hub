@@ -2,9 +2,9 @@
 
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { ShieldAlert, Activity, AlertTriangle, Bot } from 'lucide-react';
+import { ShieldAlert, Activity, AlertTriangle, Bot, PlayCircle } from 'lucide-react';
 import { PageHeader, Card, CardBody, StatusPill, Select } from '@/components/ds';
-import { csApi, CsDashboard, CS_MODE_LABELS, CsMode } from '@/lib/customer-service';
+import { csApi, CsDashboard, CsSystemStatus, CS_MODE_LABELS, CsMode } from '@/lib/customer-service';
 
 const MODE_TONE: Record<CsMode, 'ok' | 'warn' | 'neutral'> = { setup: 'neutral', test: 'warn', production: 'ok' };
 
@@ -33,8 +33,10 @@ function Tile({ label, value, tone, onClick }: { label: string; value: number | 
 export default function CsDashboardPage() {
   const router = useRouter();
   const [data, setData] = useState<CsDashboard | null>(null);
+  const [sys, setSys] = useState<CsSystemStatus | null>(null);
   const [range, setRange] = useState('today');
   const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const load = async () => {
@@ -42,7 +44,8 @@ export default function CsDashboardPage() {
     try {
       setError(null);
       const since = range === 'today' ? undefined : new Date(Date.now() - Number(range) * 86400000).toISOString();
-      setData(await csApi.dashboard(since));
+      const [d, s] = await Promise.all([csApi.dashboard(since), csApi.systemStatus().catch(() => null)]);
+      setData(d); setSys(s);
     } catch (e: any) {
       setError(e.message ?? 'Fehler beim Laden');
     } finally {
@@ -54,8 +57,60 @@ export default function CsDashboardPage() {
   const m = data?.metrics;
   const go = (status: string) => router.push(`/customer-service/tickets?status=${status}`);
 
+  // LIVE = Produktivbetrieb + Live-Orchestrierung AN + Not-Aus AUS. Ein Klick setzt die bestehenden
+  // Schalter (autoOrchestration an, Not-Aus aus); STOP aktiviert den bestehenden Not-Aus.
+  const isLive = !!sys && sys.mode === 'production' && !sys.notAus && !!sys.autoOrchestration?.enabled;
+  const goLive = async () => {
+    if (typeof window !== 'undefined' && !window.confirm('KI-Kundenservice LIVE schalten?\n\nLea & Grokbot werden automatisch aktiviert; freigegebene Antworten werden gemäß deinen Einstellungen REAL versendet. Not-Aus wird deaktiviert.')) return;
+    setBusy('live'); setError(null);
+    try { await csApi.updateConfig({ autoOrchestration: true }); await csApi.setKillSwitch(false); await load(); }
+    catch (e: any) { setError(e.message ?? 'Fehler'); } finally { setBusy(null); }
+  };
+  const stop = async () => {
+    setBusy('stop'); setError(null);
+    try { await csApi.setKillSwitch(true); await load(); }
+    catch (e: any) { setError(e.message ?? 'Fehler'); } finally { setBusy(null); }
+  };
+
   return (
     <div className="max-w-6xl mx-auto px-4 py-6 flex flex-col gap-5">
+      {/* Zentraler LIVE/STOP-Schalter — oben, gut sichtbar */}
+      {sys && (
+        <div className={`rounded-2xl border px-5 py-4 flex items-center justify-between gap-4 flex-wrap ${isLive ? 'border-[rgb(var(--color-success))]/40 bg-[rgb(var(--color-success))]/10' : 'border-[var(--border-color)] bg-[var(--card-bg)]'}`}>
+          <div className="flex items-center gap-3">
+            {isLive ? (
+              <>
+                <span className="relative flex h-3.5 w-3.5"><span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[rgb(var(--color-success))] opacity-60" /><span className="relative inline-flex rounded-full h-3.5 w-3.5 bg-[rgb(var(--color-success))]" /></span>
+                <div>
+                  <div className="text-[20px] font-bold text-[rgb(var(--color-success))] leading-tight">LIVE — Kundenservice aktiv</div>
+                  <div className="text-[12.5px] text-[var(--text-secondary)]">Scheduler, E-Mail-Abruf, Warteschlange, Lea &amp; Grokbot und Ausführung nach Grokbots Freigabe laufen automatisch.</div>
+                </div>
+              </>
+            ) : (
+              <div>
+                <div className="text-[18px] font-bold text-[var(--text-primary)] leading-tight">Kundenservice gestoppt</div>
+                <div className="text-[12.5px] text-[var(--text-secondary)]">
+                  {sys.notAus ? 'Not-Aus aktiv — keine externen Aktionen. ' : ''}
+                  {sys.mode !== 'production' ? `Betriebsmodus: ${sys.mode} (für Live „production" nötig). ` : ''}
+                  Mit „LIVE starten" läuft alles gemäß deinen Einstellungen automatisch an.
+                </div>
+              </div>
+            )}
+          </div>
+          {isLive ? (
+            <button onClick={stop} disabled={busy !== null}
+              className="inline-flex items-center gap-2 rounded-xl px-5 py-3 text-[15px] font-bold text-white bg-[rgb(var(--color-error))] hover:opacity-90 disabled:opacity-50">
+              <ShieldAlert size={18} />{busy === 'stop' ? 'Stoppe…' : 'STOP (Not-Aus)'}
+            </button>
+          ) : (
+            <button onClick={goLive} disabled={busy !== null}
+              className="inline-flex items-center gap-2 rounded-xl px-6 py-3 text-[16px] font-bold text-white bg-[rgb(var(--color-success))] hover:opacity-90 disabled:opacity-50">
+              <PlayCircle size={20} />{busy === 'live' ? 'Starte…' : 'LIVE starten'}
+            </button>
+          )}
+        </div>
+      )}
+
       <PageHeader
         eyebrow="KI-Kundenservice"
         title="Dashboard"
