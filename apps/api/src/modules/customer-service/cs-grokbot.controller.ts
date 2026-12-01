@@ -108,6 +108,14 @@ export class CsGrokbotController {
     return this.tickets.get(c.orgId, id);
   }
 
+  /** Zusammengehörige Kundenfälle + bereits versendete Antworten (für die Freigabeentscheidung). */
+  @Get('tickets/:id/related')
+  async relatedCases(@Headers('authorization') a: string, @Param('id') id: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'draft:read');
+    return this.tickets.relatedCases(c.orgId, id);
+  }
+
   @Post('decisions')
   async decide(@Headers('authorization') a: string, @Body() body: any) {
     const c = await this.ctx(a);

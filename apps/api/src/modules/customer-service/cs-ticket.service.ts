@@ -171,6 +171,48 @@ export class CsTicketService {
     return this.get(orgId, ticket.id);
   }
 
+  /**
+   * Zusammengehörige Kundenfälle (Mehrfachanfragen) erkennen — über ALLE Threads UND beide
+   * Postfächer hinweg, anhand gleicher Kunden-E-Mail oder gleicher Bestellnummer. Liefert je
+   * Schwester-Ticket, ob bereits eine Antwort versendet wurde (und wann). Nur lesend; die
+   * bestehende Thread-Dedup bleibt unverändert (verschiedene Anliegen = getrennte Tickets).
+   */
+  async relatedCases(orgId: string, ticketId: string) {
+    const t = await this.prisma.csTicket.findFirst({ where: { id: ticketId, orgId }, select: { id: true, customerEmail: true, orderNumber: true, externalThreadId: true } });
+    if (!t) throw new NotFoundException('Ticket nicht gefunden');
+    const email = t.customerEmail?.toLowerCase() ?? null;
+    const order = t.orderNumber ?? null;
+    if (!email && !order) return { ticketId, customerEmail: email, orderNumber: order, siblings: [] as any[] };
+    const or: any[] = [];
+    if (email) or.push({ customerEmail: { equals: email, mode: 'insensitive' } });
+    if (order) or.push({ orderNumber: order });
+    const siblings = await this.prisma.csTicket.findMany({
+      where: { orgId, id: { not: ticketId }, OR: or },
+      select: { id: true, ticketNo: true, subject: true, status: true, mailbox: true, customerEmail: true, orderNumber: true, externalThreadId: true, createdAt: true, lastCustomerMessageAt: true },
+      orderBy: { createdAt: 'desc' }, take: 50,
+    });
+    const ids = siblings.map((s) => s.id);
+    const sent = ids.length
+      ? await this.prisma.csExecution.findMany({ where: { orgId, ticketId: { in: ids }, actionType: 'send_email', status: 'succeeded' }, select: { ticketId: true, simulated: true, completedAt: true }, orderBy: { completedAt: 'desc' } })
+      : [];
+    const sentByTicket = new Map<string, { simulated: boolean; at: Date | null }>();
+    for (const e of sent) if (e.ticketId && !sentByTicket.has(e.ticketId)) sentByTicket.set(e.ticketId, { simulated: e.simulated, at: e.completedAt });
+    return {
+      ticketId, customerEmail: email, orderNumber: order,
+      siblings: siblings.map((s) => {
+        const a = sentByTicket.get(s.id);
+        return {
+          ticketId: s.id, ticketNo: s.ticketNo, subject: s.subject, status: s.status, mailbox: s.mailbox,
+          sameOrder: !!order && s.orderNumber === order,
+          sameCustomer: !!email && s.customerEmail?.toLowerCase() === email,
+          sameThread: !!t.externalThreadId && s.externalThreadId === t.externalThreadId,
+          createdAt: s.createdAt, lastCustomerMessageAt: s.lastCustomerMessageAt,
+          answered: !!a, answeredSimulated: a?.simulated ?? null, answeredAt: a?.at ?? null,
+        };
+      }),
+    };
+  }
+
   async list(orgId: string, filter: { status?: string; assignee?: string; q?: string; limit?: number } = {}) {
     const where: any = { orgId };
     if (filter.status) where.status = filter.status;

@@ -110,6 +110,14 @@ export class CsLeaController {
     return this.tickets.get(c.orgId, id);
   }
 
+  /** Zusammengehörige Kundenfälle (gleiche E-Mail/Bestellung, alle Threads/Postfächer) + bereits versendete Antworten. */
+  @Get('tickets/:id/related')
+  async relatedCases(@Headers('authorization') a: string, @Param('id') id: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'ticket:read');
+    return this.tickets.relatedCases(c.orgId, id);
+  }
+
   @Post('tickets/:id/messages')
   async appendMessage(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: any) {
     const c = await this.ctx(a);

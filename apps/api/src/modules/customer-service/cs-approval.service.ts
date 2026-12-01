@@ -36,7 +36,7 @@ const WAIT_EXEMPTION_REASONS = new Set([
 // begründung ersetzt NIEMALS eine dieser technischen Bedingungen. Unbekannte oder
 // unvollständige Bedingungen werden bei der Freigabe abgelehnt und im Gate als
 // „nicht erfüllt" behandelt (fail-safe → Ausführung blockiert).
-const CONDITION_TYPES = new Set(['staff_answered', 'escalation_completed', 'manual_check', 'ticket_status', 'order_not_shipped']);
+const CONDITION_TYPES = new Set(['staff_answered', 'escalation_completed', 'manual_check', 'ticket_status', 'order_not_shipped', 'distinct_concern']);
 // Verbindliche Obergrenze für Korrekturschleifen je Ticket; danach Eskalation an Kris.
 const MAX_REVISION_CYCLES = 3;
 
@@ -112,6 +112,9 @@ export class CsApprovalService {
       const t = await this.prisma.csTicket.findFirst({ where: { id: ticketId, orgId }, select: { metadata: true } });
       return !!t && (t.metadata as any)?.orderShipped !== true;
     }
+    // Erklärung von Grokbot: dieses Ticket ist ein ABWEICHENDES Anliegen (trotz gleicher Bestellung/Kunde)
+    // und darf zusätzlich beantwortet werden. Die Präsenz hebt den Doppelantwort-Schutz auf.
+    if (c.type === 'distinct_concern') return true;
     return false; // unbekannte/unvollständige Bedingung → nicht erfüllt (fail-safe)
   }
 
@@ -414,6 +417,22 @@ export class CsApprovalService {
     const approvedTypes = Array.isArray(approval!.approvedActions) ? (approval!.approvedActions as any[]).map((a) => a?.type) : [];
     checks.actionApproved = approvedTypes.includes(input.actionType);
     if (!checks.actionApproved) return block('aktion_nicht_freigegeben', checks);
+
+    // Doppelantwort-Schutz (Mehrfachanfragen): UNMITTELBAR vor Versand erneut prüfen, ob dasselbe
+    // Anliegen (gleiche Bestellung + gleicher Kunde) — auch über andere Threads/Postfächer —
+    // zwischenzeitlich bereits beantwortet wurde. Wenn ein Schwester-Ticket bereits eine
+    // Kundenantwort versendet hat → BLOCK (nur eine Antwort). Ausnahme: Grokbot hat ein
+    // ABWEICHENDES Anliegen bestätigt (requiredConditions {type:'distinct_concern'}) → zugelassen.
+    // Gilt nur für Kundenantworten (send_email) und nur bei vorhandener Bestellnummer+E-Mail.
+    if (input.actionType === 'send_email' && ticket!.customerEmail && ticket!.orderNumber) {
+      const siblings = await this.prisma.csTicket.findMany({ where: { orgId: bot.orgId, id: { not: ticket!.id }, customerEmail: { equals: ticket!.customerEmail, mode: 'insensitive' }, orderNumber: ticket!.orderNumber }, select: { id: true } });
+      if (siblings.length) {
+        const answered = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, ticketId: { in: siblings.map((s) => s.id) }, actionType: 'send_email', status: 'succeeded' }, select: { id: true } });
+        const distinctConcern = conds.some((c: any) => c?.type === 'distinct_concern');
+        checks.noDuplicateAnswer = !answered || distinctConcern;
+        if (answered && !distinctConcern) return block('anliegen_ggf_bereits_beantwortet', checks);
+      }
+    }
 
     // Adressänderung: Bestellstatus UNMITTELBAR vor Ausführung erneut prüfen.
     // (Produktiv: Live-Shopify-Check; Phase 1A: bekannter Status aus ticket.metadata.orderShipped.)
