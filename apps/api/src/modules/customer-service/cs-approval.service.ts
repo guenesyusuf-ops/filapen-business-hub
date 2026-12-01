@@ -6,6 +6,8 @@ import { CsAuthContext, CsBotContext } from './cs-auth';
 import { CsDraftService } from './cs-draft.service';
 import { CsService } from './cs.service';
 import { CsOrchestratorService } from './cs-orchestrator.service';
+import { CsOutlookService } from './cs-outlook.service';
+import { CsShopifyService } from './cs-shopify.service';
 import { computeKcReleaseSignature } from '../knowledge-center/kc-release.util';
 
 const DECISIONS = ['approved', 'revision_required', 'escalate_kris', 'escalate_yusuf', 'blocked'];
@@ -57,7 +59,18 @@ export class CsApprovalService {
     private readonly drafts: CsDraftService,
     private readonly cs: CsService,
     private readonly orchestrator: CsOrchestratorService,
+    private readonly outlook: CsOutlookService,
+    private readonly shopify: CsShopifyService,
   ) {}
+
+  /** Graph-Message-ID der letzten eingehenden Kundennachricht (für In-Thread-Reply). */
+  private async resolveReplyMessageId(orgId: string, ticketId: string): Promise<string | null> {
+    const msg = await this.prisma.csTicketMessage.findFirst({
+      where: { orgId, ticketId, direction: 'inbound', externalMessageId: { not: null } },
+      orderBy: { createdAt: 'desc' }, select: { externalMessageId: true },
+    });
+    return msg?.externalMessageId ?? null;
+  }
 
   /**
    * Grokbot reicht eine Prüfentscheidung ein. Identität kommt aus dem Token.
@@ -431,35 +444,80 @@ export class CsApprovalService {
     checks.operatingModeAllows = settings?.mode === 'test' || settings?.mode === 'production';
     if (!checks.operatingModeAllows) return block('einrichtungsmodus_kein_versand', checks);
 
-    // In Phase 1A keine echten Integrationen → immer simuliert (nie echter externer Effekt).
+    // Echter Effekt NUR im Produktivbetrieb (mode=production; Not-Aus ist bereits aus, Modus
+    // bereits geprüft) UND wenn die jeweilige ECHTE Integration verbunden + freigeschaltet ist.
+    // Im Einrichtungs-/Testmodus bleibt realEffect=false → alles simuliert, kein externer Effekt.
     const integrationKey = ACTION_INTEGRATION[input.actionType];
-    const integration = integrationKey ? await this.prisma.csIntegration.findFirst({ where: { orgId: bot.orgId, key: integrationKey } }) : null;
-    const realEffect = settings?.mode === 'production' && !!integration && integration.status === 'connected' && (integrationKey !== 'email' || settings?.emailSendEnabled);
-    // Weiterhin IMMER simuliert: kein echter externer Effekt während Einrichtung/Tests.
-    // Produktivschaltung (Schritt 4, nur mit ausdrücklicher Freigabe): hier je nach actionType
-    // die echte Aktion auslösen, wenn realEffect — Lieferadresse via
-    // CsShopifyService.updateShippingAddress (Bestellung + neue Adresse aus der Freigabe),
-    // E-Mail-Antwort via CsOutlookService.sendReply(ticket.mailbox, …). Bei Fehlschlag auf
-    // simuliert zurückfallen; ein fehlgeschlagener Produktiv-Versuch gilt NIE als Erfolg.
-    const simulated = true;
+    let realEffect = false;
+    if (settings?.mode === 'production') {
+      if (integrationKey === 'email') {
+        realEffect = !!settings?.emailSendEnabled && this.outlook.appConfigured() && !!ticket!.mailbox && !!(await this.outlook.getAccountByMailbox(bot.orgId, ticket!.mailbox));
+      } else if (integrationKey === 'shopify') {
+        const sh = await this.prisma.integration.findFirst({ where: { orgId: bot.orgId, type: 'shopify' as any } });
+        realEffect = !!sh && sh.status === 'connected' && ((sh.scopes as string[]) ?? []).includes('write_orders');
+      }
+    }
 
     // 7./8. Freigabe noch gültig und NICHT verwendet → atomar verbrauchen (Compare-and-Set).
+    // Verbrauch VOR der Aktion = Schutz gegen doppelte/parallele Ausführung (zusätzlich zur
+    // Idempotenz über idempotencyKey). Ein fehlgeschlagener Produktivversuch gibt die Freigabe
+    // NICHT wieder frei (verhindert unbeabsichtigte Wiederholung) — Wiederaufnahme nur via Neufreigabe.
     const consume = await this.prisma.csApproval.updateMany({ where: { id: approval!.id, valid: true, usedAt: null }, data: { usedAt: new Date() } });
     checks.approvalNotUsed = consume.count === 1;
     if (!checks.approvalNotUsed) return block('freigabe_bereits_verwendet', checks);
 
-    // Simulierte Ausführung erfolgreich abschließen.
     const exemptionUsed = waitExemptionApplies && !checks.waitElapsed;
+
+    // --- Ausführung: real (nur bei realEffect) sonst simuliert ---------------
+    let simulated = !realEffect;
+    let actionResult: any = null;
+    let fallbackReason: string | null = null;
+    if (realEffect) {
+      try {
+        if (integrationKey === 'email') {
+          const graphMessageId = await this.resolveReplyMessageId(bot.orgId, input.ticketId);
+          if (!graphMessageId) { simulated = true; fallbackReason = 'kein_thread_bezug'; }
+          else {
+            const r = await this.outlook.sendReply(bot.orgId, ticket!.mailbox!, graphMessageId, draft!.body ?? '');
+            if (!r.sent) throw new Error(r.error || 'email_send_failed');
+            actionResult = { sent: true, mailbox: ticket!.mailbox };
+          }
+        } else if (integrationKey === 'shopify' && isAddressAction) {
+          const act = (approval!.approvedActions as any[]).find((a) => a?.type === input.actionType) ?? {};
+          const orderExternalId = act.orderExternalId ?? (ticket!.metadata as any)?.orderExternalId ?? null;
+          const address = act.address ?? null;
+          if (!orderExternalId || !address) { simulated = true; fallbackReason = 'adresse_oder_bestellung_fehlt'; }
+          else {
+            const r = await this.shopify.updateShippingAddress(bot.orgId, String(orderExternalId), address, { botId: bot.botId, name: bot.name });
+            if (!r.ok) throw new Error(r.error || 'address_change_failed');
+            actionResult = { orderExternalId: String(orderExternalId), changed: true };
+          }
+        } else {
+          // Produktiv, aber dieser actionType hat (noch) keine echte Umsetzung → simulieren.
+          simulated = true; fallbackReason = 'keine_produktivaktion_fuer_typ';
+        }
+      } catch (e: any) {
+        // PRODUKTIVVERSUCH FEHLGESCHLAGEN → gilt NIEMALS als Erfolg. Execution 'failed',
+        // Entwurf NICHT auf 'sent', Ticket-Status unverändert.
+        const error = String(e?.message ?? e).slice(0, 200);
+        await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'failed', simulated: false, approvalId: approval!.id, detail: { reason: 'produktivaktion_fehlgeschlagen', error, realEffect: true, checks }, completedAt: new Date() } });
+        await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.failed', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: `${input.actionType} PRODUKTIV fehlgeschlagen: ${error}`, metadata: { realEffect: true, error } });
+        return { allowed: false, failed: true, simulated: false, reason: 'produktivaktion_fehlgeschlagen', error, executionId: execId, checks };
+      }
+    }
+
+    // Erfolg (real ODER simuliert) abschließen.
+    const effectReason = simulated ? (fallbackReason ? `simuliert_${fallbackReason}` : 'simuliert') : 'ausgefuehrt';
     await this.prisma.$transaction([
-      this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated, approvalId: approval!.id, detail: { reason: 'simulated', realEffect, waitExemption: exemptionUsed, waitExemptionReason: exemptionUsed ? approval!.waitExemptionReason : null, checks }, completedAt: new Date() } }),
+      this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated, approvalId: approval!.id, detail: { reason: effectReason, realEffect, result: actionResult, waitExemption: exemptionUsed, waitExemptionReason: exemptionUsed ? approval!.waitExemptionReason : null, checks }, completedAt: new Date() } }),
       this.prisma.csDraft.update({ where: { id: draft!.id }, data: { status: 'sent' } }),
       this.prisma.csTicket.update({ where: { id: input.ticketId }, data: { status: 'waiting_for_customer' } }),
     ]);
     await this.audit.log(bot.orgId, {
-      actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.simulated', entityType: 'execution', entityId: execId, ticketId: input.ticketId,
-      summary: `${input.actionType} simuliert ausgeführt (Freigabe ${approval!.id})${exemptionUsed ? ` · Wartezeit-Ausnahme: ${approval!.waitExemptionReason}` : ''}`,
+      actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: simulated ? 'execution.simulated' : 'execution.executed', entityType: 'execution', entityId: execId, ticketId: input.ticketId,
+      summary: `${input.actionType} ${simulated ? 'simuliert' : 'PRODUKTIV ausgeführt'} (Freigabe ${approval!.id})${exemptionUsed ? ` · Wartezeit-Ausnahme: ${approval!.waitExemptionReason}` : ''}`,
       metadata: { simulated, realEffect, waitExemption: exemptionUsed, waitExemptionReason: exemptionUsed ? approval!.waitExemptionReason : null },
     });
-    return { allowed: true, simulated, executionId: execId, waitExemptionUsed: exemptionUsed, checks };
+    return { allowed: true, simulated, executionId: execId, realEffect, waitExemptionUsed: exemptionUsed, checks };
   }
 }

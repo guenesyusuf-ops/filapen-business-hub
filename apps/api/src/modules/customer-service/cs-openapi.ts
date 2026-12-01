@@ -9,7 +9,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
     openapi: '3.1.0',
     info: {
       title: 'Filapen KI-Kundenservice — Bot API (Lea + Grokbot)',
-      version: '1.6.1-phase3-shopify',
+      version: '1.7.0-phase4-live-wiring',
       description:
         'Getrennte Bot-Identitäten (csb_-Token, nur SHA-256-Hash gespeichert). Identität kommt ausschließlich aus dem Token. ' +
         'Lea (Rolle lea): operativer Service — Tickets, Entwürfe, Prüfanforderung, Mitarbeiteranfragen, Aktionsanforderung, automatische Auftragsannahme. ' +
@@ -77,7 +77,8 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
           description: 'Prüft in dieser Reihenfolge: Not-Aus, Ticket/Entwurf-Zuordnung, gültige & unbenutzte Grokbot-Freigabe (keine Selbstfreigabe), unveränderte Entwurfsversion, Prüfsumme, keine neue Kundennachricht, unveränderte Wissensversionen, unveränderte vollständige KC-Release-Signatur (jede Release-Änderung erzwingt Neufreigabe), erfüllte strukturierte Pflichtbedingungen, Aktion ausdrücklich freigegeben, (bei Adressänderung) Bestellstatus, Wartezeit/Ausnahme, Betriebsmodus, atomarer Freigabe-Verbrauch. idempotencyKey verhindert doppelte Ausführung. ' +
             'Vollständige Block-Gründe: not_aus_aktiv, ticket_draft_mismatch, keine_gueltige_grokbot_freigabe, entwurf_veraendert, pruefsumme_abweichung, neue_kundennachricht, wissen_geaendert, wissen_release_geaendert, bedingung_nicht_erfuellt, aktion_nicht_freigegeben, bestellung_bereits_versendet, wartezeit_nicht_abgelaufen, einrichtungsmodus_kein_versand, freigabe_bereits_verwendet. ' +
             'Pflichtbedingungen: unbekannte/unvollständige/unbestätigte Bedingungen gelten als NICHT erfüllt (fail-safe → Block). Eine Freitextbegründung ersetzt niemals eine strukturierte Bedingung. ' +
-            'Wartezeit-Ausnahme: eine von Grokbot freigegebene zeitkritische Kundenantwort (waitExemption) hebt die 60-Minuten-Sperre für diese Antwort auf — unabhängig vom Aktionstyp. Der Bestellstatus wird nur für die ECHTE Adressänderung unmittelbar vorher erneut geprüft. In Phase 1C immer simuliert.',
+            'Wartezeit-Ausnahme: eine von Grokbot freigegebene zeitkritische Kundenantwort (waitExemption) hebt die 60-Minuten-Sperre für diese Antwort auf — unabhängig vom Aktionstyp. Der Bestellstatus wird nur für die ECHTE Adressänderung unmittelbar vorher erneut geprüft. ' +
+            'Ausführung: Im Einrichtungs-/Testmodus und bei aktivem Not-Aus IMMER simuliert. Echter Effekt NUR bei mode=production + verbundener Integration + Freischaltung (E-Mail: emailSendEnabled + konfiguriertes Empfängerpostfach → Antwort via Outlook im Originalthread; Adressänderung: Shopify verbunden + write_orders + approvedActions mit {orderExternalId,address} → Shopify-Schreibzugriff). Freigabe wird VOR der Aktion atomar verbraucht (Schutz gegen Doppelausführung); ein fehlgeschlagener Produktivversuch gilt NIE als Erfolg (Execution=failed, Entwurf nicht „sent“, keine Freigabe-Rückgabe). Antwort enthält {allowed, simulated, realEffect, executionId} bzw. bei Fehlschlag {allowed:false, failed:true}.',
           requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/ExecuteInput' } } } },
           responses: { '200': { description: 'Ergebnis: {allowed|idempotent, simulated, reason?, checks}' }, '403': err(403, 'Falsche Rolle/Recht') },
         },
