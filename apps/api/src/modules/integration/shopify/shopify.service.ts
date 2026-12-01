@@ -69,7 +69,7 @@ export class ShopifyService {
     // Note: after adding write scopes, the user MUST disconnect+reconnect Shopify so the
     // new access token is issued with the new permissions (Shopify caches the grant).
     const scopes =
-      'read_orders,read_products,read_inventory,read_reports,read_analytics,read_customers,write_merchant_managed_fulfillment_orders';
+      'read_orders,write_orders,read_products,read_inventory,read_reports,read_analytics,read_customers,write_merchant_managed_fulfillment_orders';
     const redirectUri = `${apiUrl}/api/auth/shopify/callback`;
 
     const params = new URLSearchParams({
@@ -2286,5 +2286,123 @@ export class ShopifyService {
       this.rateLimiters.set(shopDomain, limiter);
     }
     return limiter;
+  }
+
+  // =========================================================================
+  // Kundenservice (CS) — Lese-/Schreibzugriffe über die BESTEHENDE Integration.
+  // Reine Erweiterung (keine Parallel-Integration): nutzt dieselbe
+  // Integration-Tabelle, decryptCredentials und den vorhandenen HTTP-Client.
+  // =========================================================================
+
+  /** Zugangsdaten der bestehenden Shopify-Integration (oder null, wenn nicht verbunden). */
+  private async csCreds(orgId: string): Promise<{ accessToken: string; shopDomain: string } | null> {
+    const integration = await this.prisma.integration.findFirst({ where: { orgId, type: 'shopify' } });
+    if (!integration || integration.status !== 'connected') return null;
+    try {
+      const { accessToken, shopDomain } = this.decryptCredentials(integration.credentials as Record<string, string>);
+      return { accessToken, shopDomain };
+    } catch {
+      return null;
+    }
+  }
+
+  private csMapOrder(o: any) {
+    const f = (o.fulfillments ?? []).map((x: any) => ({
+      status: x.status ?? null,
+      shipmentStatus: x.shipment_status ?? null,
+      trackingNumber: (x.tracking_numbers && x.tracking_numbers[0]) ?? x.tracking_number ?? null,
+      trackingUrl: (x.tracking_urls && x.tracking_urls[0]) ?? x.tracking_url ?? null,
+      trackingCompany: x.tracking_company ?? null,
+      createdAt: x.created_at ?? null,
+    }));
+    const a = o.shipping_address ?? null;
+    return {
+      id: String(o.id),
+      name: o.name ?? null,
+      createdAt: o.created_at ?? null,
+      email: o.email ?? o.contact_email ?? null,
+      customerName: a?.name ?? ([o.customer?.first_name, o.customer?.last_name].filter(Boolean).join(' ') || null),
+      financialStatus: o.financial_status ?? null,
+      fulfillmentStatus: o.fulfillment_status ?? null,
+      cancelledAt: o.cancelled_at ?? null,
+      totalPrice: o.total_price ?? null,
+      currency: o.currency ?? null,
+      fulfillments: f,
+      shippingAddress: a
+        ? { name: a.name ?? null, company: a.company ?? null, address1: a.address1 ?? null, address2: a.address2 ?? null, zip: a.zip ?? null, city: a.city ?? null, province: a.province ?? null, country: a.country ?? null, countryCode: a.country_code ?? null, phone: a.phone ?? null }
+        : null,
+    };
+  }
+
+  /** CS: Bestellungen anhand Bestellnummer ODER E-Mail finden (nur lesend). */
+  async csFindOrders(orgId: string, q: { orderNumber?: string; email?: string; limit?: number }): Promise<{ connected: boolean; orders: any[] }> {
+    const creds = await this.csCreds(orgId);
+    if (!creds) return { connected: false, orders: [] };
+    const limit = Math.min(Math.max(q.limit ?? 10, 1), 50);
+    const params = new URLSearchParams({ status: 'any', limit: String(limit) });
+    if (q.orderNumber) params.set('name', q.orderNumber.trim());
+    else if (q.email) params.set('email', q.email.trim().toLowerCase());
+    else return { connected: true, orders: [] };
+    const data = await this.shopifyApiGet<{ orders: any[] }>(creds.shopDomain, creds.accessToken, `/admin/api/2024-01/orders.json?${params.toString()}`);
+    return { connected: true, orders: (data.orders ?? []).map((o) => this.csMapOrder(o)) };
+  }
+
+  /** CS: Einzelne Bestellung mit Status/Zahlung/Versand/Tracking/Lieferadresse (nur lesend). */
+  async csGetOrderStatus(orgId: string, orderExternalId: string): Promise<{ connected: boolean; order: any | null }> {
+    const creds = await this.csCreds(orgId);
+    if (!creds) return { connected: false, order: null };
+    const id = String(orderExternalId).replace(/[^0-9]/g, '');
+    if (!id) return { connected: true, order: null };
+    try {
+      const data = await this.shopifyApiGet<{ order: any }>(creds.shopDomain, creds.accessToken, `/admin/api/2024-01/orders/${id}.json`);
+      return { connected: true, order: data.order ? this.csMapOrder(data.order) : null };
+    } catch {
+      return { connected: true, order: null };
+    }
+  }
+
+  /**
+   * CS: Lieferadresse einer Bestellung ändern (ECHTER Schreibzugriff, write_orders-Scope nötig).
+   * Wird AUSSCHLIESSLICH von der zentralen Freigabekontrolle (cs-approval) im Produktivbetrieb
+   * aufgerufen — niemals direkt von Bots und nicht während der Tests (Gate simuliert).
+   */
+  async csUpdateShippingAddress(orgId: string, orderExternalId: string, address: Record<string, any>): Promise<{ ok: boolean; order?: any; error?: string }> {
+    const creds = await this.csCreds(orgId);
+    if (!creds) return { ok: false, error: 'not_connected' };
+    const id = String(orderExternalId).replace(/[^0-9]/g, '');
+    if (!id) return { ok: false, error: 'invalid_order_id' };
+    const shipping_address: Record<string, any> = {};
+    for (const k of ['name', 'company', 'address1', 'address2', 'zip', 'city', 'province', 'country', 'country_code', 'phone']) {
+      if (address[k] != null) shipping_address[k] = address[k];
+    }
+    try {
+      const data = await this.shopifyApiPut<{ order: any }>(creds.shopDomain, creds.accessToken, `/admin/api/2024-01/orders/${id}.json`, { order: { id: Number(id), shipping_address } });
+      return { ok: true, order: data.order ? this.csMapOrder(data.order) : undefined };
+    } catch (e: any) {
+      return { ok: false, error: String(e?.message ?? e).slice(0, 200) };
+    }
+  }
+
+  private async shopifyApiPut<T>(shopDomain: string, accessToken: string, path: string, body: unknown): Promise<T> {
+    const rateLimiter = this.getRateLimiter(shopDomain);
+    await rateLimiter.waitIfNeeded();
+    const response = await fetch(`https://${shopDomain}${path}`, {
+      method: 'PUT',
+      headers: { 'X-Shopify-Access-Token': accessToken, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(STANDARD_EXTERNAL_TIMEOUT_MS),
+    });
+    rateLimiter.updateFromHeaders(Object.fromEntries(response.headers.entries()));
+    if (response.status === 429) {
+      const retryAfter = response.headers.get('Retry-After');
+      rateLimiter.handleTooManyRequests(retryAfter ? parseFloat(retryAfter) : undefined);
+      await rateLimiter.waitIfNeeded();
+      return this.shopifyApiPut(shopDomain, accessToken, path, body);
+    }
+    if (!response.ok) {
+      const errorBody = await response.text();
+      throw new InternalServerErrorException(`Shopify API PUT error ${response.status}: ${errorBody}`);
+    }
+    return response.json() as Promise<T>;
   }
 }

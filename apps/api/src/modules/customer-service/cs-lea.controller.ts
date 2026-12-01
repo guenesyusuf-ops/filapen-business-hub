@@ -6,6 +6,7 @@ import { CsApprovalService } from './cs-approval.service';
 import { CsStaffService } from './cs-staff.service';
 import { CsService } from './cs.service';
 import { CsOrchestratorService } from './cs-orchestrator.service';
+import { CsShopifyService } from './cs-shopify.service';
 
 /**
  * Lea (operativer Kundenservice). Rolle "lea". Darf Tickets dokumentieren,
@@ -22,6 +23,7 @@ export class CsLeaController {
     private readonly staff: CsStaffService,
     private readonly cs: CsService,
     private readonly orchestrator: CsOrchestratorService,
+    private readonly shopify: CsShopifyService,
   ) {}
 
   private async ctx(authHeader: string) {
@@ -155,5 +157,22 @@ export class CsLeaController {
     const c = await this.ctx(a);
     this.botAuth.assertScope(c, 'action:request');
     return this.approvals.requestExecution(c, body);
+  }
+
+  // --- Shopify-Bestelldaten (nur LESEND, bestehende Integration) ------------
+  /** Bestellungen anhand Bestellnummer ODER E-Mail finden (Status/Zahlung/Versand/Tracking/Adresse). */
+  @Get('shopify/orders')
+  async shopifyOrders(@Headers('authorization') a: string, @Query('orderNumber') orderNumber?: string, @Query('email') email?: string, @Query('limit') limit?: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'ticket:read');
+    return this.shopify.findOrders(c.orgId, { orderNumber, email, limit: limit ? parseInt(limit, 10) : undefined });
+  }
+
+  /** Einzelne Bestellung mit Status/Zahlung/Versand/Tracking-Link/Lieferadresse. */
+  @Get('shopify/orders/:id')
+  async shopifyOrder(@Headers('authorization') a: string, @Param('id') id: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'ticket:read');
+    return this.shopify.getOrderStatus(c.orgId, id);
   }
 }

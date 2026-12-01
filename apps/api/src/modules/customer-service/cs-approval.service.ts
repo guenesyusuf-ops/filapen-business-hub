@@ -435,7 +435,12 @@ export class CsApprovalService {
     const integrationKey = ACTION_INTEGRATION[input.actionType];
     const integration = integrationKey ? await this.prisma.csIntegration.findFirst({ where: { orgId: bot.orgId, key: integrationKey } }) : null;
     const realEffect = settings?.mode === 'production' && !!integration && integration.status === 'connected' && (integrationKey !== 'email' || settings?.emailSendEnabled);
-    // Phase 1A: externe Aktionen sind NICHT implementiert → niemals echter Effekt.
+    // Weiterhin IMMER simuliert: kein echter externer Effekt während Einrichtung/Tests.
+    // Produktivschaltung (Schritt 4, nur mit ausdrücklicher Freigabe): hier je nach actionType
+    // die echte Aktion auslösen, wenn realEffect — Lieferadresse via
+    // CsShopifyService.updateShippingAddress (Bestellung + neue Adresse aus der Freigabe),
+    // E-Mail-Antwort via CsOutlookService.sendReply(ticket.mailbox, …). Bei Fehlschlag auf
+    // simuliert zurückfallen; ein fehlgeschlagener Produktiv-Versuch gilt NIE als Erfolg.
     const simulated = true;
 
     // 7./8. Freigabe noch gültig und NICHT verwendet → atomar verbrauchen (Compare-and-Set).
