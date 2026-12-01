@@ -1,0 +1,168 @@
+import { ForbiddenException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { PrismaService } from '../../prisma/prisma.service';
+import { CsAuditService } from './cs-audit.service';
+import { CsTicketService } from './cs-ticket.service';
+import { CsAuthContext } from './cs-auth';
+
+/**
+ * Zentrale Outlook-Anbindung über Microsoft Graph (App-only / Client-Credentials).
+ *
+ * MANDANTENTRENNUNG: je Org ein Postfach (cs_email_accounts). Die zentralen App-Zugangsdaten
+ * stammen AUSSCHLIESSLICH aus der Serverumgebung (MS_GRAPH_TENANT_ID / MS_GRAPH_CLIENT_ID /
+ * MS_GRAPH_CLIENT_SECRET) — niemals hartcodiert, niemals in der DB, niemals geloggt.
+ *
+ * SICHERHEIT:
+ *  - Eingehende Mails werden NUR im Produktivbetrieb (mode=production), bei deaktiviertem
+ *    Not-Aus und ausdrücklich freigeschaltetem Postfach (inboundEnabled) abgerufen. Im
+ *    Einrichtungsmodus werden KEINE echten Kundendaten geladen.
+ *  - Das Versenden (sendReply) ist eine echte Kundenaktion und wird NICHT direkt exponiert;
+ *    es läuft ausschließlich über die serverseitige Freigabekontrolle (cs-approval). Lea/Grokbot
+ *    haben keinen direkten Schreibzugriff auf Graph.
+ */
+@Injectable()
+export class CsOutlookService {
+  private readonly logger = new Logger('CsOutlook');
+  private tokenCache?: { token: string; exp: number };
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: CsAuditService,
+    private readonly tickets: CsTicketService,
+  ) {}
+
+  /** Sind die zentralen App-Zugangsdaten in der Serverumgebung vorhanden? (nur Boolean) */
+  appConfigured(): boolean {
+    return !!(process.env.MS_GRAPH_TENANT_ID && process.env.MS_GRAPH_CLIENT_ID && process.env.MS_GRAPH_CLIENT_SECRET);
+  }
+
+  async getAccount(orgId: string) {
+    return this.prisma.csEmailAccount.findUnique({ where: { orgId } });
+  }
+
+  /** Nur-Lese-Status (keine Geheimnisse): App konfiguriert? Postfach? Freischaltung? Letzter Sync? */
+  async status(orgId: string) {
+    const acct = await this.getAccount(orgId);
+    return {
+      provider: 'microsoft',
+      appConfigured: this.appConfigured(),
+      account: acct
+        ? { mailbox: acct.mailbox, inboundEnabled: acct.inboundEnabled, lastSyncedAt: acct.lastSyncedAt, lastMessageReceivedAt: acct.lastMessageReceivedAt, lastSyncError: acct.lastSyncError }
+        : null,
+    };
+  }
+
+  /** Postfach konfigurieren/freischalten (Owner/Admin). Speichert KEINE Zugangsdaten. */
+  async setAccount(ctx: CsAuthContext, input: { mailbox?: string; inboundEnabled?: boolean }) {
+    const existing = await this.getAccount(ctx.orgId);
+    const mailbox = (input.mailbox ?? existing?.mailbox ?? '').trim();
+    if (!mailbox) throw new ForbiddenException('mailbox erforderlich');
+    const acct = await this.prisma.csEmailAccount.upsert({
+      where: { orgId: ctx.orgId },
+      create: { orgId: ctx.orgId, mailbox, inboundEnabled: input.inboundEnabled ?? false, createdBy: ctx.userId, createdByName: ctx.name },
+      update: { mailbox, inboundEnabled: input.inboundEnabled ?? existing?.inboundEnabled ?? false },
+    });
+    await this.audit.log(ctx.orgId, { actorType: 'user', actorId: ctx.userId, actorName: ctx.name, action: 'email.account_configured', entityType: 'email', entityId: acct.id, summary: `Postfach gesetzt (inbound=${acct.inboundEnabled})` });
+    return this.status(ctx.orgId);
+  }
+
+  // --- Microsoft Graph HTTP ---------------------------------------------------
+  private async token(): Promise<string> {
+    if (this.tokenCache && this.tokenCache.exp > Date.now() + 60_000) return this.tokenCache.token;
+    const tenant = process.env.MS_GRAPH_TENANT_ID, cid = process.env.MS_GRAPH_CLIENT_ID, sec = process.env.MS_GRAPH_CLIENT_SECRET;
+    if (!tenant || !cid || !sec) throw new ServiceUnavailableException('Microsoft-Graph-App nicht konfiguriert (MS_GRAPH_*).');
+    const form = new URLSearchParams({ client_id: cid, client_secret: sec, grant_type: 'client_credentials', scope: 'https://graph.microsoft.com/.default' });
+    const res = await fetch(`https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form.toString(), signal: AbortSignal.timeout(15000) });
+    if (!res.ok) throw new ServiceUnavailableException(`Microsoft-Graph-Token fehlgeschlagen (${res.status})`);
+    const j: any = await res.json();
+    this.tokenCache = { token: j.access_token, exp: Date.now() + (j.expires_in ?? 3600) * 1000 };
+    return j.access_token;
+  }
+
+  private async graph(method: string, path: string, body?: any): Promise<any> {
+    const tok = await this.token();
+    const res = await fetch('https://graph.microsoft.com/v1.0' + path, {
+      method,
+      headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) {
+      const t = await res.text().catch(() => '');
+      throw new Error(`graph_${res.status}: ${t.slice(0, 180)}`);
+    }
+    const ct = res.headers.get('content-type') ?? '';
+    return ct.includes('application/json') ? res.json() : null;
+  }
+
+  /** Verbindungstest (Owner/Admin, nur lesend): prüft App-Creds + Postfach-Zugriff, lädt KEINE Mails. */
+  async testConnection(orgId: string) {
+    const acct = await this.getAccount(orgId);
+    if (!acct) return { ok: false, reason: 'no_account' };
+    if (!this.appConfigured()) return { ok: false, reason: 'graph_not_configured' };
+    try {
+      const u = await this.graph('GET', `/users/${encodeURIComponent(acct.mailbox)}?$select=displayName,mail,userPrincipalName`);
+      await this.audit.log(orgId, { actorType: 'user', action: 'email.connection_test', entityType: 'email', summary: `OK: ${acct.mailbox}` });
+      return { ok: true, mailbox: acct.mailbox, displayName: u?.displayName ?? null };
+    } catch (e: any) {
+      return { ok: false, reason: 'graph_error', error: String(e?.message ?? e).slice(0, 180) };
+    }
+  }
+
+  /**
+   * Eingehende Mails abrufen → Tickets erzeugen/ergänzen. STRENG GATED: nur Produktivbetrieb,
+   * Not-Aus aus, Postfach freigeschaltet, App konfiguriert. Sonst passiert NICHTS (keine echten
+   * Kundendaten im Einrichtungsmodus).
+   */
+  async ingestInbox(orgId: string): Promise<{ ingested: number; reason?: string }> {
+    const settings = await this.prisma.csSettings.findUnique({ where: { orgId } });
+    const acct = await this.getAccount(orgId);
+    if (!acct || !acct.inboundEnabled) return { ingested: 0, reason: 'disabled' };
+    if (settings?.mode !== 'production' || settings?.killSwitch) return { ingested: 0, reason: 'not_production_or_notaus' };
+    if (!this.appConfigured()) return { ingested: 0, reason: 'graph_not_configured' };
+    try {
+      const since = acct.lastMessageReceivedAt ?? new Date(Date.now() - 24 * 3600 * 1000);
+      const filter = encodeURIComponent(`receivedDateTime gt ${since.toISOString()}`);
+      const data = await this.graph('GET', `/users/${encodeURIComponent(acct.mailbox)}/mailFolders/Inbox/messages?$top=25&$orderby=receivedDateTime%20asc&$filter=${filter}&$select=id,conversationId,subject,from,receivedDateTime,bodyPreview,internetMessageId`);
+      const msgs: any[] = data?.value ?? [];
+      let ingested = 0;
+      let maxTs = since;
+      for (const m of msgs) {
+        const from = m.from?.emailAddress ?? {};
+        await this.tickets.createOrAppend(
+          orgId,
+          { channel: 'email', customerName: from.name ?? undefined, customerEmail: from.address ?? undefined, subject: m.subject ?? undefined, body: m.bodyPreview ?? undefined, externalThreadId: m.conversationId ?? undefined, externalMessageId: m.id, receivedAt: m.receivedDateTime },
+          { name: 'Outlook' },
+          false,
+          { trusted: true },
+        );
+        ingested++;
+        const ts = new Date(m.receivedDateTime);
+        if (ts > maxTs) maxTs = ts;
+      }
+      await this.prisma.csEmailAccount.update({ where: { orgId }, data: { lastSyncedAt: new Date(), lastMessageReceivedAt: maxTs, lastSyncError: null, lastSyncErrorAt: null } });
+      if (ingested) await this.audit.log(orgId, { actorType: 'system', action: 'email.ingested', entityType: 'email', summary: `${ingested} Nachricht(en) aus Outlook` });
+      return { ingested };
+    } catch (e: any) {
+      await this.prisma.csEmailAccount.update({ where: { orgId }, data: { lastSyncError: String(e?.message ?? e).slice(0, 500), lastSyncErrorAt: new Date() } }).catch(() => undefined);
+      this.logger.warn(`ingestInbox fehlgeschlagen (${orgId})`);
+      return { ingested: 0, reason: 'error' };
+    }
+  }
+
+  /**
+   * Freigegebene Antwort IM RICHTIGEN THREAD versenden (Graph reply). Echte Kundenaktion —
+   * wird ausschließlich von der Freigabekontrolle (cs-approval) aufgerufen, nie direkt von Bots.
+   */
+  async sendReply(orgId: string, graphMessageId: string, bodyHtml: string): Promise<{ sent: boolean; error?: string }> {
+    const acct = await this.getAccount(orgId);
+    if (!acct) return { sent: false, error: 'no_account' };
+    if (!this.appConfigured()) return { sent: false, error: 'graph_not_configured' };
+    try {
+      await this.graph('POST', `/users/${encodeURIComponent(acct.mailbox)}/messages/${graphMessageId}/reply`, { message: { body: { contentType: 'HTML', content: bodyHtml } } });
+      await this.audit.log(orgId, { actorType: 'system', action: 'email.reply_sent', entityType: 'email', summary: `Antwort im Thread versendet (${acct.mailbox})` });
+      return { sent: true };
+    } catch (e: any) {
+      return { sent: false, error: String(e?.message ?? e).slice(0, 180) };
+    }
+  }
+}

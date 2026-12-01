@@ -48,7 +48,7 @@ export class CsTicketService {
    * "simulated" gekennzeichnet. Im Produktivbetrieb muss der Zeitstempel aus einer
    * vertrauenswürdigen Integration stammen (derzeit nicht angebunden → abgelehnt).
    */
-  private resolveReceivedAt(raw: string | undefined, mode: string, forceSimulated: boolean): { date: Date; source: string } {
+  private resolveReceivedAt(raw: string | undefined, mode: string, forceSimulated: boolean, trusted = false): { date: Date; source: string } {
     const SKEW_MS = 120_000; // 2 Min. Uhren-Toleranz
     const prod = mode === 'production' && !forceSimulated;
     if (raw == null || raw === '') {
@@ -59,7 +59,9 @@ export class CsTicketService {
     if (d.getTime() - Date.now() > SKEW_MS) throw new BadRequestException('eingangszeit_in_zukunft: Eingangszeit darf nicht in der Zukunft liegen.');
     if (Date.now() - d.getTime() > 2 * 365 * 24 * 3600 * 1000) throw new BadRequestException('eingangszeit_unplausibel: Eingangszeit zu weit in der Vergangenheit.');
     if (prod) {
-      // Produktiv: ein frei übergebener Zeitstempel ist keine vertrauenswürdige Quelle.
+      // Produktiv: nur eine angebundene, vertrauenswürdige Integration (trusted) darf den
+      // Zeitstempel liefern; ein frei übergebener Zeitstempel wird weiterhin abgelehnt.
+      if (trusted) return { date: d, source: 'trusted' };
       throw new BadRequestException('eingangszeit_keine_vertrauensquelle: Im Produktivbetrieb muss die Eingangszeit aus einer angebundenen Integration stammen.');
     }
     return { date: d, source: 'simulated' };
@@ -95,13 +97,13 @@ export class CsTicketService {
    * an ein bestehendes Ticket an (Dedup über dedup_key / external_message_id).
    * Verhindert Doppeltickets. Im Einrichtungs-/Testmodus sind Tickets simuliert.
    */
-  async createOrAppend(orgId: string, input: InboundInput, actor: { name?: string | null }, forceSimulated: boolean) {
+  async createOrAppend(orgId: string, input: InboundInput, actor: { name?: string | null }, forceSimulated: boolean, opts: { trusted?: boolean } = {}) {
     const dedup = this.dedupKey(input);
     const simulated = forceSimulated ? true : input.simulated ?? true;
 
     // Eingangszeit serverseitig validieren (Zukunft/unplausibel → Ablehnung).
     const settings = await this.prisma.csSettings.findUnique({ where: { orgId } });
-    const received = this.resolveReceivedAt(input.receivedAt, settings?.mode ?? 'setup', forceSimulated);
+    const received = this.resolveReceivedAt(input.receivedAt, settings?.mode ?? 'setup', forceSimulated, opts.trusted === true);
 
     let ticket = dedup ? await this.prisma.csTicket.findFirst({ where: { orgId, dedupKey: dedup } }) : null;
     let created = false;

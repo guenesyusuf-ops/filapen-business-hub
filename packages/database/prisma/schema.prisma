@@ -5827,6 +5827,24 @@ model CsSettings {
   @@map("cs_settings")
 }
 
+model CsEmailAccount {
+  id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId                 String    @unique @map("org_id") @db.Uuid
+  provider              String    @default("microsoft") @db.VarChar(20)
+  mailbox               String    @db.VarChar(320)
+  inboundEnabled        Boolean   @default(false) @map("inbound_enabled")
+  lastSyncedAt          DateTime? @map("last_synced_at") @db.Timestamptz
+  lastMessageReceivedAt DateTime? @map("last_message_received_at") @db.Timestamptz
+  lastSyncError         String?   @map("last_sync_error") @db.VarChar(500)
+  lastSyncErrorAt       DateTime? @map("last_sync_error_at") @db.Timestamptz
+  createdBy             String?   @map("created_by") @db.Uuid
+  createdByName         String?   @map("created_by_name") @db.VarChar(255)
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt            DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@map("cs_email_accounts")
+}
+
 model CsBotCredential {
   id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   orgId         String    @map("org_id") @db.Uuid

@@ -4,6 +4,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { CsOrchestratorService } from './cs-orchestrator.service';
 import { CsStaffService } from './cs-staff.service';
 import { CsReportService } from './cs-report.service';
+import { CsOutlookService } from './cs-outlook.service';
 
 /**
  * Zeitgesteuerte Absicherung der Auftragssteuerung (Phase 1D, Punkt 6).
@@ -30,6 +31,7 @@ export class CsSchedulerService {
     private readonly orchestrator: CsOrchestratorService,
     private readonly staff: CsStaffService,
     private readonly reports: CsReportService,
+    private readonly outlook: CsOutlookService,
   ) {}
 
   @Cron(CronExpression.EVERY_5_MINUTES, { name: 'cs-orchestration-tick' })
@@ -50,8 +52,10 @@ export class CsSchedulerService {
     const reclaimed = await this.orchestrator.reclaimExpired(orgId);
     await this.staff.listFollowups(orgId, {}); // löst wiederkehrende Erinnerungen (rollOverdue) aus
     const dueExecutions = await this.enqueueDueExecutions(orgId);
+    // Posteingang abrufen — intern streng gated (nur Produktiv + freigeschaltet + Not-Aus aus).
+    const inbox = await this.outlook.ingestInbox(orgId).catch(() => ({ ingested: 0, reason: 'error' }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, dueExecutions, dailyReport };
+    return { reclaimed, dueExecutions, inbox, dailyReport };
   }
 
   /**

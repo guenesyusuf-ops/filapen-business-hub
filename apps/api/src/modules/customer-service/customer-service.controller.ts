@@ -10,6 +10,7 @@ import { CsAuditService } from './cs-audit.service';
 import { CsApprovalService } from './cs-approval.service';
 import { CsOrchestratorService } from './cs-orchestrator.service';
 import { CsSchedulerService } from './cs-scheduler.service';
+import { CsOutlookService } from './cs-outlook.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { buildCsOpenApi } from './cs-openapi';
 
@@ -30,6 +31,7 @@ export class CustomerServiceController {
     private readonly approvals: CsApprovalService,
     private readonly orchestrator: CsOrchestratorService,
     private readonly scheduler: CsSchedulerService,
+    private readonly outlook: CsOutlookService,
     private readonly prisma: PrismaService,
   ) {}
 
@@ -186,6 +188,38 @@ export class CustomerServiceController {
     assertOwnerOrAdmin(ctx.role);
     const target = body?.target === 'lea' ? 'lea' : 'grokbot';
     return this.orchestrator.webhookConnectionTest(ctx.orgId, { type: 'human', name: ctx.name ?? ctx.email ?? 'owner' }, target);
+  }
+
+  // --- Outlook / Microsoft Graph (nur Owner/Admin) -------------------------
+  /** Status der Outlook-Anbindung (nur lesend, keine Geheimnisse). */
+  @Get('email-account')
+  async emailAccount(@Headers('authorization') a: string) {
+    const { orgId } = extractAuthContext(a, this.auth);
+    return this.outlook.status(orgId);
+  }
+
+  /** Postfach konfigurieren/freischalten. Speichert KEINE Zugangsdaten (App-Creds nur aus Env). */
+  @Post('email-account')
+  async setEmailAccount(@Headers('authorization') a: string, @Body() body: { mailbox?: string; inboundEnabled?: boolean }) {
+    const ctx = extractAuthContext(a, this.auth);
+    assertOwnerOrAdmin(ctx.role);
+    return this.outlook.setAccount(ctx, body ?? {});
+  }
+
+  /** Verbindungstest (nur lesend): App-Creds + Postfach-Zugriff, ohne Mails zu laden. */
+  @Post('email-account/test')
+  async testEmailAccount(@Headers('authorization') a: string) {
+    const ctx = extractAuthContext(a, this.auth);
+    assertOwnerOrAdmin(ctx.role);
+    return this.outlook.testConnection(ctx.orgId);
+  }
+
+  /** Manueller Posteingang-Abruf (gated: nur Produktiv + freigeschaltet + Not-Aus aus). */
+  @Post('email-account/ingest')
+  async ingestEmail(@Headers('authorization') a: string) {
+    const ctx = extractAuthContext(a, this.auth);
+    assertOwnerOrAdmin(ctx.role);
+    return this.outlook.ingestInbox(ctx.orgId);
   }
 
   @Get('audit')
