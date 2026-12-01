@@ -15,6 +15,13 @@ export default function CsApprovalsPage() {
   const [detail, setDetail] = useState<CsTicketDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const reloadDetail = () => { if (sel) csApi.getTicket(sel).then(setDetail).catch((e) => setError(e.message)); };
+  const releaseHuman = async (id: string) => {
+    setBusy(true); setError(null);
+    try { await csApi.humanReleaseApproval(id); reloadDetail(); }
+    catch (e: any) { setError(e.message ?? 'Fehler'); } finally { setBusy(false); }
+  };
 
   useEffect(() => {
     (async () => {
@@ -91,6 +98,18 @@ export default function CsApprovalsPage() {
                       )}
                       {latestApproval.waitExemption && (
                         <div className="text-[12px] text-[rgb(var(--color-warning))]">⏱ Wartezeit-Ausnahme aktiv: {latestApproval.waitExemptionReason ?? 'falsche Lieferadresse'} — 60-Minuten-Sperre entfällt für diese Adressänderung.</div>
+                      )}
+                      {/* Zusätzliche MENSCHLICHE Freigabe — serverseitig verbindlich vor jeder realen Aktion */}
+                      {latestApproval.decision === 'approved' && latestApproval.valid && !latestApproval.usedAt && (
+                        latestApproval.humanReleasedAt ? (
+                          <div className="text-[12px] text-[rgb(var(--color-success))] inline-flex items-center gap-1"><CheckCircle2 size={12} />Menschliche Freigabe erteilt{latestApproval.humanReleasedByName ? ' von ' + latestApproval.humanReleasedByName : ''} · {dt(latestApproval.humanReleasedAt)}</div>
+                        ) : (
+                          <div className="flex items-center gap-2 flex-wrap pt-1">
+                            <StatusPill tone="warn">Menschliche Freigabe ausstehend</StatusPill>
+                            <button className={buttonClass('primary', 'sm')} disabled={busy} onClick={() => releaseHuman(latestApproval.id)}>{busy ? 'Gebe frei…' : 'Menschlich freigeben'}</button>
+                            <span className="text-[11.5px] text-[var(--text-tertiary)]">Zwingend vor jeder realen Kundenaktion (nach Grokbots Freigabe).</span>
+                          </div>
+                        )
                       )}
                     </div>
                   )}

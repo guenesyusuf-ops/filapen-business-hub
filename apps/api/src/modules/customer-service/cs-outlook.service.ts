@@ -287,16 +287,23 @@ export class CsOutlookService {
    * (Graph reply). Echte Kundenaktion — wird ausschließlich von der Freigabekontrolle (cs-approval)
    * aufgerufen, nie direkt von Bots. Das Postfach stammt aus dem Ticket (ticket.mailbox).
    */
-  async sendReply(orgId: string, mailbox: string, graphMessageId: string, bodyHtml: string): Promise<{ sent: boolean; error?: string }> {
-    if (!this.appConfigured()) return { sent: false, error: 'graph_not_configured' };
+  async sendReply(orgId: string, mailbox: string, graphMessageId: string, bodyHtml: string): Promise<{ sent: boolean; error?: string; unclear?: boolean }> {
+    if (!this.appConfigured()) return { sent: false, unclear: false, error: 'graph_not_configured' };
     const acct = await this.getAccountByMailbox(orgId, mailbox);
-    if (!acct) return { sent: false, error: 'unknown_mailbox' };
+    if (!acct) return { sent: false, unclear: false, error: 'unknown_mailbox' };
     try {
       await this.graph('POST', `/users/${encodeURIComponent(acct.mailbox)}/messages/${graphMessageId}/reply`, { message: { body: { contentType: 'HTML', content: bodyHtml } } });
       await this.audit.log(orgId, { actorType: 'system', action: 'email.reply_sent', entityType: 'email', summary: `Antwort im Thread versendet (${acct.mailbox})` });
       return { sent: true };
     } catch (e: any) {
-      return { sent: false, error: String(e?.message ?? e).slice(0, 180) };
+      // UNKLARES Versandergebnis unterscheiden: bei 4xx (außer 429) steht fest, dass NICHT gesendet
+      // wurde (sicher wiederholbar). Bei Timeout/Netzwerkfehler/5xx/429 ist UNKLAR, ob die Mail raus
+      // ist → unclear=true (KEINE automatische Wiederholung; manuelle Klärung).
+      const msg = String(e?.message ?? e);
+      const mStatus = msg.match(/graph_(\d{3})/);
+      const status = mStatus ? parseInt(mStatus[1], 10) : null;
+      const definitiveFailure = status !== null && status >= 400 && status < 500 && status !== 429;
+      return { sent: false, unclear: !definitiveFailure, error: msg.slice(0, 180) };
     }
   }
 }

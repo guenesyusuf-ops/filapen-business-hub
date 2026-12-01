@@ -5813,6 +5813,7 @@ model CsSettings {
   simulatedAutomation      Boolean  @default(false) @map("simulated_automation")
   sandboxAutomation        Boolean  @default(false) @map("sandbox_automation")
   backlogEnabled           Boolean  @default(false) @map("backlog_enabled")
+  shopifyWriteEnabled      Boolean  @default(false) @map("shopify_write_enabled")
   lastActivationGrokbotAt  DateTime? @map("last_activation_grokbot_at") @db.Timestamptz
   lastActivationLeaAt      DateTime? @map("last_activation_lea_at") @db.Timestamptz
   // Veraltet (Phase 1D): nicht mehr Konfigurationsquelle — Webhooks kommen aus der Serverumgebung.
@@ -5980,6 +5981,9 @@ model CsApproval {
   valid             Boolean   @default(true)
   invalidatedReason String?   @map("invalidated_reason") @db.VarChar(120)
   usedAt            DateTime? @map("used_at") @db.Timestamptz
+  humanReleasedAt   DateTime? @map("human_released_at") @db.Timestamptz
+  humanReleasedBy   String?   @map("human_released_by") @db.Uuid
+  humanReleasedByName String? @map("human_released_by_name") @db.VarChar(255)
   createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
   ticket CsTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)

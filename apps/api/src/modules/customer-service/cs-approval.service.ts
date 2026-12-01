@@ -119,6 +119,22 @@ export class CsApprovalService {
   }
 
   /** Hub-Mitarbeiter bestätigt eine manual_check-Pflichtbedingung (protokolliert). */
+  /**
+   * ZUSÄTZLICHE MENSCHLICHE FREIGABE (Owner/Admin) nach Grokbots Freigabe. Serverseitig verbindliche
+   * Voraussetzung für jede REALE Kundenaktion (das Gate blockt ohne sie mit 'menschliche_freigabe_fehlt').
+   * Gebunden an die Freigabe (checksum-/entwurfsgebunden); wird die Freigabe entwertet, ist eine neue
+   * menschliche Freigabe nötig.
+   */
+  async humanRelease(ctx: CsAuthContext, approvalId: string) {
+    const approval = await this.prisma.csApproval.findFirst({ where: { id: approvalId, orgId: ctx.orgId } });
+    if (!approval) throw new NotFoundException('Freigabe nicht gefunden');
+    if (approval.decision !== 'approved') throw new BadRequestException('Nur genehmigte Freigaben können menschlich freigegeben werden.');
+    if (!approval.valid || approval.usedAt) throw new BadRequestException('Freigabe ist ungültig oder bereits verwendet.');
+    const updated = await this.prisma.csApproval.update({ where: { id: approval.id }, data: { humanReleasedAt: new Date(), humanReleasedBy: ctx.userId, humanReleasedByName: ctx.name } });
+    await this.audit.log(ctx.orgId, { actorType: 'user', actorId: ctx.userId, actorName: ctx.name, action: 'approval.human_released', entityType: 'approval', entityId: approval.id, ticketId: approval.ticketId, summary: `Menschliche Freigabe erteilt (Freigabe ${approval.id})` });
+    return { ok: true, approvalId: approval.id, humanReleasedAt: updated.humanReleasedAt };
+  }
+
   async confirmCondition(ctx: CsAuthContext, approvalId: string, conditionKey: string, note?: string) {
     const approval = await this.prisma.csApproval.findFirst({ where: { id: approvalId, orgId: ctx.orgId } });
     if (!approval) throw new NotFoundException('Freigabe nicht gefunden');
@@ -434,7 +450,7 @@ export class CsApprovalService {
     if (concernKey) {
       const siblings = await this.prisma.csTicket.findMany({ where: { orgId: bot.orgId, id: { not: ticket!.id }, customerEmail: { equals: ticket!.customerEmail!, mode: 'insensitive' }, orderNumber: ticket!.orderNumber ?? null }, select: { id: true } });
       if (siblings.length) {
-        const answered = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, ticketId: { in: siblings.map((s) => s.id) }, actionType: 'send_email', status: { in: ['sending', 'succeeded'] } }, select: { id: true } });
+        const answered = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, ticketId: { in: siblings.map((s) => s.id) }, actionType: 'send_email', status: { in: ['sending', 'succeeded', 'unknown'] } }, select: { id: true } });
         checks.noDuplicateAnswer = !answered;
         if (answered) return block('anliegen_ggf_bereits_beantwortet', checks);
       }
@@ -486,6 +502,7 @@ export class CsApprovalService {
         if (!graphMessageId) return block('produktiv_kein_thread_bezug', checks);
         realPlan = { kind: 'email', mailbox: ticket!.mailbox, graphMessageId };
       } else if (integrationKey === 'shopify') {
+        if (!(settings as any)?.shopifyWriteEnabled) return block('produktiv_shopify_schreibzugriff_nicht_aktiviert', checks);
         const sh = await this.prisma.integration.findFirst({ where: { orgId: bot.orgId, type: 'shopify' as any } });
         if (!sh || sh.status !== 'connected' || !((sh.scopes as string[]) ?? []).includes('write_orders')) return block('produktiv_shopify_nicht_bereit', checks);
         if (isAddressAction) {
@@ -500,6 +517,14 @@ export class CsApprovalService {
       }
     }
     const realEffect = realPlan !== null;
+
+    // ZUSÄTZLICHE MENSCHLICHE FREIGABE: vor JEDER realen Kundenaktion ist – nach Grokbots Freigabe –
+    // eine ausdrückliche Freigabe durch Owner/Admin (humanReleasedAt) zwingend. Serverseitig verbindlich;
+    // fehlt sie → Block. (Im Testmodus ohne realen Effekt nicht erforderlich.)
+    if (realPlan) {
+      checks.humanReleased = !!approval!.humanReleasedAt;
+      if (!approval!.humanReleasedAt) return block('menschliche_freigabe_fehlt', checks);
+    }
 
     // 7./8. Freigabe noch gültig und NICHT verwendet → atomar verbrauchen (Compare-and-Set).
     // Verbrauch VOR der Aktion = Schutz gegen doppelte/parallele Ausführung (zusätzlich zur
@@ -533,7 +558,18 @@ export class CsApprovalService {
             }
           }
           const r = await this.outlook.sendReply(bot.orgId, realPlan.mailbox, realPlan.graphMessageId, draft!.body ?? '');
-          if (!r.sent) throw new Error(r.error || 'email_send_failed');
+          if (!r.sent) {
+            const error = r.error || 'email_send_failed';
+            if (r.unclear) {
+              // UNKLARES Versandergebnis (Timeout/Netzwerk/5xx): KEINE automatische Wiederholung.
+              // Execution 'unknown' — das Anliegen bleibt über concernKey beansprucht (Index deckt
+              // 'unknown' mit ab) → ein erneuter Versand ist gesperrt, bis manuell geklärt.
+              await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'unknown', simulated: false, approvalId: approval!.id, detail: { reason: 'versandergebnis_unklar', error, realEffect: true, checks }, completedAt: new Date() } });
+              await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.unknown', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: `${input.actionType} Versandergebnis UNKLAR — keine Wiederholung: ${error}`, metadata: { realEffect: true, error } });
+              return { allowed: false, unclear: true, reason: 'versandergebnis_unklar', error, executionId: execId, checks };
+            }
+            throw new Error(error); // definitiver Fehler → generischer catch → 'failed', Anliegen freigegeben
+          }
           actionResult = { sent: true, mailbox: realPlan.mailbox };
         } else {
           const r = await this.shopify.updateShippingAddress(bot.orgId, realPlan.orderExternalId, realPlan.address, { botId: bot.botId, name: bot.name });
