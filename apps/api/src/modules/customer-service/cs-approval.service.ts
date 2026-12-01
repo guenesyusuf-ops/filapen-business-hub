@@ -119,22 +119,6 @@ export class CsApprovalService {
   }
 
   /** Hub-Mitarbeiter bestätigt eine manual_check-Pflichtbedingung (protokolliert). */
-  /**
-   * ZUSÄTZLICHE MENSCHLICHE FREIGABE (Owner/Admin) nach Grokbots Freigabe. Serverseitig verbindliche
-   * Voraussetzung für jede REALE Kundenaktion (das Gate blockt ohne sie mit 'menschliche_freigabe_fehlt').
-   * Gebunden an die Freigabe (checksum-/entwurfsgebunden); wird die Freigabe entwertet, ist eine neue
-   * menschliche Freigabe nötig.
-   */
-  async humanRelease(ctx: CsAuthContext, approvalId: string) {
-    const approval = await this.prisma.csApproval.findFirst({ where: { id: approvalId, orgId: ctx.orgId } });
-    if (!approval) throw new NotFoundException('Freigabe nicht gefunden');
-    if (approval.decision !== 'approved') throw new BadRequestException('Nur genehmigte Freigaben können menschlich freigegeben werden.');
-    if (!approval.valid || approval.usedAt) throw new BadRequestException('Freigabe ist ungültig oder bereits verwendet.');
-    const updated = await this.prisma.csApproval.update({ where: { id: approval.id }, data: { humanReleasedAt: new Date(), humanReleasedBy: ctx.userId, humanReleasedByName: ctx.name } });
-    await this.audit.log(ctx.orgId, { actorType: 'user', actorId: ctx.userId, actorName: ctx.name, action: 'approval.human_released', entityType: 'approval', entityId: approval.id, ticketId: approval.ticketId, summary: `Menschliche Freigabe erteilt (Freigabe ${approval.id})` });
-    return { ok: true, approvalId: approval.id, humanReleasedAt: updated.humanReleasedAt };
-  }
-
   async confirmCondition(ctx: CsAuthContext, approvalId: string, conditionKey: string, note?: string) {
     const approval = await this.prisma.csApproval.findFirst({ where: { id: approvalId, orgId: ctx.orgId } });
     if (!approval) throw new NotFoundException('Freigabe nicht gefunden');
@@ -517,14 +501,6 @@ export class CsApprovalService {
       }
     }
     const realEffect = realPlan !== null;
-
-    // ZUSÄTZLICHE MENSCHLICHE FREIGABE: vor JEDER realen Kundenaktion ist – nach Grokbots Freigabe –
-    // eine ausdrückliche Freigabe durch Owner/Admin (humanReleasedAt) zwingend. Serverseitig verbindlich;
-    // fehlt sie → Block. (Im Testmodus ohne realen Effekt nicht erforderlich.)
-    if (realPlan) {
-      checks.humanReleased = !!approval!.humanReleasedAt;
-      if (!approval!.humanReleasedAt) return block('menschliche_freigabe_fehlt', checks);
-    }
 
     // 7./8. Freigabe noch gültig und NICHT verwendet → atomar verbrauchen (Compare-and-Set).
     // Verbrauch VOR der Aktion = Schutz gegen doppelte/parallele Ausführung (zusätzlich zur

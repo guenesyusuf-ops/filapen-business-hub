@@ -92,7 +92,7 @@ export interface CsTicket {
 
 export interface CsMessage { id: string; direction: string; author: string; externalMessageId: string | null; subject: string | null; body: string | null; attachments: any; receivedAt: string | null; createdAt: string; }
 export interface CsDraft { id: string; draftGroupId: string; versionNum: number; customerMessageId: string | null; subject: string | null; body: string | null; recipients: any; attachments: any; plannedActions: any; knowledgeRefs: any; checksum: string; status: string; createdByBotId: string | null; createdAt: string; }
-export interface CsApproval { id: string; draftId: string; draftGroupId: string; draftVersionNum: number; decision: string; checksum: string | null; approvedActions: any; reviewedKnowledge: any; requiredConditions: any; reviewerBotRole: string | null; correctionNotes: string | null; valid: boolean; invalidatedReason: string | null; usedAt: string | null; createdAt: string; kcReleaseSig?: string | null; waitExemption?: boolean; waitExemptionReason?: string | null; humanReleasedAt?: string | null; humanReleasedByName?: string | null; }
+export interface CsApproval { id: string; draftId: string; draftGroupId: string; draftVersionNum: number; decision: string; checksum: string | null; approvedActions: any; reviewedKnowledge: any; requiredConditions: any; reviewerBotRole: string | null; correctionNotes: string | null; valid: boolean; invalidatedReason: string | null; usedAt: string | null; createdAt: string; kcReleaseSig?: string | null; waitExemption?: boolean; waitExemptionReason?: string | null; }
 export interface CsExecution { id: string; approvalId: string | null; idempotencyKey: string; actionType: string; status: string; simulated: boolean; detail: any; createdAt: string; completedAt: string | null; }
 export interface CsTicketDetail extends CsTicket { messages: CsMessage[]; drafts: CsDraft[]; approvals: CsApproval[]; staffRequests: CsStaffRequest[]; executions: CsExecution[]; }
 
@@ -129,7 +129,6 @@ export const csApi = {
   integrationTest: (key: string, mailbox?: string) => call<CsIntegrationTestResult>(`/integrations/${key}/test`, { method: 'POST', body: JSON.stringify(mailbox ? { mailbox } : {}) }),
   listTickets: (filter: { status?: string; assignee?: string; q?: string } = {}) => call<CsTicket[]>(`/tickets${qs(filter)}`),
   getTicket: (id: string) => call<CsTicketDetail>(`/tickets/${id}`),
-  humanReleaseApproval: (approvalId: string) => call<{ ok: boolean; approvalId: string; humanReleasedAt: string }>(`/approvals/${approvalId}/human-release`, { method: 'POST' }),
   listStaffRequests: (filter: { assignee?: string; status?: string } = {}) => call<CsStaffRequest[]>(`/staff-requests${qs(filter)}`),
   answerStaffRequest: (id: string, answer: string) => call(`/staff-requests/${id}/answer`, { method: 'POST', body: JSON.stringify({ answer }) }),
   listFollowups: (status?: string) => call<CsFollowup[]>(`/followups${qs({ status })}`),

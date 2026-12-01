@@ -146,14 +146,6 @@ export class CustomerServiceController {
     return this.cs.systemStatus(orgId);
   }
 
-  /** Zusätzliche MENSCHLICHE Freigabe nach Grokbots Freigabe — Pflicht vor jeder realen Aktion (Owner/Admin). */
-  @Post('approvals/:id/human-release')
-  async humanRelease(@Headers('authorization') a: string, @Param('id') id: string) {
-    const ctx = extractAuthContext(a, this.auth);
-    assertOwnerOrAdmin(ctx.role);
-    return this.approvals.humanRelease(ctx, id);
-  }
-
   /** Pflichtbedingung (manual_check) einer Freigabe bestätigen (Owner/Admin). */
   @Post('approvals/:id/confirm-condition')
   async confirmCondition(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: { conditionKey: string; note?: string }) {

@@ -9,7 +9,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
     openapi: '3.1.0',
     info: {
       title: 'Filapen KI-Kundenservice — Bot API (Lea + Grokbot)',
-      version: '1.10.0-human-release',
+      version: '1.10.1-remove-human-release',
       description:
         'Getrennte Bot-Identitäten (csb_-Token, nur SHA-256-Hash gespeichert). Identität kommt ausschließlich aus dem Token. ' +
         'Lea (Rolle lea): operativer Service — Tickets, Entwürfe, Prüfanforderung, Mitarbeiteranfragen, Aktionsanforderung, automatische Auftragsannahme. ' +
@@ -77,8 +77,8 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
           tags: ['Lea'], operationId: 'leaExecute',
           summary: 'Freigegebene Aktion anfordern — serverseitige Freigabekontrolle (Gate) + Idempotenz',
           description: 'Prüft in dieser Reihenfolge: Not-Aus, Ticket/Entwurf-Zuordnung, gültige & unbenutzte Grokbot-Freigabe (keine Selbstfreigabe), unveränderte Entwurfsversion, Prüfsumme, keine neue Kundennachricht, unveränderte Wissensversionen, unveränderte vollständige KC-Release-Signatur (jede Release-Änderung erzwingt Neufreigabe), erfüllte strukturierte Pflichtbedingungen, Aktion ausdrücklich freigegeben, (bei Adressänderung) Bestellstatus, Wartezeit/Ausnahme, Betriebsmodus, atomarer Freigabe-Verbrauch. idempotencyKey verhindert doppelte Ausführung. ' +
-            'Vollständige Block-Gründe: not_aus_aktiv, ticket_draft_mismatch, keine_gueltige_grokbot_freigabe, entwurf_veraendert, pruefsumme_abweichung, neue_kundennachricht, wissen_geaendert, wissen_release_geaendert, bedingung_nicht_erfuellt, aktion_nicht_freigegeben, anliegen_ggf_bereits_beantwortet (Doppelantwort-Schutz; über distinct_concern aufhebbar), bestellung_bereits_versendet, wartezeit_nicht_abgelaufen, einrichtungsmodus_kein_versand, menschliche_freigabe_fehlt (zusätzliche Owner/Admin-Freigabe nach Grokbot, vor JEDER realen Aktion; via POST /approvals/{id}/human-release), produktiv_shopify_schreibzugriff_nicht_aktiviert, freigabe_bereits_verwendet, produktiv_* (fehlende Produktiv-Voraussetzung). ' +
-            'Zusätzliche menschliche Freigabe: realer Effekt erfordert IMMER eine humanReleasedAt auf der Freigabe (Owner/Admin). Unklares E-Mail-Versandergebnis (Timeout/Netzwerk/5xx): KEINE automatische Wiederholung — Execution-Status "unknown", Anliegen bleibt gesperrt (Re-Send blockiert) bis zur manuellen Klärung. Shopify-Schreibaktionen erfordern zusätzlich shopifyWriteEnabled=true. ' +
+            'Vollständige Block-Gründe: not_aus_aktiv, ticket_draft_mismatch, keine_gueltige_grokbot_freigabe, entwurf_veraendert, pruefsumme_abweichung, neue_kundennachricht, wissen_geaendert, wissen_release_geaendert, bedingung_nicht_erfuellt, aktion_nicht_freigegeben, anliegen_ggf_bereits_beantwortet (Doppelantwort-Schutz; über distinct_concern aufhebbar), bestellung_bereits_versendet, wartezeit_nicht_abgelaufen, einrichtungsmodus_kein_versand, produktiv_shopify_schreibzugriff_nicht_aktiviert, freigabe_bereits_verwendet, produktiv_* (fehlende Produktiv-Voraussetzung). ' +
+            'Nach Grokbots Freigabe erfolgt die automatische Ausführung über die zentrale Freigabekontrolle — KEINE zusätzliche menschliche Pflichtfreigabe. Unklares E-Mail-Versandergebnis (Timeout/Netzwerk/5xx): KEINE automatische Wiederholung — Execution-Status "unknown", Anliegen bleibt gesperrt (Re-Send blockiert) bis zur manuellen Klärung. Shopify-Schreibaktionen erfordern zusätzlich shopifyWriteEnabled=true. ' +
             'Pflichtbedingungen: unbekannte/unvollständige/unbestätigte Bedingungen gelten als NICHT erfüllt (fail-safe → Block). Eine Freitextbegründung ersetzt niemals eine strukturierte Bedingung. ' +
             'Wartezeit-Ausnahme: eine von Grokbot freigegebene zeitkritische Kundenantwort (waitExemption) hebt die 60-Minuten-Sperre für diese Antwort auf — unabhängig vom Aktionstyp. Der Bestellstatus wird nur für die ECHTE Adressänderung unmittelbar vorher erneut geprüft. ' +
             'Ausführung: Im Einrichtungs-/Testmodus und bei aktivem Not-Aus IMMER simuliert. Echter Effekt NUR bei mode=production + verbundener Integration + Freischaltung (E-Mail: emailSendEnabled + konfiguriertes Empfängerpostfach → Antwort via Outlook im Originalthread; Adressänderung: Shopify verbunden + write_orders + approvedActions mit {orderExternalId,address} → Shopify-Schreibzugriff). Freigabe wird VOR der Aktion atomar verbraucht (Schutz gegen Doppelausführung); ein fehlgeschlagener Produktivversuch gilt NIE als Erfolg (Execution=failed, Entwurf nicht „sent“, keine Freigabe-Rückgabe). Antwort enthält {allowed, simulated, realEffect, executionId} bzw. bei Fehlschlag {allowed:false, failed:true}.',
@@ -138,16 +138,6 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
           description: 'Sendet GENAU EINEN POST an die in der Serverumgebung hinterlegte Gegenstelle (gelesen aus GROKBOT_WEBHOOK_URL / GROKBOT_WEBHOOK_SECRET — niemals aus dem Request-Body). Authorization: Bearer <GROKBOT_WEBHOOK_SECRET>, Content-Type application/json, Body {"event":"connection_test"}. Keine Wiederholung; nur https; Weiterleitungen werden NICHT gefolgt (redirect:manual → keine Umleitung an andere Hosts); 8 s Timeout. Das Ergebnis enthält WEDER das Secret NOCH die vollständige URL (nur den Host). Ändert keine Tickets/Freigaben und aktiviert KEINE automatische Auftragsauslieferung. Authentifizierung: CS-Bot-Token (csb_). Berechtigung: Rolle grokbot + Recht draft:read.',
           security: [{ CsBotToken: [] }],
           responses: { '200': { description: 'Ergebnis des Verbindungstests', content: { 'application/json': { schema: { $ref: '#/components/schemas/WebhookConnectionTestResult' } } } }, '401': err(401, 'Token ungültig'), '403': err(403, 'Falsche Rolle/Recht') },
-        },
-      },
-      '/approvals/{id}/human-release': {
-        post: {
-          tags: ['Hub'], operationId: 'hubHumanRelease',
-          summary: 'Zusätzliche menschliche Freigabe nach Grokbot (Owner/Admin)',
-          description: 'Erteilt die serverseitig verbindliche menschliche Freigabe für eine genehmigte, gültige, noch nicht verwendete Grokbot-Freigabe. OHNE diese Freigabe blockiert das Gate jede REALE Kundenaktion (menschliche_freigabe_fehlt). An die Freigabe gebunden (checksum-/entwurfsgebunden) — wird die Freigabe entwertet, ist eine neue menschliche Freigabe nötig. Berechtigung: Owner/Admin.',
-          security: [{ HubJwt: [] }],
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-          responses: { '200': { description: '{ok, approvalId, humanReleasedAt}' }, '400': err(400, 'Freigabe ungültig/verwendet'), '401': err(401, 'Kein/ungültiges Token'), '403': err(403, 'Nur Owner/Admin'), '404': err(404, 'Freigabe nicht gefunden') },
         },
       },
       '/webhook-connection-test': {
