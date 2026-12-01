@@ -7,9 +7,10 @@ import { CsAuthContext } from './cs-auth';
 /**
  * Zentrale Outlook-Anbindung über Microsoft Graph (App-only / Client-Credentials).
  *
- * MANDANTENTRENNUNG: je Org ein Postfach (cs_email_accounts). Die zentralen App-Zugangsdaten
- * stammen AUSSCHLIESSLICH aus der Serverumgebung (MS_GRAPH_TENANT_ID / MS_GRAPH_CLIENT_ID /
- * MS_GRAPH_CLIENT_SECRET) — niemals hartcodiert, niemals in der DB, niemals geloggt.
+ * MANDANTENTRENNUNG: je Org ein ODER MEHRERE Postfächer (cs_email_accounts, eindeutig je
+ * (org_id, mailbox)). Die zentralen App-Zugangsdaten stammen AUSSCHLIESSLICH aus der
+ * Serverumgebung (MS_GRAPH_TENANT_ID / MS_GRAPH_CLIENT_ID / MS_GRAPH_CLIENT_SECRET) —
+ * niemals hartcodiert, niemals in der DB, niemals geloggt.
  *
  * SICHERHEIT:
  *  - Eingehende Mails werden NUR im Produktivbetrieb (mode=production), bei deaktiviertem
@@ -35,33 +36,36 @@ export class CsOutlookService {
     return !!(process.env.MS_GRAPH_TENANT_ID && process.env.MS_GRAPH_CLIENT_ID && process.env.MS_GRAPH_CLIENT_SECRET);
   }
 
-  async getAccount(orgId: string) {
-    return this.prisma.csEmailAccount.findUnique({ where: { orgId } });
+  /** Alle Postfächer der Org. */
+  async listAccounts(orgId: string) {
+    return this.prisma.csEmailAccount.findMany({ where: { orgId }, orderBy: { mailbox: 'asc' } });
   }
 
-  /** Nur-Lese-Status (keine Geheimnisse): App konfiguriert? Postfach? Freischaltung? Letzter Sync? */
+  /** Ein bestimmtes Postfach der Org (für Reply-Routing). */
+  async getAccountByMailbox(orgId: string, mailbox: string) {
+    return this.prisma.csEmailAccount.findFirst({ where: { orgId, mailbox } });
+  }
+
+  /** Nur-Lese-Status (keine Geheimnisse): App konfiguriert? Welche Postfächer? Freischaltung? Letzter Sync? */
   async status(orgId: string) {
-    const acct = await this.getAccount(orgId);
+    const accts = await this.listAccounts(orgId);
     return {
       provider: 'microsoft',
       appConfigured: this.appConfigured(),
-      account: acct
-        ? { mailbox: acct.mailbox, inboundEnabled: acct.inboundEnabled, lastSyncedAt: acct.lastSyncedAt, lastMessageReceivedAt: acct.lastMessageReceivedAt, lastSyncError: acct.lastSyncError }
-        : null,
+      accounts: accts.map((a) => ({ mailbox: a.mailbox, purpose: a.purpose, inboundEnabled: a.inboundEnabled, lastSyncedAt: a.lastSyncedAt, lastMessageReceivedAt: a.lastMessageReceivedAt, lastSyncError: a.lastSyncError })),
     };
   }
 
-  /** Postfach konfigurieren/freischalten (Owner/Admin). Speichert KEINE Zugangsdaten. */
-  async setAccount(ctx: CsAuthContext, input: { mailbox?: string; inboundEnabled?: boolean }) {
-    const existing = await this.getAccount(ctx.orgId);
-    const mailbox = (input.mailbox ?? existing?.mailbox ?? '').trim();
+  /** Postfach konfigurieren/freischalten (Owner/Admin). Mehrere je Org möglich. Speichert KEINE Zugangsdaten. */
+  async setAccount(ctx: CsAuthContext, input: { mailbox?: string; purpose?: string; inboundEnabled?: boolean }) {
+    const mailbox = (input.mailbox ?? '').trim().toLowerCase();
     if (!mailbox) throw new ForbiddenException('mailbox erforderlich');
-    const acct = await this.prisma.csEmailAccount.upsert({
-      where: { orgId: ctx.orgId },
-      create: { orgId: ctx.orgId, mailbox, inboundEnabled: input.inboundEnabled ?? false, createdBy: ctx.userId, createdByName: ctx.name },
-      update: { mailbox, inboundEnabled: input.inboundEnabled ?? existing?.inboundEnabled ?? false },
-    });
-    await this.audit.log(ctx.orgId, { actorType: 'user', actorId: ctx.userId, actorName: ctx.name, action: 'email.account_configured', entityType: 'email', entityId: acct.id, summary: `Postfach gesetzt (inbound=${acct.inboundEnabled})` });
+    const existing = await this.getAccountByMailbox(ctx.orgId, mailbox);
+    const purpose = input.purpose === 'marketing' ? 'marketing' : input.purpose === 'service' ? 'service' : existing?.purpose ?? 'service';
+    const acct = existing
+      ? await this.prisma.csEmailAccount.update({ where: { id: existing.id }, data: { purpose, inboundEnabled: input.inboundEnabled ?? existing.inboundEnabled } })
+      : await this.prisma.csEmailAccount.create({ data: { orgId: ctx.orgId, mailbox, purpose, inboundEnabled: input.inboundEnabled ?? false, createdBy: ctx.userId, createdByName: ctx.name } });
+    await this.audit.log(ctx.orgId, { actorType: 'user', actorId: ctx.userId, actorName: ctx.name, action: 'email.account_configured', entityType: 'email', entityId: acct.id, summary: `Postfach ${acct.mailbox} (${acct.purpose}, inbound=${acct.inboundEnabled})` });
     return this.status(ctx.orgId);
   }
 
@@ -94,18 +98,30 @@ export class CsOutlookService {
     return ct.includes('application/json') ? res.json() : null;
   }
 
-  /** Verbindungstest (Owner/Admin, nur lesend): prüft App-Creds + Postfach-Zugriff, lädt KEINE Mails. */
-  async testConnection(orgId: string) {
-    const acct = await this.getAccount(orgId);
-    if (!acct) return { ok: false, reason: 'no_account' };
-    if (!this.appConfigured()) return { ok: false, reason: 'graph_not_configured' };
+  /** Verbindungstest EINES Postfachs (nur lesend): App-Creds + Postfach-Zugriff, lädt KEINE Mails. */
+  private async testMailbox(orgId: string, mailbox: string) {
     try {
-      const u = await this.graph('GET', `/users/${encodeURIComponent(acct.mailbox)}?$select=displayName,mail,userPrincipalName`);
-      await this.audit.log(orgId, { actorType: 'user', action: 'email.connection_test', entityType: 'email', summary: `OK: ${acct.mailbox}` });
-      return { ok: true, mailbox: acct.mailbox, displayName: u?.displayName ?? null };
+      const u = await this.graph('GET', `/users/${encodeURIComponent(mailbox)}?$select=displayName,mail,userPrincipalName`);
+      await this.audit.log(orgId, { actorType: 'user', action: 'email.connection_test', entityType: 'email', summary: `OK: ${mailbox}` });
+      return { mailbox, ok: true, displayName: u?.displayName ?? null };
     } catch (e: any) {
-      return { ok: false, reason: 'graph_error', error: String(e?.message ?? e).slice(0, 180) };
+      return { mailbox, ok: false, reason: 'graph_error', error: String(e?.message ?? e).slice(0, 180) };
     }
+  }
+
+  /**
+   * Verbindungstest (Owner/Admin, nur lesend). Ohne mailbox werden ALLE konfigurierten
+   * Postfächer der Org getestet; mit mailbox genau dieses. Lädt KEINE Mails/sendet nichts.
+   */
+  async testConnection(orgId: string, mailbox?: string) {
+    if (!this.appConfigured()) return { ok: false, reason: 'graph_not_configured', results: [] as any[] };
+    const targets = mailbox
+      ? [{ mailbox: mailbox.trim().toLowerCase() }]
+      : await this.listAccounts(orgId);
+    if (targets.length === 0) return { ok: false, reason: 'no_account', results: [] as any[] };
+    const results = [];
+    for (const t of targets) results.push(await this.testMailbox(orgId, t.mailbox));
+    return { ok: results.every((r) => r.ok), results };
   }
 
   /**
@@ -113,50 +129,57 @@ export class CsOutlookService {
    * Not-Aus aus, Postfach freigeschaltet, App konfiguriert. Sonst passiert NICHTS (keine echten
    * Kundendaten im Einrichtungsmodus).
    */
-  async ingestInbox(orgId: string): Promise<{ ingested: number; reason?: string }> {
+  async ingestInbox(orgId: string): Promise<{ ingested: number; reason?: string; perMailbox?: Record<string, number> }> {
     const settings = await this.prisma.csSettings.findUnique({ where: { orgId } });
-    const acct = await this.getAccount(orgId);
-    if (!acct || !acct.inboundEnabled) return { ingested: 0, reason: 'disabled' };
     if (settings?.mode !== 'production' || settings?.killSwitch) return { ingested: 0, reason: 'not_production_or_notaus' };
     if (!this.appConfigured()) return { ingested: 0, reason: 'graph_not_configured' };
-    try {
-      const since = acct.lastMessageReceivedAt ?? new Date(Date.now() - 24 * 3600 * 1000);
-      const filter = encodeURIComponent(`receivedDateTime gt ${since.toISOString()}`);
-      const data = await this.graph('GET', `/users/${encodeURIComponent(acct.mailbox)}/mailFolders/Inbox/messages?$top=25&$orderby=receivedDateTime%20asc&$filter=${filter}&$select=id,conversationId,subject,from,receivedDateTime,bodyPreview,internetMessageId`);
-      const msgs: any[] = data?.value ?? [];
-      let ingested = 0;
-      let maxTs = since;
-      for (const m of msgs) {
-        const from = m.from?.emailAddress ?? {};
-        await this.tickets.createOrAppend(
-          orgId,
-          { channel: 'email', customerName: from.name ?? undefined, customerEmail: from.address ?? undefined, subject: m.subject ?? undefined, body: m.bodyPreview ?? undefined, externalThreadId: m.conversationId ?? undefined, externalMessageId: m.id, receivedAt: m.receivedDateTime },
-          { name: 'Outlook' },
-          false,
-          { trusted: true },
-        );
-        ingested++;
-        const ts = new Date(m.receivedDateTime);
-        if (ts > maxTs) maxTs = ts;
+    const accts = (await this.listAccounts(orgId)).filter((a) => a.inboundEnabled);
+    if (accts.length === 0) return { ingested: 0, reason: 'disabled' };
+
+    let total = 0;
+    const perMailbox: Record<string, number> = {};
+    for (const acct of accts) {
+      perMailbox[acct.mailbox] = 0;
+      try {
+        const since = acct.lastMessageReceivedAt ?? new Date(Date.now() - 24 * 3600 * 1000);
+        const filter = encodeURIComponent(`receivedDateTime gt ${since.toISOString()}`);
+        const data = await this.graph('GET', `/users/${encodeURIComponent(acct.mailbox)}/mailFolders/Inbox/messages?$top=25&$orderby=receivedDateTime%20asc&$filter=${filter}&$select=id,conversationId,subject,from,receivedDateTime,bodyPreview,internetMessageId`);
+        const msgs: any[] = data?.value ?? [];
+        let maxTs = since;
+        for (const m of msgs) {
+          const from = m.from?.emailAddress ?? {};
+          await this.tickets.createOrAppend(
+            orgId,
+            // mailbox = empfangendes Postfach → Reply geht später über dasselbe Postfach/denselben Thread.
+            { channel: 'email', mailbox: acct.mailbox, customerName: from.name ?? undefined, customerEmail: from.address ?? undefined, subject: m.subject ?? undefined, body: m.bodyPreview ?? undefined, externalThreadId: m.conversationId ?? undefined, externalMessageId: m.id, receivedAt: m.receivedDateTime },
+            { name: 'Outlook' },
+            false,
+            { trusted: true },
+          );
+          perMailbox[acct.mailbox]++;
+          total++;
+          const ts = new Date(m.receivedDateTime);
+          if (ts > maxTs) maxTs = ts;
+        }
+        await this.prisma.csEmailAccount.update({ where: { id: acct.id }, data: { lastSyncedAt: new Date(), lastMessageReceivedAt: maxTs, lastSyncError: null, lastSyncErrorAt: null } });
+      } catch (e: any) {
+        await this.prisma.csEmailAccount.update({ where: { id: acct.id }, data: { lastSyncError: String(e?.message ?? e).slice(0, 500), lastSyncErrorAt: new Date() } }).catch(() => undefined);
+        this.logger.warn(`ingestInbox fehlgeschlagen (${orgId}/${acct.mailbox})`);
       }
-      await this.prisma.csEmailAccount.update({ where: { orgId }, data: { lastSyncedAt: new Date(), lastMessageReceivedAt: maxTs, lastSyncError: null, lastSyncErrorAt: null } });
-      if (ingested) await this.audit.log(orgId, { actorType: 'system', action: 'email.ingested', entityType: 'email', summary: `${ingested} Nachricht(en) aus Outlook` });
-      return { ingested };
-    } catch (e: any) {
-      await this.prisma.csEmailAccount.update({ where: { orgId }, data: { lastSyncError: String(e?.message ?? e).slice(0, 500), lastSyncErrorAt: new Date() } }).catch(() => undefined);
-      this.logger.warn(`ingestInbox fehlgeschlagen (${orgId})`);
-      return { ingested: 0, reason: 'error' };
     }
+    if (total) await this.audit.log(orgId, { actorType: 'system', action: 'email.ingested', entityType: 'email', summary: `${total} Nachricht(en) aus Outlook (${accts.length} Postfach/Postfächer)` });
+    return { ingested: total, perMailbox };
   }
 
   /**
-   * Freigegebene Antwort IM RICHTIGEN THREAD versenden (Graph reply). Echte Kundenaktion —
-   * wird ausschließlich von der Freigabekontrolle (cs-approval) aufgerufen, nie direkt von Bots.
+   * Freigegebene Antwort IM RICHTIGEN THREAD über das URSPRÜNGLICHE EMPFÄNGERPOSTFACH versenden
+   * (Graph reply). Echte Kundenaktion — wird ausschließlich von der Freigabekontrolle (cs-approval)
+   * aufgerufen, nie direkt von Bots. Das Postfach stammt aus dem Ticket (ticket.mailbox).
    */
-  async sendReply(orgId: string, graphMessageId: string, bodyHtml: string): Promise<{ sent: boolean; error?: string }> {
-    const acct = await this.getAccount(orgId);
-    if (!acct) return { sent: false, error: 'no_account' };
+  async sendReply(orgId: string, mailbox: string, graphMessageId: string, bodyHtml: string): Promise<{ sent: boolean; error?: string }> {
     if (!this.appConfigured()) return { sent: false, error: 'graph_not_configured' };
+    const acct = await this.getAccountByMailbox(orgId, mailbox);
+    if (!acct) return { sent: false, error: 'unknown_mailbox' };
     try {
       await this.graph('POST', `/users/${encodeURIComponent(acct.mailbox)}/messages/${graphMessageId}/reply`, { message: { body: { contentType: 'HTML', content: bodyHtml } } });
       await this.audit.log(orgId, { actorType: 'system', action: 'email.reply_sent', entityType: 'email', summary: `Antwort im Thread versendet (${acct.mailbox})` });

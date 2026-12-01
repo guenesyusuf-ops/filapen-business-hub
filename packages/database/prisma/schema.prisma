@@ -5829,9 +5829,10 @@ model CsSettings {
 
 model CsEmailAccount {
   id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  orgId                 String    @unique @map("org_id") @db.Uuid
+  orgId                 String    @map("org_id") @db.Uuid
   provider              String    @default("microsoft") @db.VarChar(20)
   mailbox               String    @db.VarChar(320)
+  purpose               String    @default("service") @db.VarChar(20)
   inboundEnabled        Boolean   @default(false) @map("inbound_enabled")
   lastSyncedAt          DateTime? @map("last_synced_at") @db.Timestamptz
   lastMessageReceivedAt DateTime? @map("last_message_received_at") @db.Timestamptz
@@ -5842,6 +5843,8 @@ model CsEmailAccount {
   createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz
   updatedAt            DateTime  @updatedAt @map("updated_at") @db.Timestamptz
 
+  @@unique([orgId, mailbox], map: "uq_cs_email_account")
+  @@index([orgId])
   @@map("cs_email_accounts")
 }
 
@@ -5883,6 +5886,7 @@ model CsTicket {
   status          String    @default("new") @db.VarChar(30)
   priority        String    @default("normal") @db.VarChar(20)
   assignee        String?   @db.VarChar(30)
+  mailbox         String?   @db.VarChar(320)
   externalThreadId String?  @map("external_thread_id") @db.VarChar(255)
   dedupKey        String?   @map("dedup_key") @db.VarChar(400)
   simulated       Boolean   @default(true)

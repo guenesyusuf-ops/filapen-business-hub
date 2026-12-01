@@ -15,6 +15,7 @@ export interface InboundInput {
   orderNumber?: string;
   product?: string;
   subject?: string;
+  mailbox?: string;
   externalThreadId?: string;
   externalMessageId?: string;
   body?: string;
@@ -122,6 +123,7 @@ export class CsTicketService {
           subject: input.subject ?? null,
           status: 'new',
           priority: input.priority ?? 'normal',
+          mailbox: input.mailbox ?? null,
           externalThreadId: input.externalThreadId ?? null,
           dedupKey: dedup,
           simulated,

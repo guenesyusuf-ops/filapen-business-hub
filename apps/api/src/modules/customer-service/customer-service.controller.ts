@@ -198,20 +198,20 @@ export class CustomerServiceController {
     return this.outlook.status(orgId);
   }
 
-  /** Postfach konfigurieren/freischalten. Speichert KEINE Zugangsdaten (App-Creds nur aus Env). */
+  /** Postfach konfigurieren/freischalten (mehrere je Org möglich). Speichert KEINE Zugangsdaten (App-Creds nur aus Env). */
   @Post('email-account')
-  async setEmailAccount(@Headers('authorization') a: string, @Body() body: { mailbox?: string; inboundEnabled?: boolean }) {
+  async setEmailAccount(@Headers('authorization') a: string, @Body() body: { mailbox?: string; purpose?: string; inboundEnabled?: boolean }) {
     const ctx = extractAuthContext(a, this.auth);
     assertOwnerOrAdmin(ctx.role);
     return this.outlook.setAccount(ctx, body ?? {});
   }
 
-  /** Verbindungstest (nur lesend): App-Creds + Postfach-Zugriff, ohne Mails zu laden. */
+  /** Verbindungstest (nur lesend): App-Creds + Postfach-Zugriff, ohne Mails zu laden. Ohne mailbox werden ALLE Postfächer getestet. */
   @Post('email-account/test')
-  async testEmailAccount(@Headers('authorization') a: string) {
+  async testEmailAccount(@Headers('authorization') a: string, @Body() body: { mailbox?: string }) {
     const ctx = extractAuthContext(a, this.auth);
     assertOwnerOrAdmin(ctx.role);
-    return this.outlook.testConnection(ctx.orgId);
+    return this.outlook.testConnection(ctx.orgId, body?.mailbox);
   }
 
   /** Manueller Posteingang-Abruf (gated: nur Produktiv + freigeschaltet + Not-Aus aus). */
