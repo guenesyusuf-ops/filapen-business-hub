@@ -100,7 +100,10 @@ export class CsTicketService {
    */
   async createOrAppend(orgId: string, input: InboundInput, actor: { name?: string | null }, forceSimulated: boolean, opts: { trusted?: boolean } = {}) {
     const dedup = this.dedupKey(input);
-    const simulated = forceSimulated ? true : input.simulated ?? true;
+    // simulated-Herkunft: forceSimulated (Bot-/Testweg) → immer simuliert. Eine VERTRAUENSWÜRDIGE
+    // Integrationsquelle (opts.trusted, z. B. echter Outlook-Abruf) → ECHT (simulated=false).
+    // Sonst explizit input.simulated, Default true (fail-safe für manuelle Testeingaben).
+    const simulated = forceSimulated ? true : opts.trusted === true ? false : (input.simulated ?? true);
 
     // Eingangszeit serverseitig validieren (Zukunft/unplausibel → Ablehnung).
     const settings = await this.prisma.csSettings.findUnique({ where: { orgId } });
