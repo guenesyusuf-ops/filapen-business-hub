@@ -46,9 +46,19 @@ export class ShopifyService {
    * The `state` parameter is a signed JWT containing the orgId so we can
    * attribute the callback to the correct organization.
    */
+  /**
+   * Öffentliche API-Basis-URL (einzelne Origin). API_URL kann mehrere Origins enthalten
+   * (kommagetrennt, geteilt mit CORS) — für OAuth-redirect_uri und Webhook-Adressen darf
+   * aber NUR eine einzelne, saubere URL verwendet werden, sonst lehnt Shopify sie ab
+   * ("redirect_uri is not whitelisted").
+   */
+  private apiBaseUrl(): string {
+    return this.configService.getOrThrow<string>('API_URL').split(',')[0].trim().replace(/\/+$/, '');
+  }
+
   getAuthUrl(orgId: string, shopDomain: string): string {
     const clientId = this.configService.getOrThrow<string>('SHOPIFY_API_KEY');
-    const apiUrl = this.configService.getOrThrow<string>('API_URL');
+    const apiUrl = this.apiBaseUrl();
     const secret =
       this.configService.get<string>('API_SECRET') ||
       this.configService.get<string>('SHOPIFY_API_SECRET');
@@ -180,7 +190,7 @@ export class ShopifyService {
     shopDomain: string,
     accessToken: string,
   ): Promise<void> {
-    const apiUrl = this.configService.getOrThrow<string>('API_URL');
+    const apiUrl = this.apiBaseUrl();
     const webhookAddress = `${apiUrl}/webhooks/shopify`;
 
     const topics = [
