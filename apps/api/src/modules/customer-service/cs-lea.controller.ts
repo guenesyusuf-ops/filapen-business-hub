@@ -96,6 +96,14 @@ export class CsLeaController {
     return this.tickets.createOrAppend(c.orgId, body ?? {}, { name: c.name }, true);
   }
 
+  /** FIFO-Arbeitswarteschlange: offene, unbeantwortete Fälle, älteste zuerst (erste offene Anfrage). */
+  @Get('queue')
+  async queue(@Headers('authorization') a: string, @Query('limit') limit?: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'ticket:read');
+    return this.tickets.queue(c.orgId, { limit: limit ? parseInt(limit, 10) : undefined });
+  }
+
   @Get('tickets')
   async listTickets(@Headers('authorization') a: string, @Query('status') status?: string, @Query('q') q?: string) {
     const c = await this.ctx(a);

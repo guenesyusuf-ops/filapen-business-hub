@@ -8,6 +8,14 @@ import { csApi, CsDashboard, CS_MODE_LABELS, CsMode } from '@/lib/customer-servi
 
 const MODE_TONE: Record<CsMode, 'ok' | 'warn' | 'neutral'> = { setup: 'neutral', test: 'warn', production: 'ok' };
 
+function ageLabel(min: number | null | undefined): string {
+  if (min == null) return '—';
+  if (min < 60) return `${min} min`;
+  if (min < 1440) return `${Math.floor(min / 60)} h ${min % 60} min`;
+  const d = Math.floor(min / 1440);
+  return `${d} ${d === 1 ? 'Tag' : 'Tage'}`;
+}
+
 function Tile({ label, value, tone, onClick }: { label: string; value: number | string; tone?: 'default' | 'warn' | 'crit' | 'ok'; onClick?: () => void }) {
   const color = tone === 'crit' ? 'text-[rgb(var(--color-error))]' : tone === 'warn' ? 'text-[rgb(var(--color-warning))]' : tone === 'ok' ? 'text-[rgb(var(--color-success))]' : 'text-[var(--text-primary)]';
   return (
@@ -97,6 +105,25 @@ export default function CsDashboardPage() {
             <Tile label="Blockierte Aktionen" value={m.blockedActions} tone={m.blockedActions ? 'crit' : 'default'} onClick={() => go('blocked')} />
             <Tile label="Technische Fehler" value={m.technicalErrors} tone={m.technicalErrors ? 'crit' : 'default'} />
           </div>
+
+          {/* E-Mail-Rückstand (Transparenz) */}
+          {data.backlog && (
+            <Card>
+              <CardBody>
+                <div className="flex items-center justify-between gap-2 mb-3 flex-wrap">
+                  <div className="flex items-center gap-2"><Activity size={16} className="text-[var(--text-tertiary)]" /><span className="font-semibold text-[var(--text-primary)]">E-Mail-Rückstand</span></div>
+                  <StatusPill tone={data.backlogEnabled ? 'ok' : 'neutral'}>{data.backlogEnabled ? 'Rückstandsverarbeitung aktiv' : 'Rückstandsverarbeitung aus'}</StatusPill>
+                </div>
+                <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+                  <Tile label="Offen / unbeantwortet" value={data.backlog.openUnanswered} tone={data.backlog.openUnanswered ? 'warn' : 'default'} onClick={() => go('')} />
+                  <Tile label="Zusammengefasste Mehrfachanfragen" value={data.backlog.multiRequestCases} />
+                  <Tile label="Bereits bearbeitet" value={data.backlog.processed} tone="ok" />
+                  <Tile label="Verbleibender Rückstand" value={data.backlog.remainingBacklog} tone={data.backlog.remainingBacklog ? 'warn' : 'ok'} />
+                  <Tile label={`Älteste offene Anfrage${data.backlog.oldestOpenTicketNo ? ' (' + data.backlog.oldestOpenTicketNo + ')' : ''}`} value={ageLabel(data.backlog.oldestOpenAgeMinutes)} tone={(data.backlog.oldestOpenAgeMinutes ?? 0) > 1440 ? 'crit' : 'default'} />
+                </div>
+              </CardBody>
+            </Card>
+          )}
 
           {/* Bot-Status */}
           <Card>

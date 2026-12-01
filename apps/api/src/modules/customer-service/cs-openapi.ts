@@ -9,7 +9,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
     openapi: '3.1.0',
     info: {
       title: 'Filapen KI-Kundenservice — Bot API (Lea + Grokbot)',
-      version: '1.8.0-multi-case',
+      version: '1.9.0-backlog',
       description:
         'Getrennte Bot-Identitäten (csb_-Token, nur SHA-256-Hash gespeichert). Identität kommt ausschließlich aus dem Token. ' +
         'Lea (Rolle lea): operativer Service — Tickets, Entwürfe, Prüfanforderung, Mitarbeiteranfragen, Aktionsanforderung, automatische Auftragsannahme. ' +
@@ -51,6 +51,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
       '/lea/tasks': { get: { tags: ['Lea'], operationId: 'leaListTasks', summary: 'Eigene Aufträge auflisten', parameters: [{ name: 'status', in: 'query', schema: { type: 'string' } }], responses: { '200': { description: 'OK' } } } },
       '/lea/tasks/{id}/ack': { post: { tags: ['Lea'], operationId: 'leaAckTask', summary: 'Auftrag erfolgreich abschließen', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { result: { type: 'object' } } } } } }, responses: { '200': { description: 'Ergebnis', content: { 'application/json': { schema: { $ref: '#/components/schemas/TaskAckFailResult' } } } } } } },
       '/lea/tasks/{id}/fail': { post: { tags: ['Lea'], operationId: 'leaFailTask', summary: 'Auftrag als fehlgeschlagen melden (Wiederholung/Backoff oder Dead-Letter)', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { error: { type: 'string' }, permanent: { type: 'boolean', description: 'true = sofort Dead-Letter ohne Wiederholung (dauerhaft blockierte Ausführung).' } } } } } }, responses: { '200': { description: 'Ergebnis', content: { 'application/json': { schema: { $ref: '#/components/schemas/TaskAckFailResult' } } } } } } },
+      '/lea/queue': { get: { tags: ['Lea'], operationId: 'leaQueue', summary: 'FIFO-Arbeitswarteschlange (offene, unbeantwortete Fälle, älteste zuerst)', description: 'Offene, noch nicht beantwortete Tickets, sortiert nach der ERSTEN offenen Anfrage (firstMessageAt aufsteigend) — über beide Postfächer. Mehrfachanfragen verschieben einen Kunden nicht ans Ende (neue Nachricht aktualisiert nur lastCustomerMessageAt). Recht: ticket:read.', parameters: [{ name: 'limit', in: 'query', schema: { type: 'integer', default: 50, maximum: 200 } }], responses: { '200': { description: 'Warteschlange (älteste zuerst)' } } } },
       '/lea/tickets': {
         get: { tags: ['Lea'], operationId: 'leaListTickets', summary: 'Tickets auflisten', parameters: [{ name: 'status', in: 'query', schema: { type: 'string' } }, { name: 'q', in: 'query', schema: { type: 'string' } }], responses: { '200': { description: 'OK' } } },
         post: { tags: ['Lea'], operationId: 'leaCreateTicket', summary: 'Ticket aus eingehender Nachricht erzeugen/anhängen (dedupliziert, simuliert)', requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/InboundInput' } } } }, responses: { '200': { description: 'Ticket' } } },
@@ -184,6 +185,16 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
           security: [{ HubJwt: [] }],
           requestBody: { required: false, content: { 'application/json': { schema: { type: 'object', properties: { mailbox: { type: 'string', description: 'Optional: nur dieses Postfach testen.' } } } } } },
           responses: { '200': { description: 'Testergebnis', content: { 'application/json': { schema: { $ref: '#/components/schemas/EmailConnectionTestResult' } } } }, '401': err(401, 'Kein/ungültiges Token'), '403': err(403, 'Nur Owner/Admin') },
+        },
+      },
+      '/email-account/ingest-backlog': {
+        post: {
+          tags: ['Hub'], operationId: 'hubIngestBacklog',
+          summary: 'E-Mail-Rückstand in einer Charge abarbeiten (Owner/Admin)',
+          description: 'Verarbeitet ALLE noch offenen (unbeantworteten) Konversationen BEIDER Postfächer (nicht nur ab Aktivierung), älteste zuerst. Pro Konversation wird geprüft, ob bereits — auch durch einen Mitarbeiter in Outlook — geantwortet wurde (Nachrichtenverlauf, nicht nur Gelesen/Ungelesen); beantwortete Threads werden übersprungen, offene inkl. neuer Fragen als Ticket angelegt (Thread-Zusammenführung). Gated: nur mode=production + Not-Aus aus + freigeschaltetes Postfach; respektiert die Absender-Allowlist (Testschutz). Legt nur Tickets an — versendet NICHTS (Antworten laufen über die Freigabekontrolle). Berechtigung: Owner/Admin.',
+          security: [{ HubJwt: [] }],
+          requestBody: { required: false, content: { 'application/json': { schema: { type: 'object', properties: { maxPerMailbox: { type: 'integer', default: 50, maximum: 200 }, sinceDays: { type: 'integer', default: 365, description: 'Wie weit zurück (Tage).' } } } } } },
+          responses: { '200': { description: '{processed, perMailbox{created,skippedAnswered,skippedAllowlist,uncertain}}' }, '401': err(401, 'Kein/ungültiges Token'), '403': err(403, 'Nur Owner/Admin') },
         },
       },
     },

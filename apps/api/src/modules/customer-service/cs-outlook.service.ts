@@ -94,7 +94,9 @@ export class CsOutlookService {
 
   private async graph(method: string, path: string, body?: any): Promise<any> {
     const tok = await this.token();
-    const res = await fetch('https://graph.microsoft.com/v1.0' + path, {
+    // path kann ein absoluter @odata.nextLink sein (Paging) oder ein relativer Pfad.
+    const url = path.startsWith('http') ? path : 'https://graph.microsoft.com/v1.0' + path;
+    const res = await fetch(url, {
       method,
       headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
@@ -193,6 +195,91 @@ export class CsOutlookService {
     }
     if (total) await this.audit.log(orgId, { actorType: 'system', action: 'email.ingested', entityType: 'email', summary: `${total} Nachricht(en) aus Outlook (${accts.length} Postfach/Postfächer)` });
     return { ingested: total, perMailbox };
+  }
+
+  /**
+   * Konversation analysieren: welche eingehenden Nachrichten sind NOCH NICHT beantwortet?
+   * „Beantwortet" = es gibt eine spätere vom Postfach SELBST gesendete Nachricht im Thread
+   * (auch durch einen Mitarbeiter in Outlook — nicht nur Gelesen/Ungelesen). Nachrichten NACH
+   * der letzten gesendeten Antwort gelten als offen (neue Frage in beantwortetem Thread).
+   */
+  private async analyzeConversation(mailbox: string, conversationId: string): Promise<{ answered: boolean; unanswered: Array<{ id: string; fromName?: string; fromAddr?: string; subject?: string; body?: string; receivedAt: string }> }> {
+    const filter = encodeURIComponent(`conversationId eq '${conversationId}'`);
+    const d = await this.graph('GET', `/users/${encodeURIComponent(mailbox)}/messages?$filter=${filter}&$top=50&$select=id,from,subject,bodyPreview,receivedDateTime`);
+    const msgs: any[] = (d?.value ?? []).slice().sort((a, b) => new Date(a.receivedDateTime).getTime() - new Date(b.receivedDateTime).getTime());
+    const mb = mailbox.toLowerCase();
+    let lastSentIdx = -1;
+    msgs.forEach((m, i) => { if ((m.from?.emailAddress?.address ?? '').toLowerCase() === mb) lastSentIdx = i; });
+    const after = msgs.slice(lastSentIdx + 1).filter((m) => (m.from?.emailAddress?.address ?? '').toLowerCase() !== mb);
+    return {
+      answered: after.length === 0,
+      unanswered: after.map((m) => ({ id: m.id, fromName: m.from?.emailAddress?.name, fromAddr: m.from?.emailAddress?.address, subject: m.subject, body: m.bodyPreview, receivedAt: m.receivedDateTime })),
+    };
+  }
+
+  /**
+   * RÜCKSTAND abarbeiten: ALLE noch unbeantworteten Kunden-E-Mails aus BEIDEN Postfächern,
+   * nicht nur ab Aktivierung. Älteste zuerst (FIFO über receivedDateTime). Pro Konversation wird
+   * geprüft, ob bereits (ggf. durch einen Mitarbeiter) geantwortet wurde; bereits beantwortete
+   * Threads werden übersprungen, offene Threads inkl. der offenen Nachrichten als Ticket angelegt
+   * (Thread-Dedup/Zusammenführung über createOrAppend). STRENG GATED wie ingestInbox; respektiert
+   * die Absender-Allowlist (Testschutz). In Chargen (maxPerMailbox) — blockierende/fehlerhafte
+   * Einzelfälle stoppen den Rest NICHT.
+   */
+  async ingestBacklog(orgId: string, opts: { maxPerMailbox?: number; sinceDays?: number } = {}): Promise<{ processed: number; reason?: string; perMailbox?: Record<string, any> }> {
+    const settings = await this.prisma.csSettings.findUnique({ where: { orgId } });
+    if (settings?.mode !== 'production' || settings?.killSwitch) return { processed: 0, reason: 'not_production_or_notaus' };
+    if (!this.appConfigured()) return { processed: 0, reason: 'graph_not_configured' };
+    const accts = (await this.listAccounts(orgId)).filter((a) => a.inboundEnabled);
+    if (accts.length === 0) return { processed: 0, reason: 'disabled' };
+    const maxPer = Math.min(Math.max(opts.maxPerMailbox ?? 50, 1), 200);
+    const sinceDays = Math.min(Math.max(opts.sinceDays ?? 365, 1), 1095);
+    const sinceIso = new Date(Date.now() - sinceDays * 86400000).toISOString();
+
+    let processed = 0;
+    const perMailbox: Record<string, any> = {};
+    for (const acct of accts) {
+      const stats = { created: 0, skippedAnswered: 0, skippedAllowlist: 0, uncertain: 0 };
+      const allow = (acct.ingestAllowlist ?? []).map((e) => e.toLowerCase());
+      const seenConv = new Set<string>();
+      try {
+        const filter = encodeURIComponent(`receivedDateTime ge ${sinceIso}`);
+        let next: string | null = `/users/${encodeURIComponent(acct.mailbox)}/mailFolders/Inbox/messages?$top=50&$orderby=receivedDateTime%20asc&$filter=${filter}&$select=id,conversationId,from,receivedDateTime`;
+        let handled = 0;
+        while (next && handled < maxPer) {
+          const data: any = await this.graph('GET', next);
+          for (const m of data?.value ?? []) {
+            if (handled >= maxPer) break;
+            const cid = m.conversationId as string | undefined;
+            if (!cid || seenConv.has(cid)) continue;
+            seenConv.add(cid);
+            const sender = (m.from?.emailAddress?.address ?? '').toLowerCase();
+            if (allow.length > 0 && !allow.includes(sender)) { stats.skippedAllowlist++; continue; }
+            handled++;
+            let analysis;
+            try { analysis = await this.analyzeConversation(acct.mailbox, cid); }
+            catch { stats.uncertain++; continue; } // im Zweifel NICHT erneut beantworten
+            if (analysis.answered) { stats.skippedAnswered++; continue; }
+            // Offene Nachrichten (nach der letzten gesendeten Antwort) als Ticket anlegen/ergänzen.
+            for (const um of analysis.unanswered) {
+              await this.tickets.createOrAppend(
+                orgId,
+                { channel: 'email', mailbox: acct.mailbox, customerName: um.fromName, customerEmail: um.fromAddr, subject: um.subject, body: um.body, externalThreadId: cid, externalMessageId: um.id, receivedAt: um.receivedAt },
+                { name: 'Outlook-Rückstand' }, false, { trusted: true },
+              );
+            }
+            stats.created++; processed++;
+          }
+          next = data?.['@odata.nextLink'] ?? null;
+        }
+      } catch (e: any) {
+        stats['error'] = String(e?.message ?? e).slice(0, 180);
+        this.logger.warn(`ingestBacklog fehlgeschlagen (${orgId}/${acct.mailbox})`);
+      }
+      perMailbox[acct.mailbox] = stats;
+    }
+    if (processed) await this.audit.log(orgId, { actorType: 'system', action: 'email.backlog_ingested', entityType: 'email', summary: `Rückstand: ${processed} offene Konversation(en) aus ${accts.length} Postfach/Postfächern` });
+    return { processed, perMailbox };
   }
 
   /**

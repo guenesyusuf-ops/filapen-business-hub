@@ -213,6 +213,49 @@ export class CsTicketService {
     };
   }
 
+  /** IDs der Tickets, für die bereits eine Kundenantwort (send_email) erfolgreich erfolgte. */
+  private async answeredTicketIds(orgId: string): Promise<string[]> {
+    const rows = await this.prisma.csExecution.findMany({ where: { orgId, actionType: 'send_email', status: 'succeeded' }, select: { ticketId: true }, distinct: ['ticketId'] });
+    return rows.map((r) => r.ticketId).filter((x): x is string => !!x);
+  }
+
+  /**
+   * FIFO-Arbeitswarteschlange: offene, noch UNBEANTWORTETE Fälle, älteste zuerst — maßgeblich ist
+   * die ERSTE noch offene Anfrage (firstMessageAt). Mehrfachanfragen verschieben einen Kunden NICHT
+   * ans Ende (eine neue Nachricht aktualisiert nur lastCustomerMessageAt, nicht firstMessageAt).
+   */
+  async queue(orgId: string, opts: { limit?: number } = {}) {
+    const answered = await this.answeredTicketIds(orgId);
+    const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
+    return this.prisma.csTicket.findMany({
+      where: { orgId, status: { not: 'resolved' }, id: { notIn: answered } },
+      orderBy: [{ firstMessageAt: 'asc' }, { createdAt: 'asc' }],
+      take: limit,
+      select: { id: true, ticketNo: true, subject: true, status: true, mailbox: true, customerEmail: true, orderNumber: true, firstMessageAt: true, lastCustomerMessageAt: true },
+    });
+  }
+
+  /** Rückstands-Kennzahlen fürs Dashboard (Transparenz). */
+  async backlogMetrics(orgId: string) {
+    const answered = await this.answeredTicketIds(orgId);
+    const [openUnanswered, oldest, groups] = await Promise.all([
+      this.prisma.csTicket.count({ where: { orgId, status: { not: 'resolved' }, id: { notIn: answered } } }),
+      this.prisma.csTicket.findFirst({ where: { orgId, status: { not: 'resolved' }, id: { notIn: answered } }, orderBy: { firstMessageAt: 'asc' }, select: { firstMessageAt: true, ticketNo: true } }),
+      this.prisma.csTicket.groupBy({ by: ['customerEmail', 'orderNumber'], where: { orgId, customerEmail: { not: null }, orderNumber: { not: null } }, _count: { _all: true } }),
+    ]);
+    const multiRequestCases = groups.filter((g) => g._count._all > 1).length;
+    const oldestAt = oldest?.firstMessageAt ?? null;
+    return {
+      openUnanswered,
+      processed: answered.length,
+      remainingBacklog: openUnanswered,
+      multiRequestCases,
+      oldestOpenTicketNo: oldest?.ticketNo ?? null,
+      oldestOpenAt: oldestAt,
+      oldestOpenAgeMinutes: oldestAt ? Math.floor((Date.now() - new Date(oldestAt).getTime()) / 60000) : null,
+    };
+  }
+
   async list(orgId: string, filter: { status?: string; assignee?: string; q?: string; limit?: number } = {}) {
     const where: any = { orgId };
     if (filter.status) where.status = filter.status;

@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuthContext } from './cs-auth';
 import { CsAuditService } from './cs-audit.service';
 import { CsOrchestratorService } from './cs-orchestrator.service';
+import { CsTicketService } from './cs-ticket.service';
 import { computeKcReleaseSignature } from '../knowledge-center/kc-release.util';
 
 export type CsMode = 'setup' | 'test' | 'production';
@@ -11,7 +12,7 @@ const INTEGRATION_KEYS = ['email', 'shopify', 'dhl', 'tiktok', 'knowledge-center
 
 @Injectable()
 export class CsService {
-  constructor(private readonly prisma: PrismaService, private readonly audit: CsAuditService, private readonly orchestrator: CsOrchestratorService) {}
+  constructor(private readonly prisma: PrismaService, private readonly audit: CsAuditService, private readonly orchestrator: CsOrchestratorService, private readonly tickets: CsTicketService) {}
 
   /**
    * Live-Systemstatus für Bots (Punkt 2): authentifiziert, AUSSCHLIESSLICH LESEND.
@@ -89,7 +90,7 @@ export class CsService {
     return updated;
   }
 
-  async updateConfig(ctx: CsAuthContext, data: { waitMinutes?: number; firstReminderHours?: number; reminderIntervalHours?: number; reminderIntervalsEnabled?: boolean; emailSendEnabled?: boolean; autoOrchestration?: boolean; simulatedAutomation?: boolean; sandboxAutomation?: boolean }) {
+  async updateConfig(ctx: CsAuthContext, data: { waitMinutes?: number; firstReminderHours?: number; reminderIntervalHours?: number; reminderIntervalsEnabled?: boolean; emailSendEnabled?: boolean; autoOrchestration?: boolean; simulatedAutomation?: boolean; sandboxAutomation?: boolean; backlogEnabled?: boolean }) {
     await this.ensureSettings(ctx.orgId);
     const updated = await this.prisma.csSettings.update({
       where: { orgId: ctx.orgId },
@@ -102,6 +103,7 @@ export class CsService {
         autoOrchestration: data.autoOrchestration,
         simulatedAutomation: data.simulatedAutomation,
         sandboxAutomation: data.sandboxAutomation,
+        backlogEnabled: data.backlogEnabled,
         updatedBy: ctx.userId,
         updatedByName: ctx.name,
       },
@@ -200,10 +202,13 @@ export class CsService {
       this.prisma.csExecution.count({ where: { orgId, status: 'blocked' } }),
       this.prisma.csTicket.count({ where: { ...baseTicket, status: 'revision_required' } }),
     ]);
+    const backlog = await this.tickets.backlogMetrics(orgId);
 
     return {
       mode: settings.mode,
       killSwitch: settings.killSwitch,
+      backlog, // Rückstands-Transparenz: offen/unbeantwortet, Mehrfachanfragen, bearbeitet, Rest, Alter der ältesten Anfrage
+      backlogEnabled: (settings as any).backlogEnabled ?? false,
       metrics: {
         incomingToday,
         open,

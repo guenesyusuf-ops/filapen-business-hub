@@ -42,7 +42,7 @@ export const CS_STATUS_LABELS: Record<CsTicketStatus, string> = {
 export interface CsSettings {
   mode: CsMode; killSwitch: boolean; emailSendEnabled: boolean;
   waitMinutes: number; firstReminderHours: number; reminderIntervalHours?: number; reminderIntervalsEnabled: boolean;
-  autoOrchestration?: boolean; simulatedAutomation?: boolean; sandboxAutomation?: boolean;
+  autoOrchestration?: boolean; simulatedAutomation?: boolean; sandboxAutomation?: boolean; backlogEnabled?: boolean;
   updatedByName: string | null; updatedAt: string;
 }
 
@@ -68,8 +68,12 @@ export interface CsBotTask {
 }
 export type CsOrchStats = Record<string, number>;
 
+export interface CsBacklog {
+  openUnanswered: number; processed: number; remainingBacklog: number; multiRequestCases: number;
+  oldestOpenTicketNo: string | null; oldestOpenAt: string | null; oldestOpenAgeMinutes: number | null;
+}
 export interface CsDashboard {
-  mode: CsMode; killSwitch: boolean; since: string;
+  mode: CsMode; killSwitch: boolean; since: string; backlogEnabled?: boolean; backlog?: CsBacklog;
   metrics: {
     incomingToday: number; open: number; resolved: number; waitingForGrokbot: number;
     waitingForYusuf: number; waitingForKris: number; overdueStaffRequests: number;
@@ -109,7 +113,7 @@ export const csApi = {
   getSettings: () => call<CsSettings>('/settings'),
   setMode: (mode: CsMode) => call<CsSettings>('/settings/mode', { method: 'POST', body: JSON.stringify({ mode }) }),
   setKillSwitch: (on: boolean) => call<CsSettings>('/settings/kill-switch', { method: 'POST', body: JSON.stringify({ on }) }),
-  updateConfig: (body: Partial<Pick<CsSettings, 'waitMinutes' | 'firstReminderHours' | 'reminderIntervalHours' | 'reminderIntervalsEnabled' | 'emailSendEnabled' | 'autoOrchestration' | 'simulatedAutomation' | 'sandboxAutomation'>>) =>
+  updateConfig: (body: Partial<Pick<CsSettings, 'waitMinutes' | 'firstReminderHours' | 'reminderIntervalHours' | 'reminderIntervalsEnabled' | 'emailSendEnabled' | 'autoOrchestration' | 'simulatedAutomation' | 'sandboxAutomation' | 'backlogEnabled'>>) =>
     call<CsSettings>('/settings/config', { method: 'POST', body: JSON.stringify(body) }),
   systemStatus: () => call<CsSystemStatus>('/system-status'),
   orchestrationTasks: (filter: { status?: string; targetRole?: string; ticketId?: string } = {}) => call<CsBotTask[]>(`/orchestration/tasks${qs(filter)}`),
@@ -120,6 +124,7 @@ export const csApi = {
   emailAccountStatus: () => call<CsEmailAccountStatus>('/email-account'),
   emailAccountConfigure: (body: { mailbox: string; purpose?: 'service' | 'marketing'; inboundEnabled?: boolean; ingestAllowlist?: string[] }) => call<CsEmailAccountStatus>('/email-account', { method: 'POST', body: JSON.stringify(body) }),
   emailAccountTest: (mailbox?: string) => call<CsEmailTestResult>('/email-account/test', { method: 'POST', body: JSON.stringify(mailbox ? { mailbox } : {}) }),
+  emailIngestBacklog: (body: { maxPerMailbox?: number; sinceDays?: number } = {}) => call<{ processed: number; reason?: string; perMailbox?: any }>('/email-account/ingest-backlog', { method: 'POST', body: JSON.stringify(body) }),
   listIntegrations: () => call<CsIntegration[]>('/integrations'),
   integrationTest: (key: string, mailbox?: string) => call<CsIntegrationTestResult>(`/integrations/${key}/test`, { method: 'POST', body: JSON.stringify(mailbox ? { mailbox } : {}) }),
   listTickets: (filter: { status?: string; assignee?: string; q?: string } = {}) => call<CsTicket[]>(`/tickets${qs(filter)}`),

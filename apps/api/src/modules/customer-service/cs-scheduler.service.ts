@@ -54,8 +54,14 @@ export class CsSchedulerService {
     const dueExecutions = await this.enqueueDueExecutions(orgId);
     // Posteingang abrufen — intern streng gated (nur Produktiv + freigeschaltet + Not-Aus aus).
     const inbox = await this.outlook.ingestInbox(orgId).catch(() => ({ ingested: 0, reason: 'error' }));
+    // Rückstand in kontrollierten Chargen abarbeiten — NUR wenn ausdrücklich freigeschaltet
+    // (backlogEnabled; zusätzlich greift die Gatelogik in ingestBacklog: Produktiv + Not-Aus aus).
+    const s = await this.prisma.csSettings.findUnique({ where: { orgId }, select: { backlogEnabled: true } });
+    const backlog = s?.backlogEnabled
+      ? await this.outlook.ingestBacklog(orgId, { maxPerMailbox: 50 }).catch(() => ({ processed: 0, reason: 'error' }))
+      : { processed: 0, reason: 'disabled' };
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, dueExecutions, inbox, dailyReport };
+    return { reclaimed, dueExecutions, inbox, backlog, dailyReport };
   }
 
   /**

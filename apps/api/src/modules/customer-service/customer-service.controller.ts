@@ -241,6 +241,19 @@ export class CustomerServiceController {
     return this.outlook.ingestInbox(ctx.orgId);
   }
 
+  /**
+   * E-Mail-RÜCKSTAND in einer Charge abarbeiten (Owner/Admin). Verarbeitet ALLE noch offenen
+   * (unbeantworteten) Konversationen beider Postfächer, älteste zuerst. Gated: nur Produktiv +
+   * Not-Aus aus + freigeschaltetes Postfach; respektiert die Absender-Allowlist (Testschutz).
+   * Legt Tickets an, versendet NICHTS (Antworten laufen über die Freigabekontrolle).
+   */
+  @Post('email-account/ingest-backlog')
+  async ingestBacklog(@Headers('authorization') a: string, @Body() body: { maxPerMailbox?: number; sinceDays?: number }) {
+    const ctx = extractAuthContext(a, this.auth);
+    assertOwnerOrAdmin(ctx.role);
+    return this.outlook.ingestBacklog(ctx.orgId, { maxPerMailbox: body?.maxPerMailbox, sinceDays: body?.sinceDays });
+  }
+
   @Get('audit')
   async auditList(
     @Headers('authorization') a: string,
