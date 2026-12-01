@@ -24,10 +24,13 @@ export class CsShopifyService {
     return this.shopify.csGetOrderStatus(orgId, orderExternalId);
   }
 
-  /** Verbindungs-/Verfügbarkeitsstatus der Shopify-Integration (nur lesend). */
-  async status(orgId: string) {
-    const r = await this.shopify.csFindOrders(orgId, {});
-    return { provider: 'shopify', connected: r.connected };
+  /** Verbindungstest (nur lesend): Shop-Erreichbarkeit + tatsächlich erteilte Scopes. Audit → letzter Zugriff. */
+  async testConnection(orgId: string, actor: { userId?: string; name?: string | null }) {
+    const r = await this.shopify.csTestConnection(orgId);
+    if (r.connected) {
+      await this.audit.log(orgId, { actorType: 'user', actorId: actor.userId, actorName: actor.name ?? undefined, action: 'shopify.connection_test', entityType: 'integration', summary: `Shopify OK: ${r.shopName ?? r.domain ?? ''}${r.writeOrdersGranted ? ' · write_orders' : ''}` });
+    }
+    return r;
   }
 
   /**

@@ -11,6 +11,7 @@ import { CsApprovalService } from './cs-approval.service';
 import { CsOrchestratorService } from './cs-orchestrator.service';
 import { CsSchedulerService } from './cs-scheduler.service';
 import { CsOutlookService } from './cs-outlook.service';
+import { CsShopifyService } from './cs-shopify.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { buildCsOpenApi } from './cs-openapi';
 
@@ -32,6 +33,7 @@ export class CustomerServiceController {
     private readonly orchestrator: CsOrchestratorService,
     private readonly scheduler: CsSchedulerService,
     private readonly outlook: CsOutlookService,
+    private readonly shopify: CsShopifyService,
     private readonly prisma: PrismaService,
   ) {}
 
@@ -79,6 +81,20 @@ export class CustomerServiceController {
   async integrations(@Headers('authorization') a: string) {
     const { orgId } = extractAuthContext(a, this.auth);
     return this.cs.listIntegrations(orgId);
+  }
+
+  /**
+   * Verbindungstest einer Integration direkt aus der Übersicht (Owner/Admin, nur lesend).
+   * key=email → Microsoft Graph (alle Postfächer), key=shopify → Shop + erteilte Scopes.
+   * Verändert nichts, ruft keine Mails ab und versendet nichts.
+   */
+  @Post('integrations/:key/test')
+  async testIntegration(@Headers('authorization') a: string, @Param('key') key: string) {
+    const ctx = extractAuthContext(a, this.auth);
+    assertOwnerOrAdmin(ctx.role);
+    if (key === 'email') return { key, ...(await this.outlook.testConnection(ctx.orgId)) };
+    if (key === 'shopify') return { key, ...(await this.shopify.testConnection(ctx.orgId, { userId: ctx.userId, name: ctx.name })) };
+    return { key, ok: false, reason: 'not_testable' };
   }
 
   @Get('tickets')

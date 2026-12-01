@@ -125,7 +125,53 @@ export class CsService {
   }
 
   async listIntegrations(orgId: string) {
-    return this.ensureIntegrations(orgId);
+    const rows = await this.ensureIntegrations(orgId);
+    const settings = await this.ensureSettings(orgId);
+    const graphConfigured = !!(process.env.MS_GRAPH_TENANT_ID && process.env.MS_GRAPH_CLIENT_ID && process.env.MS_GRAPH_CLIENT_SECRET);
+    const [emailAccts, shopify, lastEmail, lastShopify] = await Promise.all([
+      this.prisma.csEmailAccount.findMany({ where: { orgId }, orderBy: { mailbox: 'asc' } }),
+      this.prisma.integration.findFirst({ where: { orgId, type: 'shopify' as any } }),
+      this.prisma.csAuditLog.findFirst({ where: { orgId, action: { in: ['email.connection_test', 'email.ingested', 'email.reply_sent'] } }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } }),
+      this.prisma.csAuditLog.findFirst({ where: { orgId, action: { in: ['shopify.connection_test', 'shopify.address_changed'] } }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } }),
+    ]);
+
+    return rows.map((r) => {
+      // Outlook/E-Mail — echte Quelle: MS_GRAPH-Env + konfigurierte Postfächer + Audit.
+      if (r.key === 'email') {
+        const errAcct = emailAccts.find((a) => a.lastSyncError);
+        const configured = graphConfigured && emailAccts.length > 0;
+        const status = errAcct ? 'error' : configured ? 'connected' : 'not_connected';
+        const lastSuccessAt = lastEmail?.createdAt ?? null;
+        return {
+          ...r, status, lastSuccessAt,
+          lastError: errAcct?.lastSyncError ?? null,
+          lastErrorAt: errAcct?.lastSyncErrorAt ?? null,
+          grantedPermissions: configured ? ['Mail.Read', 'Mail.Send'] : [],
+          writeActions: settings.emailSendEnabled ? ['E-Mail senden'] : [],
+          testable: true,
+          detail: { provider: 'microsoft', graphConfigured, mailboxes: emailAccts.map((a) => ({ mailbox: a.mailbox, purpose: a.purpose, inboundEnabled: a.inboundEnabled, lastSyncedAt: a.lastSyncedAt })) },
+        };
+      }
+      // Shopify — echte Quelle: bestehende Integration-Tabelle + Audit.
+      if (r.key === 'shopify') {
+        const connected = shopify?.status === 'connected';
+        const status = connected ? 'connected' : shopify?.status === 'error' ? 'error' : 'not_connected';
+        const scopes = shopify?.scopes ?? [];
+        return {
+          ...r, status,
+          lastSuccessAt: lastShopify?.createdAt ?? shopify?.lastSyncedAt ?? null,
+          lastError: null, lastErrorAt: null,
+          grantedPermissions: scopes,
+          // Aktivierte Schreibaktionen: nur echte, freigeschaltete Writes. Adressänderung ist
+          // bis zur Produktivschaltung simuliert → noch KEINE aktive Schreibaktion.
+          writeActions: [] as string[],
+          testable: true,
+          detail: { connected, scopes, writeOrdersGranted: scopes.includes('write_orders'), addressChange: scopes.includes('write_orders') ? 'bereit (läuft über Freigabekontrolle, derzeit simuliert)' : 'write_orders fehlt — Reconnect nötig', lastSyncedAt: shopify?.lastSyncedAt ?? null },
+        };
+      }
+      // Übrige (dhl, tiktok, knowledge-center): unveränderter Status-Datensatz.
+      return { ...r, grantedPermissions: (r.permissions as any) ?? [], writeActions: [] as string[], testable: false, detail: null };
+    });
   }
 
   /** Dashboard-Kennzahlen (org-gescoped), optional nach Zeitraum. */

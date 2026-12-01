@@ -95,7 +95,8 @@ export interface CsTicketDetail extends CsTicket { messages: CsMessage[]; drafts
 export interface CsStaffRequest { id: string; ticketId: string; assignee: string; reason: string | null; summary: string | null; customerHistory: string | null; question: string | null; urgency: string; status: string; answer: string | null; answeredBy: string | null; answeredAt: string | null; createdAt: string; updatedAt: string; }
 export interface CsFollowup { id: string; ticketId: string | null; staffRequestId: string | null; kind: string; dueAt: string; sentAt: string | null; status: string; createdAt: string; }
 export interface CsReport { id: string; reportDate: string; content: any; markdown: string | null; recipients: any; emailSent: boolean; createdAt: string; }
-export interface CsIntegration { id: string; key: string; status: string; permissions: any; lastSuccessAt: string | null; lastError: string | null; lastErrorAt: string | null; updatedAt: string; }
+export interface CsIntegration { id: string; key: string; status: string; permissions: any; lastSuccessAt: string | null; lastError: string | null; lastErrorAt: string | null; updatedAt: string; grantedPermissions?: string[]; writeActions?: string[]; testable?: boolean; detail?: any; }
+export interface CsIntegrationTestResult { key: string; ok?: boolean; connected?: boolean; reason?: string; error?: string; results?: Array<{ mailbox: string; ok: boolean; reason?: string | null; error?: string | null }>; shopName?: string; domain?: string; grantedScopes?: string[]; writeOrdersGranted?: boolean; }
 export interface CsAuditEntry { id: string; actorType: string; actorName: string | null; action: string; entityType: string | null; entityId: string | null; ticketId: string | null; summary: string | null; metadata: any; createdAt: string; }
 export interface CsBotCredential { id: string; name: string; botRole: string; tokenPrefix: string; scopes: string[]; active: boolean; status: 'active' | 'revoked' | 'expired'; expiresAt: string | null; lastUsedAt: string | null; requestCount: number; lastError: string | null; lastErrorAt: string | null; revokedAt: string | null; createdByName: string | null; createdAt: string; }
 
@@ -120,6 +121,7 @@ export const csApi = {
   emailAccountConfigure: (body: { mailbox: string; purpose?: 'service' | 'marketing'; inboundEnabled?: boolean }) => call<CsEmailAccountStatus>('/email-account', { method: 'POST', body: JSON.stringify(body) }),
   emailAccountTest: (mailbox?: string) => call<CsEmailTestResult>('/email-account/test', { method: 'POST', body: JSON.stringify(mailbox ? { mailbox } : {}) }),
   listIntegrations: () => call<CsIntegration[]>('/integrations'),
+  integrationTest: (key: string) => call<CsIntegrationTestResult>(`/integrations/${key}/test`, { method: 'POST' }),
   listTickets: (filter: { status?: string; assignee?: string; q?: string } = {}) => call<CsTicket[]>(`/tickets${qs(filter)}`),
   getTicket: (id: string) => call<CsTicketDetail>(`/tickets/${id}`),
   listStaffRequests: (filter: { assignee?: string; status?: string } = {}) => call<CsStaffRequest[]>(`/staff-requests${qs(filter)}`),

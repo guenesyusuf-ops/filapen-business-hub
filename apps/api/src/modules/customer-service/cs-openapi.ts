@@ -9,7 +9,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
     openapi: '3.1.0',
     info: {
       title: 'Filapen KI-Kundenservice — Bot API (Lea + Grokbot)',
-      version: '1.6.0-phase3-shopify',
+      version: '1.6.1-phase3-shopify',
       description:
         'Getrennte Bot-Identitäten (csb_-Token, nur SHA-256-Hash gespeichert). Identität kommt ausschließlich aus dem Token. ' +
         'Lea (Rolle lea): operativer Service — Tickets, Entwürfe, Prüfanforderung, Mitarbeiteranfragen, Aktionsanforderung, automatische Auftragsannahme. ' +
@@ -143,6 +143,16 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
           security: [{ HubJwt: [] }],
           requestBody: { required: false, content: { 'application/json': { schema: { type: 'object', properties: { target: { type: 'string', enum: ['grokbot', 'lea'], default: 'grokbot', description: 'Welche Gegenstelle getestet wird.' } } } } } },
           responses: { '200': { description: 'Ergebnis des Verbindungstests', content: { 'application/json': { schema: { $ref: '#/components/schemas/WebhookConnectionTestResult' } } } }, '401': err(401, 'Kein/ungültiges Token'), '403': err(403, 'Nur Owner/Admin') },
+        },
+      },
+      '/integrations/{key}/test': {
+        post: {
+          tags: ['Hub'], operationId: 'hubIntegrationTest',
+          summary: 'Integration aus der Übersicht testen (Owner/Admin, nur lesend)',
+          description: 'key=email → Microsoft-Graph-Test aller konfigurierten Postfächer (mail-geschützt). key=shopify → Shop-Erreichbarkeit (shop.json) + tatsächlich erteilte OAuth-Scopes (access_scopes.json, inkl. write_orders). Verändert nichts, ruft keine Mails ab, versendet nichts, ändert keine Bestellungen. Berechtigung: Owner/Admin.',
+          security: [{ HubJwt: [] }],
+          parameters: [{ name: 'key', in: 'path', required: true, schema: { type: 'string', enum: ['email', 'shopify'] } }],
+          responses: { '200': { description: 'Testergebnis (Form je nach key)' }, '401': err(401, 'Kein/ungültiges Token'), '403': err(403, 'Nur Owner/Admin') },
         },
       },
       '/email-account': {

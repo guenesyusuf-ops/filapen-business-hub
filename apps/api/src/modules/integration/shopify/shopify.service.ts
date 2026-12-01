@@ -2383,6 +2383,32 @@ export class ShopifyService {
     }
   }
 
+  /**
+   * CS: Verbindungstest (nur lesend). Prüft Shop-Erreichbarkeit (shop.json) und liest die
+   * TATSÄCHLICH erteilten OAuth-Scopes (access_scopes.json) — authoritativ, nicht der gespeicherte Stand.
+   */
+  async csTestConnection(orgId: string): Promise<{ connected: boolean; shopName?: string; domain?: string; grantedScopes?: string[]; writeOrdersGranted?: boolean; error?: string }> {
+    const creds = await this.csCreds(orgId);
+    if (!creds) return { connected: false, error: 'not_connected' };
+    try {
+      const shop = await this.shopifyApiGet<{ shop: { name?: string; myshopify_domain?: string; domain?: string } }>(creds.shopDomain, creds.accessToken, '/admin/api/2024-01/shop.json');
+      let grantedScopes: string[] = [];
+      try {
+        const sc = await this.shopifyApiGet<{ access_scopes: Array<{ handle: string }> }>(creds.shopDomain, creds.accessToken, '/admin/oauth/access_scopes.json');
+        grantedScopes = (sc.access_scopes ?? []).map((s) => s.handle);
+      } catch { /* access_scopes optional; Scopes bleiben leer */ }
+      return {
+        connected: true,
+        shopName: shop.shop?.name,
+        domain: shop.shop?.myshopify_domain ?? shop.shop?.domain ?? creds.shopDomain,
+        grantedScopes,
+        writeOrdersGranted: grantedScopes.includes('write_orders'),
+      };
+    } catch (e: any) {
+      return { connected: false, error: String(e?.message ?? e).slice(0, 200) };
+    }
+  }
+
   private async shopifyApiPut<T>(shopDomain: string, accessToken: string, path: string, body: unknown): Promise<T> {
     const rateLimiter = this.getRateLimiter(shopDomain);
     await rateLimiter.waitIfNeeded();
