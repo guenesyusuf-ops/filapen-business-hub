@@ -22,12 +22,18 @@ export class CsAttachmentService {
   ) {}
 
   /** Anhänge genau einer Nachricht importieren (idempotent über graphAttachmentId je Nachricht). */
-  async importForMessage(orgId: string, mailbox: string, externalMessageId: string, ticketId: string, messageId: string | null): Promise<{ imported: number; failed: number; error?: boolean }> {
+  async importForMessage(orgId: string, mailbox: string, externalMessageId: string, ticketId: string, messageId: string | null): Promise<{ imported: number; failed: number; error?: boolean; errorMsg?: string; permanent?: boolean }> {
     let atts: any[];
     try {
       atts = await this.outlook.getMessageAttachments(mailbox, externalMessageId);
-    } catch {
-      return { imported: 0, failed: 0, error: true };
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      const m = msg.match(/graph_(\d{3})/);
+      const status = m ? parseInt(m[1], 10) : null;
+      // 4xx (außer 429) = dauerhaft (z. B. Nachricht/Anhang nicht abrufbar) → als geprüft markieren,
+      // damit nicht endlos wiederholt wird. 5xx/429/Netzwerk = vorübergehend → erneut versuchen.
+      const permanent = status !== null && status >= 400 && status < 500 && status !== 429;
+      return { imported: 0, failed: 0, error: true, errorMsg: msg.slice(0, 180), permanent };
     }
     let imported = 0; let failed = 0;
     for (const a of atts) {
@@ -76,17 +82,19 @@ export class CsAttachmentService {
         AND t.status <> 'age_excluded' AND t.last_customer_message_at >= ${cutoff}
       ORDER BY m.created_at DESC
       LIMIT ${max}`;
-    let imported = 0; let messagesChecked = 0;
+    let imported = 0; let messagesChecked = 0; let errors = 0; let firstError: string | null = null;
     for (const m of msgs) {
       const r = await this.importForMessage(orgId, m.mailbox, m.external_message_id, m.ticket_id, m.id);
       imported += r.imported;
-      if (!r.error) {
-        await this.prisma.csTicketMessage.update({ where: { id: m.id }, data: { attachmentsChecked: true } }).catch(() => undefined);
-        messagesChecked++;
-      }
+      if (r.error && !r.permanent) { errors++; if (!firstError) firstError = r.errorMsg ?? 'unknown'; continue; } // vorübergehend → erneut im nächsten Takt
+      // Erfolg ODER dauerhafter Fehler → als geprüft markieren (kein endloses Wiederholen).
+      if (r.error && r.permanent) { errors++; if (!firstError) firstError = r.errorMsg ?? 'unknown'; }
+      await this.prisma.csTicketMessage.update({ where: { id: m.id }, data: { attachmentsChecked: true } }).catch(() => undefined);
+      messagesChecked++;
     }
     if (imported) await this.audit.log(orgId, { actorType: 'system', action: 'attachment.imported', entityType: 'attachment', summary: `${imported} Kundenanhang/-anhänge aus Outlook nachgeladen (${messagesChecked} Nachricht(en) geprüft)` });
-    return { messagesChecked, imported };
+    else if (errors && firstError) await this.audit.log(orgId, { actorType: 'system', action: 'attachment.import_error', entityType: 'attachment', summary: `Anhang-Import: ${errors} Fehler (Beispiel: ${firstError})` });
+    return { messagesChecked, imported, errors };
   }
 
   /** Anhangliste eines Tickets (Metadaten, ohne Bytes). */
