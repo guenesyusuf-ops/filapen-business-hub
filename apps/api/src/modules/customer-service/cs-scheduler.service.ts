@@ -54,6 +54,13 @@ export class CsSchedulerService {
   async runTick(orgId: string) {
     const reclaimed = await this.orchestrator.reclaimExpired(orgId);
     await this.staff.listFollowups(orgId, {}); // löst wiederkehrende Erinnerungen (rollOverdue) aus
+    // HÖCHSTE PRIORITÄT: abgeschnittene Nachrichten (255 Zeichen, Alt-Import über bodyPreview)
+    // vollständig nachladen und darauf basierende Entwürfe/Freigaben erneut prüfen lassen —
+    // VOR der Übergabe neuer/fälliger Arbeit, damit nichts auf unvollständiger Basis läuft.
+    const backfill = await this.outlook.backfillTruncatedBodies(orgId, { maxMessages: 40 }).catch((e: any) => ({ repaired: 0, affectedTicketIds: [] as string[], reason: String(e?.message ?? e).slice(0, 80), candidates: 0, failed: 0, morePending: false }));
+    const reReviewed = backfill.affectedTicketIds.length
+      ? await this.orchestrator.reReviewAfterBackfill(orgId, backfill.affectedTicketIds).catch(() => ({ invalidated: 0, revised: 0, skipped: 0 }))
+      : { invalidated: 0, revised: 0, skipped: 0 };
     const dueExecutions = await this.enqueueDueExecutions(orgId);
     // Posteingang abrufen — intern streng gated (nur Produktiv + freigeschaltet).
     const inbox = await this.outlook.ingestInbox(orgId).catch(() => ({ ingested: 0, reason: 'error' }));
@@ -71,7 +78,7 @@ export class CsSchedulerService {
     // aber bereits erfolgreich beantwortet wurden → korrekten Status wiederherstellen.
     const reconciled = await this.reconcileStuckTickets(orgId).catch(() => ({ reconciled: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, dueExecutions, inbox, activated, staffNotified, reconciled, backlog, dailyReport };
+    return { reclaimed, backfill, reReviewed, dueExecutions, inbox, activated, staffNotified, reconciled, backlog, dailyReport };
   }
 
   /**
@@ -248,11 +255,10 @@ export class CsSchedulerService {
         dedupKey: `execcheck:${a.id}`,
         payload: { approvalId: a.id, trigger: 'wait_elapsed' },
       });
-      if (!r.deduplicated) {
-        enqueued++;
-        await this.orchestrator.dispatchWebhook(orgId, 'lea', r.id); // Aktivierung nur (gated)
-      }
+      if (!r.deduplicated) enqueued++;
     }
+    // EIN gebündelter Weckruf statt ein Weckruf je fälliger Ausführung (Drosselungsschutz).
+    if (enqueued > 0) await this.orchestrator.wakeRole(orgId, 'lea');
     return { candidates, enqueued };
   }
 }

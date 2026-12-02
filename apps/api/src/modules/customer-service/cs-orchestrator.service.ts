@@ -4,6 +4,12 @@ import { CsAuditService } from './cs-audit.service';
 
 const LEASE_MS = 5 * 60 * 1000; // Bearbeitungs-Lease; danach wird der Auftrag wieder vergeben.
 const BACKOFF_BASE_MS = 30 * 1000; // exponentielles Backoff bei Wiederholung.
+// Kapazitätssteuerung: höchstens so viele gleichzeitig in Bearbeitung befindliche Aufträge
+// je Rolle. Der Webhook ist nur ein inhaltsloser „Arbeit vorhanden"-Weckruf; der Bot zieht
+// die Aufträge selbst (claimNext, FIFO). Deshalb reicht EIN Weckruf je Rolle pro Durchlauf —
+// NICHT ein Weckruf je Auftrag (das stürmte die externen Bots in Drosselung/Abbrüche).
+// Per Env tunebar (CS_MAX_INFLIGHT_PER_ROLE), Default bewusst konservativ.
+const MAX_INFLIGHT_PER_ROLE = Math.max(1, parseInt(process.env.CS_MAX_INFLIGHT_PER_ROLE ?? '3', 10) || 3);
 
 /**
  * HUB-SEITE der automatischen Bot-Zusammenarbeit.
@@ -121,9 +127,58 @@ export class CsOrchestratorService {
         dedupKey: `draftreq:${t.id}`, customerKey: ck, availableAt: t.firstMessageAt ?? t.createdAt,
         payload: { trigger: (lastAnswer.get(t.id) ?? 0) > 0 ? 'followup' : 'new_ticket' },
       });
-      if (!r.deduplicated) { activated++; await this.dispatchWebhook(orgId, 'lea', r.id); }
+      if (!r.deduplicated) activated++;
     }
+    // EIN gebündelter Weckruf statt ein Weckruf je Ticket (Schutz vor Drosselung/Abbrüchen).
+    if (activated > 0) await this.wakeRole(orgId, 'lea');
     return { activated };
+  }
+
+  /**
+   * Nach dem Nachladen vollständiger Nachrichtentexte: Entwürfe/Freigaben, die auf der
+   * ABGESCHNITTENEN Nachricht beruhten, erneut prüfen lassen. Entwertet offene Freigaben
+   * (kein Versand auf unvollständiger Basis), stoppt laufende Ausführungsprüfungen und stößt
+   * eine Neubearbeitung durch Lea an (bestehender Prozess). Bereits versendete/abgeschlossene
+   * Tickets werden NICHT erneut bearbeitet (nur separater Bericht). Keine zusätzliche Freigabestufe.
+   */
+  async reReviewAfterBackfill(orgId: string, ticketIds: string[]): Promise<{ invalidated: number; revised: number; skipped: number }> {
+    let invalidated = 0; let revised = 0; let skipped = 0;
+    for (const tid of ticketIds) {
+      const t = await this.prisma.csTicket.findFirst({ where: { id: tid, orgId }, select: { id: true, resolvedAt: true } });
+      if (!t) { skipped++; continue; }
+      const sent = await this.prisma.csExecution.findFirst({ where: { orgId, ticketId: tid, actionType: 'send_email', status: 'succeeded' }, select: { id: true } });
+      if (t.resolvedAt || sent) { skipped++; continue; } // bereits beantwortet/abgeschlossen → nicht erneut
+      const inv = await this.prisma.csApproval.updateMany({ where: { orgId, ticketId: tid, valid: true, usedAt: null }, data: { valid: false, invalidatedReason: 'message_backfilled' } });
+      invalidated += inv.count;
+      await this.prisma.csBotTask.updateMany({ where: { orgId, ticketId: tid, type: 'execute_check', status: { in: ['queued', 'claimed', 'processing'] } }, data: { status: 'cancelled', lastError: 'message_backfilled' } }).catch(() => undefined);
+      const draft = await this.prisma.csDraft.findFirst({ where: { orgId, ticketId: tid, status: { in: ['submitted', 'approved', 'draft'] } }, orderBy: { createdAt: 'desc' }, select: { id: true } });
+      if (draft) {
+        const r = await this.enqueue(orgId, { type: 'revise', targetRole: 'lea', ticketId: tid, draftId: draft.id, dedupKey: `revise:${draft.id}:backfill`, payload: { correctionNotes: 'Die ursprüngliche Kundennachricht war auf 255 Zeichen abgeschnitten und wurde vollständig nachgeladen. Bitte den Entwurf auf Basis des VOLLSTÄNDIGEN Kundenanliegens neu erstellen.' } });
+        if (!r.deduplicated) revised++;
+        await this.prisma.csTicket.update({ where: { id: tid }, data: { status: 'in_progress' } }).catch(() => undefined);
+      }
+      await this.audit.log(orgId, { actorType: 'system', action: 'ticket.rereview_after_backfill', entityType: 'ticket', entityId: tid, ticketId: tid, summary: `Vollständiger Inhalt nachgeladen → Freigaben entwertet (${inv.count}), Neubearbeitung${draft ? ' angestoßen' : ' nicht nötig'}` });
+    }
+    if (revised > 0) await this.wakeRole(orgId, 'lea');
+    return { invalidated, revised, skipped };
+  }
+
+  /** Aktuell in Bearbeitung (claimed/processing) je Rolle — für die Kapazitätssteuerung. */
+  private async inflightCount(orgId: string, targetRole: string): Promise<number> {
+    return this.prisma.csBotTask.count({ where: { orgId, targetRole, status: { in: ['claimed', 'processing'] } } });
+  }
+
+  /**
+   * EIN gebündelter „Arbeit vorhanden"-Weckruf je Rolle — nur wenn Kapazität frei ist.
+   * Ersetzt das frühere Weckruf-pro-Auftrag (Sturm → Rate-Limits/Abbrüche). Der Bot zieht
+   * danach selbst so viele Aufträge, wie seine Routine erlaubt (claimNext, FIFO).
+   */
+  async wakeRole(orgId: string, targetRole: 'lea' | 'grokbot'): Promise<void> {
+    try {
+      const inflight = await this.inflightCount(orgId, targetRole);
+      if (inflight >= MAX_INFLIGHT_PER_ROLE) return; // Bot ist ausgelastet — nicht nachstürmen.
+      await this.dispatchWebhook(orgId, targetRole); // ohne taskId = reiner Weckruf
+    } catch { /* Weckruf ist best-effort; der Scheduler weckt im nächsten Takt erneut. */ }
   }
 
   /** Abgelaufene Leases zurückrollen (Zeitüberschreitung): wieder verfügbar machen oder Dead-Letter. */

@@ -2326,6 +2326,19 @@ export class ShopifyService {
       createdAt: x.created_at ?? null,
     }));
     const a = o.shipping_address ?? null;
+    // Bestellpositionen (nur lesend, bereits in der Standard-Order-Antwort enthalten) —
+    // damit Lea/Grokbot erkennen, WELCHE Produkte bestellt wurden und welche Positionen
+    // bereits versendet sind (z. B. Sonderregel KC-0181 zu 3D-Stift-Versandverzögerung).
+    const items = (o.line_items ?? []).map((li: any) => ({
+      title: li.title ?? li.name ?? null,
+      variant: li.variant_title ?? null,
+      sku: li.sku ?? null,
+      quantity: li.quantity ?? null,
+      fulfillableQuantity: li.fulfillable_quantity ?? null,
+      fulfillmentStatus: li.fulfillment_status ?? null, // null | partial | fulfilled
+      productId: li.product_id != null ? String(li.product_id) : null,
+      variantId: li.variant_id != null ? String(li.variant_id) : null,
+    }));
     return {
       id: String(o.id),
       name: o.name ?? null,
@@ -2337,6 +2350,8 @@ export class ShopifyService {
       cancelledAt: o.cancelled_at ?? null,
       totalPrice: o.total_price ?? null,
       currency: o.currency ?? null,
+      lineItems: items,
+      lineItemCount: items.length,
       fulfillments: f,
       shippingAddress: a
         ? { name: a.name ?? null, company: a.company ?? null, address1: a.address1 ?? null, address2: a.address2 ?? null, zip: a.zip ?? null, city: a.city ?? null, province: a.province ?? null, country: a.country ?? null, countryCode: a.country_code ?? null, phone: a.phone ?? null }

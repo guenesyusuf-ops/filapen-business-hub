@@ -14,12 +14,26 @@ const INTEGRATION_KEYS = ['email', 'shopify', 'dhl', 'tiktok', 'knowledge-center
 export class CsService {
   constructor(private readonly prisma: PrismaService, private readonly audit: CsAuditService, private readonly orchestrator: CsOrchestratorService, private readonly tickets: CsTicketService) {}
 
+  // Kurz-Cache für den Systemstatus: Lea/Grokbot pollen diesen Wert häufig; er ändert sich
+  // selten. Ein 5-Sekunden-Cache bündelt parallele Abfragen (deutlich weniger DB-Last/
+  // Verbindungen unter Rückstandslast), ohne die Steuerung spürbar zu verzögern.
+  private statusCache = new Map<string, { at: number; data: any }>();
+  private static readonly STATUS_TTL_MS = 5000;
+
   /**
    * Live-Systemstatus für Bots (Punkt 2): authentifiziert, AUSSCHLIESSLICH LESEND.
    * Enthält keine Zugangsdaten/Geheimnisse (nur Booleans, ob etwas konfiguriert ist).
    * Bots dürfen diese Werte lesen, aber nicht verändern.
    */
   async systemStatus(orgId: string) {
+    const cached = this.statusCache.get(orgId);
+    if (cached && Date.now() - cached.at < CsService.STATUS_TTL_MS) return cached.data;
+    const data = await this.computeSystemStatus(orgId);
+    this.statusCache.set(orgId, { at: Date.now(), data });
+    return data;
+  }
+
+  private async computeSystemStatus(orgId: string) {
     const s = await this.ensureSettings(orgId);
     const graphConfigured = !!(process.env.MS_GRAPH_TENANT_ID && process.env.MS_GRAPH_CLIENT_ID && process.env.MS_GRAPH_CLIENT_SECRET);
     const [csIntegrations, emailAccts, shopify, release, queue, counter] = await Promise.all([

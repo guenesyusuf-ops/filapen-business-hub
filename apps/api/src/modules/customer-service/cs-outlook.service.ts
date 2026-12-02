@@ -93,22 +93,33 @@ export class CsOutlookService {
     return j.access_token;
   }
 
-  private async graph(method: string, path: string, body?: any): Promise<any> {
-    const tok = await this.token();
+  private async graph(method: string, path: string, body?: any, extraHeaders?: Record<string, string>): Promise<any> {
     // path kann ein absoluter @odata.nextLink sein (Paging) oder ein relativer Pfad.
     const url = path.startsWith('http') ? path : 'https://graph.microsoft.com/v1.0' + path;
-    const res = await fetch(url, {
-      method,
-      headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json' },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!res.ok) {
+    // Drosselung/ vorübergehende Serverfehler respektieren: bei 429/503 mit Retry-After
+    // (bzw. Backoff) bis zu 3x erneut versuchen, statt den Lauf abzubrechen.
+    const maxAttempts = 3;
+    for (let attempt = 1; ; attempt++) {
+      const tok = await this.token();
+      const res = await fetch(url, {
+        method,
+        headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json', ...(extraHeaders ?? {}) },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(15000),
+      });
+      if (res.ok) {
+        const ct = res.headers.get('content-type') ?? '';
+        return ct.includes('application/json') ? res.json() : null;
+      }
+      if ((res.status === 429 || res.status === 503) && attempt < maxAttempts) {
+        const ra = parseInt(res.headers.get('retry-after') ?? '', 10);
+        const waitMs = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 20000) : Math.min(1000 * 2 ** (attempt - 1), 8000);
+        await new Promise((r) => setTimeout(r, waitMs));
+        continue;
+      }
       const t = await res.text().catch(() => '');
       throw new Error(`graph_${res.status}: ${t.slice(0, 180)}`);
     }
-    const ct = res.headers.get('content-type') ?? '';
-    return ct.includes('application/json') ? res.json() : null;
   }
 
   /**
@@ -163,7 +174,9 @@ export class CsOutlookService {
       try {
         const since = acct.lastMessageReceivedAt ?? new Date(Date.now() - 24 * 3600 * 1000);
         const filter = encodeURIComponent(`receivedDateTime gt ${since.toISOString()}`);
-        const data = await this.graph('GET', `/users/${encodeURIComponent(acct.mailbox)}/mailFolders/Inbox/messages?$top=25&$orderby=receivedDateTime%20asc&$filter=${filter}&$select=id,conversationId,subject,from,receivedDateTime,bodyPreview,internetMessageId`);
+        // VOLLSTÄNDIGER Nachrichtentext (body.content) statt der auf 255 Zeichen gekürzten
+        // bodyPreview. Prefer-Header liefert den Body als reinen Text (kein HTML).
+        const data = await this.graph('GET', `/users/${encodeURIComponent(acct.mailbox)}/mailFolders/Inbox/messages?$top=25&$orderby=receivedDateTime%20asc&$filter=${filter}&$select=id,conversationId,subject,from,receivedDateTime,body,bodyPreview,internetMessageId`, undefined, { Prefer: 'outlook.body-content-type="text"' });
         const msgs: any[] = data?.value ?? [];
         const allow = (acct.ingestAllowlist ?? []).map((e) => e.toLowerCase());
         let maxTs = since;
@@ -181,7 +194,7 @@ export class CsOutlookService {
           await this.tickets.createOrAppend(
             orgId,
             // mailbox = empfangendes Postfach → Reply geht später über dasselbe Postfach/denselben Thread.
-            { channel: 'email', mailbox: acct.mailbox, customerName: from.name ?? undefined, customerEmail: from.address ?? undefined, subject: m.subject ?? undefined, body: m.bodyPreview ?? undefined, externalThreadId: m.conversationId ?? undefined, externalMessageId: m.id, receivedAt: m.receivedDateTime },
+            { channel: 'email', mailbox: acct.mailbox, customerName: from.name ?? undefined, customerEmail: from.address ?? undefined, subject: m.subject ?? undefined, body: (m.body?.content ?? m.bodyPreview) ?? undefined, externalThreadId: m.conversationId ?? undefined, externalMessageId: m.id, receivedAt: m.receivedDateTime },
             { name: 'Outlook' },
             false,
             { trusted: true },
@@ -209,7 +222,8 @@ export class CsOutlookService {
    */
   private async analyzeConversation(mailbox: string, conversationId: string): Promise<{ answered: boolean; unanswered: Array<{ id: string; fromName?: string; fromAddr?: string; subject?: string; body?: string; receivedAt: string }> }> {
     const filter = encodeURIComponent(`conversationId eq '${conversationId}'`);
-    const d = await this.graph('GET', `/users/${encodeURIComponent(mailbox)}/messages?$filter=${filter}&$top=50&$select=id,from,subject,bodyPreview,receivedDateTime`);
+    // VOLLSTÄNDIGER Body (body.content als Text) statt der 255-Zeichen-bodyPreview.
+    const d = await this.graph('GET', `/users/${encodeURIComponent(mailbox)}/messages?$filter=${filter}&$top=50&$select=id,from,subject,body,bodyPreview,receivedDateTime`, undefined, { Prefer: 'outlook.body-content-type="text"' });
     const msgs: any[] = (d?.value ?? []).slice().sort((a, b) => new Date(a.receivedDateTime).getTime() - new Date(b.receivedDateTime).getTime());
     const mb = mailbox.toLowerCase();
     let lastSentIdx = -1;
@@ -217,7 +231,7 @@ export class CsOutlookService {
     const after = msgs.slice(lastSentIdx + 1).filter((m) => (m.from?.emailAddress?.address ?? '').toLowerCase() !== mb);
     return {
       answered: after.length === 0,
-      unanswered: after.map((m) => ({ id: m.id, fromName: m.from?.emailAddress?.name, fromAddr: m.from?.emailAddress?.address, subject: m.subject, body: m.bodyPreview, receivedAt: m.receivedDateTime })),
+      unanswered: after.map((m) => ({ id: m.id, fromName: m.from?.emailAddress?.name, fromAddr: m.from?.emailAddress?.address, subject: m.subject, body: (m.body?.content ?? m.bodyPreview), receivedAt: m.receivedDateTime })),
     };
   }
 
@@ -261,23 +275,33 @@ export class CsOutlookService {
     let processed = 0;
     const perMailbox: Record<string, any> = {};
     for (const acct of accts) {
-      const stats = { created: 0, skippedAnswered: 0, skippedAllowlist: 0, uncertain: 0 };
+      const stats = { created: 0, skippedAnswered: 0, skippedAllowlist: 0, skippedExisting: 0, uncertain: 0, scanned: 0, pages: 0 };
       const allow = (acct.ingestAllowlist ?? []).map((e) => e.toLowerCase());
       const seenConv = new Set<string>();
       try {
         const filter = encodeURIComponent(`receivedDateTime ge ${sinceIso}`);
         let next: string | null = `/users/${encodeURIComponent(acct.mailbox)}/mailFolders/Inbox/messages?$top=50&$orderby=receivedDateTime%20asc&$filter=${filter}&$select=id,conversationId,from,receivedDateTime`;
-        let handled = 0;
-        while (next && handled < maxPer) {
+        // FORTSCHRITT: maxPer begrenzt die Zahl NEUER Threads pro Lauf (nicht die Zahl der
+        // betrachteten Nachrichten). Bereits importierte Threads werden günstig per DB
+        // übersprungen (KEIN Graph-Aufruf) und zählen NICHT gegen maxPer — sonst stagniert
+        // der Import, weil jeder Lauf dieselben ersten N bereits importierten Threads prüft.
+        let createdThisRun = 0;
+        // Sicherheitsnetz gegen Endlos-Paging bei sehr großen Postfächern.
+        const maxPages = 200;
+        while (next && createdThisRun < maxPer && stats.pages < maxPages) {
           const data: any = await this.graph('GET', next);
+          stats.pages++;
           for (const m of data?.value ?? []) {
-            if (handled >= maxPer) break;
+            if (createdThisRun >= maxPer) break;
             const cid = m.conversationId as string | undefined;
             if (!cid || seenConv.has(cid)) continue;
             seenConv.add(cid);
+            stats.scanned++;
             const sender = (m.from?.emailAddress?.address ?? '').toLowerCase();
             if (allow.length > 0 && !allow.includes(sender)) { stats.skippedAllowlist++; continue; }
-            handled++;
+            // Bereits importierter Thread? → günstig überspringen (kein Graph, kein maxPer-Verbrauch).
+            const existing = await this.prisma.csTicket.findFirst({ where: { orgId, externalThreadId: cid }, select: { id: true } });
+            if (existing) { stats.skippedExisting++; continue; }
             let analysis;
             try { analysis = await this.analyzeConversation(acct.mailbox, cid); }
             catch { stats.uncertain++; continue; } // im Zweifel NICHT erneut beantworten
@@ -290,10 +314,11 @@ export class CsOutlookService {
                 { name: 'Outlook-Rückstand' }, false, { trusted: true },
               );
             }
-            stats.created++; processed++;
+            stats.created++; createdThisRun++; processed++;
           }
           next = data?.['@odata.nextLink'] ?? null;
         }
+        stats['morePages'] = !!next; // true = weitere Seiten offen (nächster Lauf macht weiter)
       } catch (e: any) {
         stats['error'] = String(e?.message ?? e).slice(0, 180);
         this.logger.warn(`ingestBacklog fehlgeschlagen (${orgId}/${acct.mailbox})`);
@@ -302,6 +327,46 @@ export class CsOutlookService {
     }
     if (processed) await this.audit.log(orgId, { actorType: 'system', action: 'email.backlog_ingested', entityType: 'email', summary: `Rückstand: ${processed} offene Konversation(en) aus ${accts.length} Postfach/Postfächern` });
     return { processed, perMailbox };
+  }
+
+  /**
+   * NACHLADEN vollständiger Nachrichtentexte für bereits importierte, auf 255 Zeichen
+   * abgeschnittene Nachrichten (Alt-Import über bodyPreview). KEINE neuen Tickets, KEINE
+   * Kundenaktion — reine Datenreparatur am echten Postfach. Idempotent (nur length=255),
+   * in Chargen (maxMessages). Gibt die betroffenen Ticket-IDs zurück, damit die Orchestrierung
+   * darauf basierende Entwürfe/Freigaben erneut prüfen lassen kann.
+   */
+  async backfillTruncatedBodies(orgId: string, opts: { maxMessages?: number } = {}): Promise<{ reason?: string; candidates: number; repaired: number; failed: number; affectedTicketIds: string[]; morePending: boolean }> {
+    const empty = { candidates: 0, repaired: 0, failed: 0, affectedTicketIds: [] as string[], morePending: false };
+    const settings = await this.prisma.csSettings.findUnique({ where: { orgId } });
+    if (settings?.mode !== 'production') return { ...empty, reason: 'not_production' };
+    if (!this.appConfigured()) return { ...empty, reason: 'graph_not_configured' };
+    const max = Math.min(Math.max(opts.maxMessages ?? 40, 1), 200);
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; emid: string; ticketId: string; mailbox: string | null }>>`
+      SELECT m.id, m.external_message_id AS emid, m.ticket_id AS "ticketId", t.mailbox
+      FROM cs_ticket_messages m JOIN cs_tickets t ON t.id = m.ticket_id
+      WHERE m.org_id = ${orgId}::uuid AND m.direction='inbound'
+        AND m.external_message_id IS NOT NULL AND length(m.body) = 255
+      LIMIT ${max + 1}`;
+    const batch = rows.slice(0, max);
+    const morePending = rows.length > max;
+    let repaired = 0; let failed = 0;
+    const affected = new Set<string>();
+    for (const r of batch) {
+      if (!r.mailbox) { failed++; continue; }
+      try {
+        const d = await this.graph('GET', `/users/${encodeURIComponent(r.mailbox)}/messages/${encodeURIComponent(r.emid)}?$select=body,bodyPreview`, undefined, { Prefer: 'outlook.body-content-type="text"' });
+        const full: string | null = d?.body?.content ?? d?.bodyPreview ?? null;
+        if (full && full.length > 255) {
+          await this.prisma.csTicketMessage.update({ where: { id: r.id }, data: { body: full } });
+          repaired++; affected.add(r.ticketId);
+        } else {
+          failed++; // Vollinhalt nicht länger als 255 (selten) oder nicht lesbar — nicht erneut markieren
+        }
+      } catch { failed++; }
+    }
+    if (repaired) await this.audit.log(orgId, { actorType: 'system', action: 'email.body_backfilled', entityType: 'email', summary: `${repaired} abgeschnittene Nachricht(en) vollständig nachgeladen (${affected.size} Ticket(s))` });
+    return { candidates: batch.length, repaired, failed, affectedTicketIds: [...affected], morePending };
   }
 
   /**
