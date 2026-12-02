@@ -4,6 +4,7 @@ import { CsAuditService } from './cs-audit.service';
 import { CsTicketService } from './cs-ticket.service';
 import { CsAuthContext } from './cs-auth';
 import { renderCustomerEmailHtml } from './cs-email-format';
+import { ticketAgeCutoff } from './cs-wait.util';
 
 /**
  * Zentrale Outlook-Anbindung über Microsoft Graph (App-only / Client-Credentials).
@@ -175,6 +176,7 @@ export class CsOutlookService {
     // EIGENE Postfachadressen (beide Postfächer) — damit eigene AUSGEHENDE Antworten, die im
     // Posteingang auftauchen, NIEMALS als eingehende Kundennachricht importiert werden.
     const ownAddrs = await this.ownMailboxAddresses(orgId);
+    const ageCut = ticketAgeCutoff().getTime(); // 30-Tage-Grenze: ältere Mails gar nicht erst importieren
 
     let total = 0;
     const perMailbox: Record<string, number> = {};
@@ -204,6 +206,13 @@ export class CsOutlookService {
             continue;
           }
           if (allow.length > 0 && !allow.includes(sender)) {
+            const ts0 = new Date(m.receivedDateTime);
+            if (ts0 > maxTs) maxTs = ts0;
+            continue;
+          }
+          // ALTERSGRENZE beim Import: Nachricht älter als 30 Tage → kein Ticket anlegen.
+          // Wasserlinie trotzdem vorrücken (gilt als gesehen, nicht erneut geprüft).
+          if (new Date(m.receivedDateTime).getTime() < ageCut) {
             const ts0 = new Date(m.receivedDateTime);
             if (ts0 > maxTs) maxTs = ts0;
             continue;
@@ -311,7 +320,7 @@ export class CsOutlookService {
     let processed = 0;
     const perMailbox: Record<string, any> = {};
     for (const acct of accts) {
-      const stats = { created: 0, skippedAnswered: 0, skippedAllowlist: 0, skippedExisting: 0, skippedOwn: 0, uncertain: 0, scanned: 0, pages: 0 };
+      const stats = { created: 0, skippedAnswered: 0, skippedAllowlist: 0, skippedExisting: 0, skippedOwn: 0, skippedAged: 0, uncertain: 0, scanned: 0, pages: 0 };
       const allow = (acct.ingestAllowlist ?? []).map((e) => e.toLowerCase());
       const seenConv = new Set<string>();
       try {
@@ -343,6 +352,10 @@ export class CsOutlookService {
             try { analysis = await this.analyzeConversation(acct.mailbox, cid); }
             catch { stats.uncertain++; continue; } // im Zweifel NICHT erneut beantworten
             if (analysis.answered) { stats.skippedAnswered++; continue; }
+            // ALTERSGRENZE beim Import: liegt die NEUESTE offene Kundennachricht älter als 30 Tage,
+            // wird KEIN Ticket angelegt (kein Rückstand aus vergangenen Monaten).
+            const newestOpen = analysis.unanswered.reduce((mx, u) => Math.max(mx, new Date(u.receivedAt).getTime()), 0);
+            if (newestOpen > 0 && newestOpen < ticketAgeCutoff().getTime()) { stats.skippedAged++; continue; }
             // Offene Nachrichten (nach der letzten gesendeten Antwort) als Ticket anlegen/ergänzen.
             for (const um of analysis.unanswered) {
               await this.tickets.createOrAppend(
@@ -454,7 +467,7 @@ export class CsOutlookService {
    * (Graph reply). Echte Kundenaktion — wird ausschließlich von der Freigabekontrolle (cs-approval)
    * aufgerufen, nie direkt von Bots. Das Postfach stammt aus dem Ticket (ticket.mailbox).
    */
-  async sendReply(orgId: string, mailbox: string, graphMessageId: string, bodyHtml: string): Promise<{ sent: boolean; error?: string; unclear?: boolean }> {
+  async sendReply(orgId: string, mailbox: string, graphMessageId: string, bodyHtml: string): Promise<{ sent: boolean; error?: string; unclear?: boolean; acceptedAt?: string; sentMessageId?: string | null; internetMessageId?: string | null }> {
     if (!this.appConfigured()) return { sent: false, unclear: false, error: 'graph_not_configured' };
     const acct = await this.getAccountByMailbox(orgId, mailbox);
     if (!acct) return { sent: false, unclear: false, error: 'unknown_mailbox' };
@@ -463,8 +476,24 @@ export class CsOutlookService {
       // sonst verschluckt HTML alle \n und der Text erscheint als ein Block).
       const html = renderCustomerEmailHtml(bodyHtml);
       await this.graph('POST', `/users/${encodeURIComponent(acct.mailbox)}/messages/${graphMessageId}/reply`, { message: { body: { contentType: 'HTML', content: html } } });
-      await this.audit.log(orgId, { actorType: 'system', action: 'email.reply_sent', entityType: 'email', summary: `Antwort im Thread versendet (${acct.mailbox})` });
-      return { sent: true };
+      // Versandnachweis = ANNAHME durch den Mailserver (Graph hat den Sendeauftrag akzeptiert).
+      // Eine bestätigte ZUSTELLUNG ist über Graph App-only nicht verfügbar (separates Message-Trace).
+      const acceptedAt = new Date().toISOString();
+      // Best-effort: Mailserver-Identifikator der gesendeten Nachricht aus dem Thread nachladen.
+      let sentMessageId: string | null = null; let internetMessageId: string | null = null;
+      try {
+        const parent = await this.graph('GET', `/users/${encodeURIComponent(acct.mailbox)}/messages/${graphMessageId}?$select=conversationId`);
+        const cid = parent?.conversationId;
+        if (cid) {
+          const f = encodeURIComponent(`conversationId eq '${cid}'`);
+          const sentList = await this.graph('GET', `/users/${encodeURIComponent(acct.mailbox)}/messages?$filter=${f}&$orderby=sentDateTime desc&$top=5&$select=id,internetMessageId,from,sentDateTime`);
+          const mb = acct.mailbox.toLowerCase();
+          const mine = (sentList?.value ?? []).find((m: any) => (m.from?.emailAddress?.address ?? '').toLowerCase() === mb);
+          if (mine) { sentMessageId = mine.id ?? null; internetMessageId = mine.internetMessageId ?? null; }
+        }
+      } catch { /* Nachweis-Nachladen ist best-effort; der Versand selbst gilt als angenommen */ }
+      await this.audit.log(orgId, { actorType: 'system', action: 'email.reply_sent', entityType: 'email', summary: `Antwort im Thread versendet (${acct.mailbox})${internetMessageId ? ` · ${internetMessageId}` : ''}` });
+      return { sent: true, acceptedAt, sentMessageId, internetMessageId };
     } catch (e: any) {
       // UNKLARES Versandergebnis unterscheiden: bei 4xx (außer 429) steht fest, dass NICHT gesendet
       // wurde (sicher wiederholbar). Bei Timeout/Netzwerkfehler/5xx/429 ist UNKLAR, ob die Mail raus

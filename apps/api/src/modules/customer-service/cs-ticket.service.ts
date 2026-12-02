@@ -165,10 +165,15 @@ export class CsTicketService {
       },
     });
     // Letzte Kundennachricht als Wartezeit-Basis fortschreiben (gilt für create + append).
-    // War das Ticket wegen Altersgrenze ausgeschlossen, macht die neue Nachricht es wieder aktuell
-    // → zurück auf 'new', damit es regulär (wieder) bearbeitet wird.
-    const reactivateAged = ticket.status === 'age_excluded';
-    await this.prisma.csTicket.update({ where: { id: ticket.id }, data: { lastCustomerMessageAt: received.date, ...(reactivateAged ? { status: 'new' } : {}) } });
+    // Eine NEUE Kundennachricht auf einem bereits abgeschlossenen ODER altersbedingt
+    // ausgeschlossenen Ticket ist ein neues/weiter offenes Anliegen → zurück auf 'new', damit es
+    // regulär (wieder) bearbeitet wird. Der bisherige Verlauf bleibt vollständig erhalten.
+    const reactivate = !created && (ticket.status === 'age_excluded' || ticket.status === 'resolved');
+    await this.prisma.csTicket.update({
+      where: { id: ticket.id },
+      data: { lastCustomerMessageAt: received.date, ...(reactivate ? { status: 'new', resolvedAt: null, resolvedReason: null } : {}) },
+    });
+    if (reactivate) await this.audit.log(orgId, { actorType: 'system', action: 'ticket.reactivated', entityType: 'ticket', entityId: ticket.id, ticketId: ticket.id, summary: `Neue Kundennachricht auf ${ticket.status} → erneute Bearbeitung` });
     // Neue Kundennachricht → bestehende offene Freigaben dieses Tickets ungültig machen.
     if (!created) {
       await this.prisma.csApproval.updateMany({
@@ -197,7 +202,7 @@ export class CsTicketService {
     if (order) or.push({ orderNumber: order });
     const siblings = await this.prisma.csTicket.findMany({
       where: { orgId, id: { not: ticketId }, OR: or },
-      select: { id: true, ticketNo: true, subject: true, status: true, mailbox: true, customerEmail: true, orderNumber: true, externalThreadId: true, createdAt: true, lastCustomerMessageAt: true },
+      select: { id: true, ticketNo: true, subject: true, status: true, mailbox: true, customerEmail: true, orderNumber: true, externalThreadId: true, createdAt: true, lastCustomerMessageAt: true, resolvedByTicketId: true, resolvedReason: true, resolvedAt: true },
       orderBy: { createdAt: 'desc' }, take: 50,
     });
     const ids = siblings.map((s) => s.id);
@@ -206,17 +211,36 @@ export class CsTicketService {
       : [];
     const sentByTicket = new Map<string, { simulated: boolean; at: Date | null }>();
     for (const e of sent) if (e.ticketId && !sentByTicket.has(e.ticketId)) sentByTicket.set(e.ticketId, { simulated: e.simulated, at: e.completedAt });
+    // Für gemeinsam beantwortete (abgedeckte) Schwester-Tickets: Ticketnummer + Versandzeit des
+    // HAUPTTICKETS nachschlagen (Verlinkung + „Antwort über Hauptticket versendet").
+    const mainIds = [...new Set(siblings.map((s) => s.resolvedByTicketId).filter((x): x is string => !!x))];
+    const mainMap = new Map<string, { ticketNo: string; sentAt: Date | null }>();
+    if (mainIds.length) {
+      const mains = await this.prisma.csTicket.findMany({ where: { orgId, id: { in: mainIds } }, select: { id: true, ticketNo: true } });
+      const mainSends = await this.prisma.csExecution.findMany({ where: { orgId, ticketId: { in: mainIds }, actionType: 'send_email', status: 'succeeded' }, select: { ticketId: true, completedAt: true }, orderBy: { completedAt: 'desc' } });
+      const sendAt = new Map<string, Date | null>();
+      for (const e of mainSends) if (e.ticketId && !sendAt.has(e.ticketId)) sendAt.set(e.ticketId, e.completedAt);
+      for (const m of mains) mainMap.set(m.id, { ticketNo: m.ticketNo, sentAt: sendAt.get(m.id) ?? null });
+    }
     return {
       ticketId, customerEmail: email, orderNumber: order,
       siblings: siblings.map((s) => {
         const a = sentByTicket.get(s.id);
+        const coveredBy = s.resolvedByTicketId ? mainMap.get(s.resolvedByTicketId) ?? null : null;
+        // „answered" = eigener Versand ODER durch gemeinsame Antwort abgedeckt ODER resolved.
+        const answered = !!a || !!s.resolvedByTicketId || s.status === 'resolved';
         return {
           ticketId: s.id, ticketNo: s.ticketNo, subject: s.subject, status: s.status, mailbox: s.mailbox,
           sameOrder: !!order && s.orderNumber === order,
           sameCustomer: !!email && s.customerEmail?.toLowerCase() === email,
           sameThread: !!t.externalThreadId && s.externalThreadId === t.externalThreadId,
           createdAt: s.createdAt, lastCustomerMessageAt: s.lastCustomerMessageAt,
-          answered: !!a, answeredSimulated: a?.simulated ?? null, answeredAt: a?.at ?? null,
+          answered, answeredSimulated: a?.simulated ?? null,
+          answeredAt: a?.at ?? coveredBy?.sentAt ?? s.resolvedAt ?? null,
+          // Gemeinsame Antwort: Verlinkung + Grund, damit nachvollziehbar ist, worüber beantwortet wurde.
+          coveredByTicketId: s.resolvedByTicketId ?? null,
+          coveredByTicketNo: coveredBy?.ticketNo ?? null,
+          closeReason: s.resolvedReason ?? null,
         };
       }),
     };
@@ -263,7 +287,8 @@ export class CsTicketService {
   /** Rückstands-Kennzahlen fürs Dashboard (Transparenz) — runden-korrekt (Folgefragen zählen). */
   async backlogMetrics(orgId: string) {
     const tickets = await this.prisma.csTicket.findMany({
-      where: { orgId, lastCustomerMessageAt: { not: null } },
+      // Nur relevante Anfragen innerhalb der 30-Tage-Grenze; Altlasten zählen nicht mit.
+      where: { orgId, lastCustomerMessageAt: { gte: ticketAgeCutoff() }, status: { not: 'age_excluded' } },
       select: { id: true, ticketNo: true, firstMessageAt: true, lastCustomerMessageAt: true, customerEmail: true, orderNumber: true, resolvedAt: true },
     });
     const lastAnswer = await this.lastAnswerByTicket(orgId, tickets.map((t) => t.id));
@@ -291,7 +316,27 @@ export class CsTicketService {
 
   async list(orgId: string, filter: { status?: string; assignee?: string; q?: string; limit?: number } = {}) {
     const where: any = { orgId };
-    if (filter.status) where.status = filter.status;
+    // Sonderfilter 'sent' = Tickets mit tatsächlich ERFOLGREICH versendeter Kundenantwort
+    // (unabhängig vom aktuellen Status: 'Wartet auf Kunde' nach Versand ODER 'resolved' bei
+    // gemeinsamer Antwort) — damit versendete Antworten jederzeit nachvollziehbar sind.
+    if (filter.status === 'sent') {
+      const sentRows = await this.prisma.$queryRaw<Array<{ ticket_id: string }>>`
+        SELECT DISTINCT ticket_id FROM cs_executions
+        WHERE org_id = ${orgId}::uuid AND action_type='send_email' AND status='succeeded' AND simulated = false AND ticket_id IS NOT NULL`;
+      where.id = { in: sentRows.map((r) => r.ticket_id) };
+    } else if (filter.status === 'tech_error') {
+      // Technische Fehler = Tickets mit fehlgeschlagener/unklarer Ausführung.
+      const errRows = await this.prisma.$queryRaw<Array<{ ticket_id: string }>>`
+        SELECT DISTINCT ticket_id FROM cs_executions
+        WHERE org_id = ${orgId}::uuid AND status IN ('failed','unknown') AND ticket_id IS NOT NULL`;
+      where.id = { in: errRows.map((r) => r.ticket_id) };
+    } else if (filter.status) {
+      where.status = filter.status;
+    } else {
+      // Standardliste zeigt NUR aktive/relevante Tickets — altersbedingt Ausgeschlossene nur über
+      // den expliziten Filter 'age_excluded'.
+      where.status = { not: 'age_excluded' };
+    }
     if (filter.assignee) where.assignee = filter.assignee;
     if (filter.q?.trim()) {
       const q = filter.q.trim();
@@ -316,7 +361,15 @@ export class CsTicketService {
       this.prisma.csStaffRequest.findMany({ where: { ticketId: id, orgId }, orderBy: { createdAt: 'desc' } }),
       this.prisma.csExecution.findMany({ where: { ticketId: id, orgId }, orderBy: { createdAt: 'desc' } }),
     ]);
-    return { ...ticket, messages, drafts, approvals, staffRequests, executions };
+    // Nachvollziehbarkeit: Abschlussgrund, Verlinkung zum Hauptticket (bei gemeinsamer Antwort)
+    // und zusammengehörige Tickets — alles in einem Aufruf für die Ticketansicht.
+    let resolvedByTicketNo: string | null = null;
+    if (ticket.resolvedByTicketId) {
+      const main = await this.prisma.csTicket.findFirst({ where: { id: ticket.resolvedByTicketId, orgId }, select: { ticketNo: true } });
+      resolvedByTicketNo = main?.ticketNo ?? null;
+    }
+    const related = await this.relatedCases(orgId, id).catch(() => ({ siblings: [] as any[] }));
+    return { ...ticket, resolvedByTicketNo, related: (related as any).siblings ?? [], messages, drafts, approvals, staffRequests, executions };
   }
 
   async setStatus(orgId: string, id: string, status: string, actor: { name?: string | null; type?: 'user' | 'bot' }) {

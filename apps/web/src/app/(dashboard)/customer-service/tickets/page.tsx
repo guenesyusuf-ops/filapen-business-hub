@@ -9,9 +9,10 @@ import { csApi, CsTicket, CsTicketStatus, CS_STATUS_LABELS } from '@/lib/custome
 const TONE: Record<CsTicketStatus, 'ok' | 'warn' | 'crit' | 'neutral' | 'info'> = {
   new: 'info', in_progress: 'info', waiting_for_review: 'warn', revision_required: 'warn', approved: 'ok',
   waiting_for_send: 'warn', waiting_for_customer: 'neutral', waiting_for_yusuf: 'warn', waiting_for_kris: 'warn',
-  blocked: 'crit', resolved: 'ok',
+  blocked: 'crit', resolved: 'ok', age_excluded: 'neutral',
 };
-const STATUS_FILTERS = ['', 'new', 'in_progress', 'waiting_for_review', 'revision_required', 'approved', 'waiting_for_yusuf', 'waiting_for_kris', 'blocked', 'resolved'];
+const STATUS_FILTERS = ['', 'sent', 'new', 'in_progress', 'waiting_for_review', 'revision_required', 'approved', 'waiting_for_customer', 'waiting_for_kris', 'waiting_for_yusuf', 'resolved', 'age_excluded', 'tech_error', 'blocked'];
+const PSEUDO_LABELS: Record<string, string> = { sent: 'Versendet', tech_error: 'Technischer Fehler' };
 
 export default function CsTicketsPage() {
   const router = useRouter();
@@ -80,7 +81,7 @@ export default function CsTicketsPage() {
           </div>
         </form>
         <Select value={status} onChange={(e) => setStatus(e.target.value)} className="w-52">
-          {STATUS_FILTERS.map((s) => <option key={s} value={s}>{s === '' ? 'Alle Status' : CS_STATUS_LABELS[s as CsTicketStatus]}</option>)}
+          {STATUS_FILTERS.map((s) => <option key={s} value={s}>{s === '' ? 'Alle Status' : PSEUDO_LABELS[s] ?? CS_STATUS_LABELS[s as CsTicketStatus]}</option>)}
         </Select>
         <Select value={sort} onChange={(e) => setSort(e.target.value)} className="w-44">
           <option value="updated">Zuletzt aktualisiert</option>

@@ -30,13 +30,14 @@ export const CS_MODE_LABELS: Record<CsMode, string> = { setup: 'Einrichtung', te
 
 export type CsTicketStatus =
   | 'new' | 'in_progress' | 'waiting_for_review' | 'revision_required' | 'approved'
-  | 'waiting_for_send' | 'waiting_for_customer' | 'waiting_for_yusuf' | 'waiting_for_kris' | 'blocked' | 'resolved';
+  | 'waiting_for_send' | 'waiting_for_customer' | 'waiting_for_yusuf' | 'waiting_for_kris' | 'blocked' | 'resolved'
+  | 'age_excluded';
 
 export const CS_STATUS_LABELS: Record<CsTicketStatus, string> = {
   new: 'Neu', in_progress: 'In Bearbeitung', waiting_for_review: 'Wartet auf Grokbot',
   revision_required: 'Überarbeitung nötig', approved: 'Freigegeben', waiting_for_send: 'Wartet auf Versand',
-  waiting_for_customer: 'Wartet auf Kunde', waiting_for_yusuf: 'Wartet auf Yusuf', waiting_for_kris: 'Wartet auf Kris',
-  blocked: 'Blockiert', resolved: 'Abgeschlossen',
+  waiting_for_customer: 'Wartet auf Kunde', waiting_for_yusuf: 'Wartet auf Geschäftsführung', waiting_for_kris: 'Wartet auf Kris',
+  blocked: 'Blockiert', resolved: 'Abgeschlossen', age_excluded: 'Älter als 30 Tage (ausgeschlossen)',
 };
 
 export interface CsSettings {
@@ -75,7 +76,7 @@ export interface CsBacklog {
 export interface CsDashboard {
   mode: CsMode; killSwitch: boolean; autoOrchestration?: boolean; since: string; backlogEnabled?: boolean; backlog?: CsBacklog;
   metrics: {
-    incomingToday: number; open: number; resolved: number; waitingForGrokbot: number;
+    incomingToday: number; open: number; resolved: number; sent?: number; waitingForGrokbot: number;
     waitingForYusuf: number; waitingForKris: number; overdueStaffRequests: number;
     avgResponseMinutes: number | null; approvedResponses: number; rejectedDrafts: number;
     revisionTickets: number; blockedActions: number; knowledgeGaps: number; newSuggestions: number; technicalErrors: number;

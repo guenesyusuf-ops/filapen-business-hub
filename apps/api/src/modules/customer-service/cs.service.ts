@@ -222,7 +222,7 @@ export class CsService {
     const now = new Date();
     // Last reduziert (verhindert intermittierende 500 durch zu viele parallele Queries + DB-Latenz):
     // alle Ticket-Status in EINEM groupBy statt ~8 Einzel-Counts, Executions ebenso.
-    const [ticketStatus, execStatus, incomingToday, overdueFollowups, approvals, rejected, backlog] = await Promise.all([
+    const [ticketStatus, execStatus, incomingToday, overdueFollowups, approvals, rejected, backlog, sentRows] = await Promise.all([
       this.prisma.csTicket.groupBy({ by: ['status'], where: { orgId }, _count: { _all: true } }),
       this.prisma.csExecution.groupBy({ by: ['status'], where: { orgId }, _count: { _all: true } }),
       this.prisma.csTicket.count({ where: { orgId, createdAt: { gte: sinceDate } } }),
@@ -230,11 +230,15 @@ export class CsService {
       this.prisma.csApproval.count({ where: { orgId, decision: 'approved' } }),
       this.prisma.csApproval.count({ where: { orgId, decision: 'revision_required' } }),
       this.tickets.backlogMetrics(orgId),
+      // Tatsächlich versendete Kundenantworten (distinct Tickets mit erfolgreichem echtem Versand).
+      this.prisma.$queryRaw<Array<{ c: bigint }>>`SELECT count(DISTINCT ticket_id)::bigint c FROM cs_executions WHERE org_id = ${orgId}::uuid AND action_type='send_email' AND status='succeeded' AND simulated = false`,
     ]);
     const tc = (s: string) => ticketStatus.find((g) => g.status === s)?._count._all ?? 0;
     const ec = (s: string) => execStatus.find((g) => g.status === s)?._count._all ?? 0;
-    const open = ticketStatus.filter((g) => g.status !== 'resolved').reduce((a, g) => a + g._count._all, 0);
+    // 'Offen' zählt NUR aktive Tickets — abgeschlossene UND altersbedingt ausgeschlossene bleiben außen vor.
+    const open = ticketStatus.filter((g) => g.status !== 'resolved' && g.status !== 'age_excluded').reduce((a, g) => a + g._count._all, 0);
     const resolved = tc('resolved');
+    const ageExcluded = tc('age_excluded');
     const waitGrokbot = tc('waiting_for_review');
     const waitYusuf = tc('waiting_for_yusuf');
     const waitKris = tc('waiting_for_kris');
@@ -253,6 +257,8 @@ export class CsService {
         incomingToday,
         open,
         resolved,
+        ageExcluded, // altersbedingt ausgeschlossen (nicht in 'offen' enthalten)
+        sent: Number(sentRows?.[0]?.c ?? 0), // tatsächlich versendete Kundenantworten (nachvollziehbar)
         waitingForGrokbot: waitGrokbot,
         waitingForYusuf: waitYusuf,
         waitingForKris: waitKris,

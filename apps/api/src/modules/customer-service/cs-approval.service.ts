@@ -203,7 +203,7 @@ export class CsApprovalService {
 
   async submitDecision(
     bot: CsBotContext,
-    input: { draftId: string; decision: string; correctionNotes?: string; approvedActions?: Array<{ type: string; params?: any }>; reviewedKnowledge?: any; requiredConditions?: any[]; waitExemption?: boolean; waitExemptionReason?: string },
+    input: { draftId: string; decision: string; correctionNotes?: string; approvedActions?: Array<{ type: string; params?: any }>; reviewedKnowledge?: any; requiredConditions?: any[]; waitExemption?: boolean; waitExemptionReason?: string; closesTicket?: boolean },
   ) {
     if (bot.role !== 'grokbot') throw new ForbiddenException('Nur Grokbot darf Entwürfe prüfen/freigeben');
     if (!DECISIONS.includes(input.decision)) throw new BadRequestException('Ungültige Entscheidung');
@@ -281,6 +281,10 @@ export class CsApprovalService {
           requiredConditions: input.decision === 'approved' ? input.requiredConditions ?? [] : undefined,
           waitExemption,
           waitExemptionReason,
+          // Grokbots QC-Urteil: schließt diese Antwort das Kundenanliegen vollständig ab?
+          // true → Ticket nach Versand automatisch 'resolved' (sofern keine Mitarbeiteranfrage offen);
+          // false/null → 'Wartet auf Kunde' (bestehendes Verhalten, Rückmeldung erwartet).
+          closesTicket: input.decision === 'approved' ? (input.closesTicket ?? null) : null,
           reviewerBotId: bot.botId,
           reviewerBotRole: bot.role,
           correctionNotes: input.correctionNotes ?? null,
@@ -624,7 +628,8 @@ export class CsApprovalService {
             }
             throw new Error(error); // definitiver Fehler → generischer catch → 'failed', Anliegen freigegeben
           }
-          actionResult = { sent: true, mailbox: realPlan.mailbox };
+          // Versandnachweis festhalten: Annahme durch den Mailserver + verfügbare Identifikatoren.
+          actionResult = { sent: true, mailbox: realPlan.mailbox, acceptedAt: r.acceptedAt ?? new Date().toISOString(), sentMessageId: r.sentMessageId ?? null, internetMessageId: r.internetMessageId ?? null, deliveryConfirmed: false };
         } else {
           const r = await this.shopify.updateShippingAddress(bot.orgId, realPlan.orderExternalId, realPlan.address, { botId: bot.botId, name: bot.name });
           if (!r.ok) throw new Error(r.error || 'address_change_failed');
@@ -642,11 +647,33 @@ export class CsApprovalService {
 
     // Erfolg (real ODER simuliert im Testmodus) abschließen.
     const effectReason = simulated ? 'simuliert' : 'ausgefuehrt';
+    // AUTOMATISCHER ABSCHLUSS: Wenn Grokbot die Antwort als vollständig abschließend beurteilt
+    // (approval.closesTicket===true) UND keine Mitarbeiteranfrage mehr offen ist → Ticket direkt
+    // 'resolved'. Sonst 'Wartet auf Kunde' (Rückmeldung erwartet). Nur bei send_email.
+    let finalStatus = 'waiting_for_customer';
+    let finalResolvedReason: string | null = null;
+    if (input.actionType === 'send_email' && approval!.closesTicket === true) {
+      const openStaff = await this.prisma.csStaffRequest.findFirst({ where: { orgId: bot.orgId, ticketId: input.ticketId, status: 'open' }, select: { id: true } });
+      if (!openStaff) { finalStatus = 'resolved'; finalResolvedReason = 'answered_complete'; }
+    }
     await this.prisma.$transaction([
       this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated, approvalId: approval!.id, detail: { reason: effectReason, realEffect, result: actionResult, waitExemption: exemptionUsed, waitExemptionReason: exemptionUsed ? approval!.waitExemptionReason : null, checks }, completedAt: new Date() } }),
       this.prisma.csDraft.update({ where: { id: draft!.id }, data: { status: 'sent' } }),
-      this.prisma.csTicket.update({ where: { id: input.ticketId }, data: { status: 'waiting_for_customer' } }),
+      this.prisma.csTicket.update({ where: { id: input.ticketId }, data: { status: finalStatus, ...(finalStatus === 'resolved' ? { resolvedAt: new Date(), resolvedReason: finalResolvedReason } : {}) } }),
     ]);
+
+    // Tatsächlich versendete E-Mail als AUSGEHENDE Nachricht im Kommunikationsverlauf festhalten
+    // (eindeutig vom Entwurf unterschieden; mit Mailserver-Identifikator als Versandnachweis).
+    if (!simulated && input.actionType === 'send_email') {
+      await this.prisma.csTicketMessage.create({
+        data: {
+          orgId: bot.orgId, ticketId: input.ticketId, direction: 'outbound', author: 'bot',
+          fromAddress: realPlan && realPlan.kind === 'email' ? realPlan.mailbox : null,
+          externalMessageId: (actionResult as any)?.sentMessageId ?? null,
+          subject: draft!.subject ?? null, body: draft!.body ?? null, receivedAt: new Date(),
+        },
+      }).catch(() => undefined);
+    }
     await this.audit.log(bot.orgId, {
       actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: simulated ? 'execution.simulated' : 'execution.executed', entityType: 'execution', entityId: execId, ticketId: input.ticketId,
       summary: `${input.actionType} ${simulated ? 'simuliert' : 'PRODUKTIV ausgeführt'} (Freigabe ${approval!.id})${exemptionUsed ? ` · Wartezeit-Ausnahme: ${approval!.waitExemptionReason}` : ''}`,

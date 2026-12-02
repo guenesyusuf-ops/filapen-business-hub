@@ -143,10 +143,19 @@ export class CsSchedulerService {
    */
   async excludeAgedTickets(orgId: string) {
     const cutoff = ticketAgeCutoff();
-    const aged = await this.prisma.csTicket.findMany({
-      where: { orgId, lastCustomerMessageAt: { lt: cutoff }, status: { notIn: ['resolved', 'age_excluded'] } },
-      select: { id: true }, take: 500,
-    });
+    // NUR noch UNBEANTWORTETE, aktive Tickets ausschließen. Bereits beantwortete (erfolgreicher
+    // Versand) dürfen NIEMALS auf 'age_excluded' gesetzt werden — sonst verschwinden versendete
+    // Antworten aus der Nachvollziehbarkeit. Auch 'waiting_for_customer'/'resolved' bleiben unberührt.
+    const aged = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT t.id FROM cs_tickets t
+      WHERE t.org_id = ${orgId}::uuid
+        AND t.last_customer_message_at < ${cutoff}
+        AND t.status NOT IN ('resolved','age_excluded','waiting_for_customer')
+        AND NOT EXISTS (
+          SELECT 1 FROM cs_executions e
+          WHERE e.ticket_id = t.id AND e.action_type='send_email' AND e.status='succeeded' AND e.simulated = false
+        )
+      LIMIT 500`;
     if (!aged.length) return { excluded: 0, cancelledTasks: 0, invalidatedApprovals: 0 };
     const ids = aged.map((t) => t.id);
     const inv = await this.prisma.csApproval.updateMany({ where: { orgId, ticketId: { in: ids }, valid: true, usedAt: null }, data: { valid: false, invalidatedReason: 'age_exceeded' } });

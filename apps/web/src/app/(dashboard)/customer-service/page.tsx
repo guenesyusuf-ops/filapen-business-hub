@@ -153,6 +153,7 @@ export default function CsDashboardPage() {
             <Tile label="Eingegangen (Zeitraum)" value={m.incomingToday} />
             <Tile label="Offene Tickets" value={m.open} onClick={() => go('')} />
             <Tile label="Abgeschlossen" value={m.resolved} tone="ok" onClick={() => go('resolved')} />
+            <Tile label="Versendete Antworten" value={m.sent ?? 0} tone="ok" onClick={() => go('sent')} />
             <Tile label="Wartet auf Grokbot" value={m.waitingForGrokbot} tone={m.waitingForGrokbot ? 'warn' : 'default'} onClick={() => go('waiting_for_review')} />
             <Tile label="Wartet auf Yusuf" value={m.waitingForYusuf} onClick={() => go('waiting_for_yusuf')} />
             <Tile label="Wartet auf Kris" value={m.waitingForKris} onClick={() => go('waiting_for_kris')} />

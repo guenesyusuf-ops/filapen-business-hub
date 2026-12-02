@@ -10,10 +10,17 @@ import { useAuthStore } from '@/stores/auth';
 
 const TONE: Record<CsTicketStatus, 'ok' | 'warn' | 'crit' | 'neutral' | 'info'> = {
   new: 'info', in_progress: 'info', waiting_for_review: 'warn', revision_required: 'warn', approved: 'ok',
-  waiting_for_send: 'warn', waiting_for_customer: 'neutral', waiting_for_yusuf: 'warn', waiting_for_kris: 'warn', blocked: 'crit', resolved: 'ok',
+  waiting_for_send: 'warn', waiting_for_customer: 'neutral', waiting_for_yusuf: 'warn', waiting_for_kris: 'warn', blocked: 'crit', resolved: 'ok', age_excluded: 'neutral',
 };
 const DEC_TONE: Record<string, 'ok' | 'warn' | 'crit' | 'neutral'> = { approved: 'ok', revision_required: 'warn', escalate_kris: 'warn', escalate_yusuf: 'warn', blocked: 'crit' };
 const dt = (d: string | null) => (d ? new Date(d).toLocaleString('de-DE') : '—');
+const CLOSE_REASON: Record<string, string> = {
+  answered_complete: 'Vollständig beantwortet (Grokbot-Freigabe)',
+  covered_by_common_answer: 'Durch gemeinsame Antwort eines Haupttickets beantwortet',
+  answered_by_staff: 'Durch Mitarbeiter beantwortet (Outlook/Hub)',
+  age_exceeded_30d: 'Älter als 30 Tage (ausgeschlossen)',
+};
+const DIR_LABEL: Record<string, string> = { inbound: 'Kunde', outbound: 'Gesendet (Bot)', internal: 'Intern/Mitarbeiter' };
 
 export default function CsTicketDetailPage() {
   const params = useParams<{ id: string }>();
@@ -59,6 +66,46 @@ export default function CsTicketDetailPage() {
         {t.assignee && <span className="text-[12px] text-[var(--text-tertiary)]">· zuständig: {t.assignee}</span>}
       </div>
 
+      {/* Abschluss & Zusammenhang (Nachvollziehbarkeit) */}
+      {((t as any).resolvedReason || (t as any).resolvedByTicketNo || t.status === 'resolved' || t.status === 'age_excluded' || ((t as any).related?.length > 0)) && (
+        <Card>
+          <CardHeader title="Abschluss & zusammengehörige Tickets" />
+          <CardBody>
+            <div className="flex flex-col gap-2 text-[13px]">
+              {(t.status === 'resolved' || t.status === 'age_excluded') && (
+                <div>
+                  <span className="text-[var(--text-tertiary)]">Abschlussgrund: </span>
+                  <span className="text-[var(--text-primary)]">{CLOSE_REASON[(t as any).resolvedReason] ?? (t as any).resolvedReason ?? (t.status === 'age_excluded' ? 'Älter als 30 Tage (ausgeschlossen)' : '—')}</span>
+                  {(t as any).resolvedAt && <span className="text-[var(--text-tertiary)]"> · {dt((t as any).resolvedAt)}</span>}
+                </div>
+              )}
+              {(t as any).resolvedByTicketNo && (t as any).resolvedByTicketId && (
+                <div>
+                  <span className="text-[var(--text-tertiary)]">Beantwortet über Hauptticket: </span>
+                  <button className="text-primary-500 underline" onClick={() => router.push(`/customer-service/tickets/${(t as any).resolvedByTicketId}`)}>{(t as any).resolvedByTicketNo}</button>
+                </div>
+              )}
+              {(t as any).related?.length > 0 && (
+                <div>
+                  <div className="text-[var(--text-tertiary)] mb-1">Zusammengehörige Tickets (gleicher Kunde/Bestellung):</div>
+                  <div className="flex flex-col gap-1">
+                    {(t as any).related.map((s: any) => (
+                      <div key={s.ticketId} className="flex flex-wrap items-center gap-2">
+                        <button className="text-primary-500 underline" onClick={() => router.push(`/customer-service/tickets/${s.ticketId}`)}>{s.ticketNo}</button>
+                        <StatusPill tone={s.answered ? 'ok' : 'warn'}>{s.answered ? 'beantwortet' : 'offen'}</StatusPill>
+                        {s.coveredByTicketNo && <span className="text-[var(--text-tertiary)]">über {s.coveredByTicketNo}</span>}
+                        {s.answeredAt && <span className="text-[var(--text-tertiary)]">· {dt(s.answeredAt)}</span>}
+                        <span className="text-[var(--text-tertiary)] truncate max-w-[280px]">{s.subject ?? ''}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </CardBody>
+        </Card>
+      )}
+
       {/* Kundeninfo */}
       <Card>
         <CardHeader title="Kunde & Bestellung" />
@@ -83,7 +130,7 @@ export default function CsTicketDetailPage() {
               <div key={msg.id} className={`rounded-lg border p-3 ${msg.direction === 'inbound' ? 'border-[var(--border-color)] bg-[var(--bg-secondary)]/30' : msg.direction === 'internal' ? 'border-[rgb(var(--color-warning))]/30 bg-[rgb(var(--color-warning))]/5' : 'border-primary-500/30 bg-primary-500/5'}`}>
                 <div className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)] mb-1">
                   {msg.author === 'customer' ? <User size={12} /> : msg.author === 'staff' ? <ShieldCheck size={12} /> : <Bot size={12} />}
-                  <span className="font-medium">{msg.author}</span>·<span>{msg.direction}</span>·<span>{dt(msg.receivedAt ?? msg.createdAt)}</span>
+                  <span className="font-medium">{DIR_LABEL[msg.direction] ?? msg.author}</span>·<span>{dt(msg.receivedAt ?? msg.createdAt)}</span>
                 </div>
                 {msg.subject && <div className="text-[13px] font-medium text-[var(--text-primary)]">{msg.subject}</div>}
                 <div className="text-[13px] text-[var(--text-primary)] whitespace-pre-wrap">{msg.body}</div>

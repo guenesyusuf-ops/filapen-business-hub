@@ -5983,6 +5983,7 @@ model CsApproval {
   requiredConditions Json?    @map("required_conditions") @db.JsonB
   waitExemption     Boolean   @default(false) @map("wait_exemption")
   waitExemptionReason String? @map("wait_exemption_reason") @db.VarChar(120)
+  closesTicket      Boolean?  @map("closes_ticket")
   valid             Boolean   @default(true)
   invalidatedReason String?   @map("invalidated_reason") @db.VarChar(120)
   usedAt            DateTime? @map("used_at") @db.Timestamptz
