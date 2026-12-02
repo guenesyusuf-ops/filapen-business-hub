@@ -1,11 +1,12 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { ArrowLeft, FlaskConical, User, Bot, ShieldCheck, Zap, FileText } from 'lucide-react';
-import { PageHeader, Card, CardBody, CardHeader, StatusPill, buttonClass } from '@/components/ds';
+import { PageHeader, Card, CardBody, CardHeader, StatusPill, buttonClass, Textarea, Button } from '@/components/ds';
 import { csApi, CsTicketDetail, CS_STATUS_LABELS, CsTicketStatus } from '@/lib/customer-service';
 import { renderCustomerEmailHtml } from '@/lib/email-format';
+import { useAuthStore } from '@/stores/auth';
 
 const TONE: Record<CsTicketStatus, 'ok' | 'warn' | 'crit' | 'neutral' | 'info'> = {
   new: 'info', in_progress: 'info', waiting_for_review: 'warn', revision_required: 'warn', approved: 'ok',
@@ -18,15 +19,27 @@ export default function CsTicketDetailPage() {
   const params = useParams<{ id: string }>();
   const id = Array.isArray(params.id) ? params.id[0] : params.id;
   const router = useRouter();
+  const user = useAuthStore((s) => s.user);
+  // Super-Admin/Owner (und Admins) dürfen jede Mitarbeiteranfrage bearbeiten — unabhängig von der Zuweisung.
+  const isAdmin = user?.role === 'owner' || user?.role === 'admin';
   const [t, setT] = useState<CsTicketDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState<string | null>(null);
 
-  useEffect(() => {
-    (async () => {
-      try { setT(await csApi.getTicket(id)); } catch (e: any) { setError(e.message ?? 'Fehler'); } finally { setLoading(false); }
-    })();
+  const load = useCallback(async () => {
+    try { setT(await csApi.getTicket(id)); } catch (e: any) { setError(e.message ?? 'Fehler'); } finally { setLoading(false); }
   }, [id]);
+  useEffect(() => { load(); }, [load]);
+
+  const answerStaff = async (srId: string) => {
+    const txt = (answers[srId] ?? '').trim();
+    if (!txt) return;
+    setBusy(srId);
+    try { await csApi.answerStaffRequest(srId, txt); setAnswers((a) => ({ ...a, [srId]: '' })); await load(); }
+    catch (e: any) { setError(e.message ?? 'Antwort fehlgeschlagen'); } finally { setBusy(null); }
+  };
 
   if (loading) return <div className="max-w-5xl mx-auto px-4 py-10 text-[14px] text-[var(--text-tertiary)]">Lädt …</div>;
   if (error || !t) return <div className="max-w-5xl mx-auto px-4 py-10 text-[14px] text-[rgb(var(--color-error))]">{error ?? 'Nicht gefunden'}</div>;
@@ -173,6 +186,12 @@ export default function CsTicketDetailPage() {
                   <div className="flex items-center gap-2"><StatusPill tone={sr.status === 'answered' ? 'ok' : 'warn'}>{sr.status}</StatusPill><span className="text-[var(--text-secondary)]">→ {sr.assignee} · {sr.reason ?? ''} · {dt(sr.createdAt)}</span></div>
                   {sr.question && <div className="text-[var(--text-primary)] mt-1">{sr.question}</div>}
                   {sr.answer && <div className="text-[var(--text-secondary)] mt-1">Antwort: {sr.answer} ({sr.answeredBy})</div>}
+                  {sr.status !== 'answered' && isAdmin && (
+                    <div className="flex flex-col gap-2 mt-2">
+                      <Textarea rows={2} value={answers[sr.id] ?? ''} onChange={(e) => setAnswers((a) => ({ ...a, [sr.id]: e.target.value }))} placeholder={`Als Super-Admin beantworten (zugewiesen: ${sr.assignee}) …`} />
+                      <Button variant="primary" size="sm" loading={busy === sr.id} onClick={() => answerStaff(sr.id)} className="w-fit">Antwort senden</Button>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
