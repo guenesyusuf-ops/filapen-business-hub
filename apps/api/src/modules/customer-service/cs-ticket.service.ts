@@ -216,46 +216,66 @@ export class CsTicketService {
     };
   }
 
-  /** IDs der Tickets, für die bereits eine Kundenantwort (send_email) erfolgreich erfolgte. */
-  private async answeredTicketIds(orgId: string): Promise<string[]> {
-    const rows = await this.prisma.csExecution.findMany({ where: { orgId, actionType: 'send_email', status: 'succeeded' }, select: { ticketId: true }, distinct: ['ticketId'] });
-    return rows.map((r) => r.ticketId).filter((x): x is string => !!x);
+  /** Zeitpunkt der letzten erfolgreichen Kundenantwort je Ticket (ms) — für Runden-Logik. */
+  private async lastAnswerByTicket(orgId: string, ids: string[]): Promise<Map<string, number>> {
+    const m = new Map<string, number>();
+    if (!ids.length) return m;
+    const rows = await this.prisma.csExecution.findMany({ where: { orgId, ticketId: { in: ids }, actionType: 'send_email', status: 'succeeded' }, select: { ticketId: true, completedAt: true, createdAt: true }, orderBy: { createdAt: 'desc' } });
+    for (const e of rows) if (e.ticketId && !m.has(e.ticketId)) m.set(e.ticketId, (e.completedAt ?? e.createdAt).getTime());
+    return m;
   }
 
   /**
-   * FIFO-Arbeitswarteschlange: offene, noch UNBEANTWORTETE Fälle, älteste zuerst — maßgeblich ist
-   * die ERSTE noch offene Anfrage (firstMessageAt). Mehrfachanfragen verschieben einen Kunden NICHT
-   * ans Ende (eine neue Nachricht aktualisiert nur lastCustomerMessageAt, nicht firstMessageAt).
+   * FIFO-Arbeitswarteschlange: Fälle, die Lea bearbeiten muss — älteste Anfrage zuerst (firstMessageAt).
+   * „Zu bearbeiten" = letzte Kundennachricht ist NEUER als die letzte gesendete Antwort UND es gibt
+   * noch keinen Entwurf für diese Runde. Deckt neue Tickets UND Folgefragen (auch auf beantworteten/
+   * abgeschlossenen Tickets) ab. Mehrfachanfragen verschieben den Kunden nicht ans Ende (firstMessageAt bleibt).
    */
   async queue(orgId: string, opts: { limit?: number } = {}) {
-    const answered = await this.answeredTicketIds(orgId);
     const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
-    return this.prisma.csTicket.findMany({
-      where: { orgId, status: { not: 'resolved' }, id: { notIn: answered } },
-      orderBy: [{ firstMessageAt: 'asc' }, { createdAt: 'asc' }],
-      take: limit,
+    const tickets = await this.prisma.csTicket.findMany({
+      where: { orgId, lastCustomerMessageAt: { not: null } },
+      orderBy: [{ firstMessageAt: 'asc' }, { createdAt: 'asc' }], take: 300,
       select: { id: true, ticketNo: true, subject: true, status: true, mailbox: true, customerEmail: true, orderNumber: true, firstMessageAt: true, lastCustomerMessageAt: true },
     });
+    const ids = tickets.map((t) => t.id);
+    const [lastAnswer, drafts] = await Promise.all([
+      this.lastAnswerByTicket(orgId, ids),
+      ids.length ? this.prisma.csDraft.findMany({ where: { orgId, ticketId: { in: ids } }, select: { ticketId: true, createdAt: true }, orderBy: { createdAt: 'desc' } }) : Promise.resolve([] as any[]),
+    ]);
+    const lastDraft = new Map<string, number>();
+    for (const d of drafts) if (!lastDraft.has(d.ticketId)) lastDraft.set(d.ticketId, d.createdAt.getTime());
+    return tickets.filter((t) => {
+      const lcm = t.lastCustomerMessageAt!.getTime();
+      return lcm > (lastAnswer.get(t.id) ?? 0) && lcm > (lastDraft.get(t.id) ?? 0);
+    }).slice(0, limit);
   }
 
-  /** Rückstands-Kennzahlen fürs Dashboard (Transparenz). */
+  /** Rückstands-Kennzahlen fürs Dashboard (Transparenz) — runden-korrekt (Folgefragen zählen). */
   async backlogMetrics(orgId: string) {
-    const answered = await this.answeredTicketIds(orgId);
-    const [openUnanswered, oldest, groups] = await Promise.all([
-      this.prisma.csTicket.count({ where: { orgId, status: { not: 'resolved' }, id: { notIn: answered } } }),
-      this.prisma.csTicket.findFirst({ where: { orgId, status: { not: 'resolved' }, id: { notIn: answered } }, orderBy: { firstMessageAt: 'asc' }, select: { firstMessageAt: true, ticketNo: true } }),
-      this.prisma.csTicket.groupBy({ by: ['customerEmail', 'orderNumber'], where: { orgId, customerEmail: { not: null }, orderNumber: { not: null } }, _count: { _all: true } }),
-    ]);
-    const multiRequestCases = groups.filter((g) => g._count._all > 1).length;
-    const oldestAt = oldest?.firstMessageAt ?? null;
+    const tickets = await this.prisma.csTicket.findMany({
+      where: { orgId, lastCustomerMessageAt: { not: null } },
+      select: { id: true, ticketNo: true, firstMessageAt: true, lastCustomerMessageAt: true, customerEmail: true, orderNumber: true },
+    });
+    const lastAnswer = await this.lastAnswerByTicket(orgId, tickets.map((t) => t.id));
+    // offen/unbeantwortet = letzte Kundennachricht neuer als letzte Antwort (deckt Folgefragen ab)
+    const openTickets = tickets.filter((t) => t.lastCustomerMessageAt!.getTime() > (lastAnswer.get(t.id) ?? 0));
+    const processed = tickets.length - openTickets.length;
+    const oldest = openTickets.reduce<{ at: Date; no: string } | null>((acc, t) => {
+      const at = t.firstMessageAt ?? t.lastCustomerMessageAt!;
+      return !acc || at.getTime() < acc.at.getTime() ? { at, no: t.ticketNo } : acc;
+    }, null);
+    const groups = new Map<string, number>();
+    for (const t of tickets) if (t.customerEmail && t.orderNumber) { const k = `${t.customerEmail.toLowerCase()}::${t.orderNumber}`; groups.set(k, (groups.get(k) ?? 0) + 1); }
+    const multiRequestCases = [...groups.values()].filter((n) => n > 1).length;
     return {
-      openUnanswered,
-      processed: answered.length,
-      remainingBacklog: openUnanswered,
+      openUnanswered: openTickets.length,
+      processed,
+      remainingBacklog: openTickets.length,
       multiRequestCases,
-      oldestOpenTicketNo: oldest?.ticketNo ?? null,
-      oldestOpenAt: oldestAt,
-      oldestOpenAgeMinutes: oldestAt ? Math.floor((Date.now() - new Date(oldestAt).getTime()) / 60000) : null,
+      oldestOpenTicketNo: oldest?.no ?? null,
+      oldestOpenAt: oldest?.at ?? null,
+      oldestOpenAgeMinutes: oldest ? Math.floor((Date.now() - oldest.at.getTime()) / 60000) : null,
     };
   }
 

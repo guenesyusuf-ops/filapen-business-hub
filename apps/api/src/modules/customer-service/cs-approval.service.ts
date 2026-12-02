@@ -418,26 +418,27 @@ export class CsApprovalService {
     checks.actionApproved = approvedTypes.includes(input.actionType);
     if (!checks.actionApproved) return block('aktion_nicht_freigegeben', checks);
 
-    // Doppelantwort-Schutz (Mehrfachanfragen): UNMITTELBAR vor Versand erneut prüfen, ob dasselbe
-    // Anliegen (gleiche Bestellung + gleicher Kunde) — auch über andere Threads/Postfächer —
-    // zwischenzeitlich bereits beantwortet wurde. Wenn ein Schwester-Ticket bereits eine
-    // Kundenantwort versendet hat → BLOCK (nur eine Antwort). Ausnahme: Grokbot hat ein
-    // ABWEICHENDES Anliegen bestätigt (requiredConditions {type:'distinct_concern'}) → zugelassen.
-    // Gilt für Kundenantworten (send_email) bei vorhandener Kunden-E-Mail — AUCH OHNE Bestellnummer.
-    // Gruppierung: gleicher Kunde UND gleiche Bestellnummer (inkl. „keine Bestellnummer" als eigener
-    // Fall, null == null). Grokbots Bestätigung eines ABWEICHENDEN Anliegens (distinct_concern) hebt
-    // den Schutz auf. Der Schlüssel dient zugleich der race-sicheren Sperre unten.
+    // Doppelantwort-Schutz PRO ANFRAGE-RUNDE (unterscheidet berechtigte Folgefrage von wiederholter
+    // Nachfrage): Der concernKey enthält einen RUNDEN-MARKER = Zeitpunkt der letzten beantworteten
+    // Runde dieses Anliegens (über alle Threads + beide Postfächer, gleiche E-Mail + Bestellnummer).
+    //  - Mehrere Nachrichten VOR einer Antwort → selbe Runde → nur EINE Antwort (Unique-Index unten).
+    //  - Neue Frage NACH einer Antwort → neuer Runden-Marker → eigene Antwort zulässig.
+    //  - Dieselbe Runde in anderem Thread/Postfach → selber concernKey → blockiert (cross-thread-sicher).
+    //  - Grokbot kann ein ABWEICHENDES Anliegen bestätigen (distinct_concern) → kein Schutz.
+    // Die fachliche „gleiche Frage?"-Beurteilung treffen Lea/Grokbot über das Knowledge Center (KC-0182).
     const distinctConcern = conds.some((c: any) => c?.type === 'distinct_concern');
-    const concernKey = input.actionType === 'send_email' && ticket!.customerEmail && !distinctConcern
-      ? `${ticket!.customerEmail.toLowerCase()}::${ticket!.orderNumber ?? ''}`
-      : null;
-    if (concernKey) {
-      const siblings = await this.prisma.csTicket.findMany({ where: { orgId: bot.orgId, id: { not: ticket!.id }, customerEmail: { equals: ticket!.customerEmail!, mode: 'insensitive' }, orderNumber: ticket!.orderNumber ?? null }, select: { id: true } });
-      if (siblings.length) {
-        const answered = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, ticketId: { in: siblings.map((s) => s.id) }, actionType: 'send_email', status: { in: ['sending', 'succeeded', 'unknown'] } }, select: { id: true } });
-        checks.noDuplicateAnswer = !answered;
-        if (answered) return block('anliegen_ggf_bereits_beantwortet', checks);
-      }
+    let concernKey: string | null = null;
+    if (input.actionType === 'send_email' && ticket!.customerEmail && !distinctConcern) {
+      const email = ticket!.customerEmail.toLowerCase();
+      const order = ticket!.orderNumber ?? '';
+      const concernTickets = await this.prisma.csTicket.findMany({ where: { orgId: bot.orgId, customerEmail: { equals: email, mode: 'insensitive' }, orderNumber: ticket!.orderNumber ?? null }, select: { id: true } });
+      const lastAns = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, ticketId: { in: concernTickets.map((t) => t.id) }, actionType: 'send_email', status: 'succeeded' }, orderBy: { completedAt: 'desc' }, select: { completedAt: true, createdAt: true } });
+      const roundMs = lastAns ? (lastAns.completedAt ?? lastAns.createdAt).getTime() : 0;
+      concernKey = `${email}::${order}::${roundMs}`;
+      // Schnellprüfung: ist DIESE Runde bereits in einem ANDEREN Ticket beantwortet/in Zustellung?
+      const dup = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, ticketId: { not: ticket!.id }, concernKey, actionType: 'send_email', status: { in: ['sending', 'succeeded', 'unknown'] } }, select: { id: true } });
+      checks.noDuplicateAnswer = !dup;
+      if (dup) return block('anliegen_ggf_bereits_beantwortet', checks);
     }
 
     // Adressänderung: Bestellstatus UNMITTELBAR vor Ausführung erneut prüfen.

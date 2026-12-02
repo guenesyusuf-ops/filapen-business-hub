@@ -59,18 +59,37 @@ export class CsOrchestratorService {
   async activateNewTickets(orgId: string, limit = 50): Promise<{ activated: number; reason?: string }> {
     const s = await this.prisma.csSettings.findUnique({ where: { orgId }, select: { autoOrchestration: true } });
     if (!s?.autoOrchestration) return { activated: 0, reason: 'not_live' };
+    // Kandidaten FIFO (älteste Anfrage zuerst). Auch bereits beantwortete/abgeschlossene Tickets,
+    // damit FOLGEFRAGEN erfasst werden. „Zu bearbeiten" = letzte Kundennachricht ist neuer als die
+    // letzte gesendete Antwort UND es existiert noch kein Entwurf FÜR DIESE RUNDE.
     const tickets = await this.prisma.csTicket.findMany({
-      where: { orgId, status: 'new', drafts: { none: {} } },
+      where: { orgId, lastCustomerMessageAt: { not: null } },
       orderBy: [{ firstMessageAt: 'asc' }, { createdAt: 'asc' }],
-      take: limit,
-      select: { id: true, firstMessageAt: true, createdAt: true },
+      take: 300,
+      select: { id: true, firstMessageAt: true, createdAt: true, lastCustomerMessageAt: true },
     });
+    if (tickets.length === 0) return { activated: 0 };
+    const ids = tickets.map((t) => t.id);
+    const [sends, drafts] = await Promise.all([
+      this.prisma.csExecution.findMany({ where: { orgId, ticketId: { in: ids }, actionType: 'send_email', status: 'succeeded' }, select: { ticketId: true, completedAt: true, createdAt: true }, orderBy: { createdAt: 'desc' } }),
+      this.prisma.csDraft.findMany({ where: { orgId, ticketId: { in: ids } }, select: { ticketId: true, createdAt: true }, orderBy: { createdAt: 'desc' } }),
+    ]);
+    const lastAnswer = new Map<string, number>();
+    for (const e of sends) if (e.ticketId && !lastAnswer.has(e.ticketId)) lastAnswer.set(e.ticketId, (e.completedAt ?? e.createdAt).getTime());
+    const lastDraft = new Map<string, number>();
+    for (const d of drafts) if (!lastDraft.has(d.ticketId)) lastDraft.set(d.ticketId, d.createdAt.getTime());
     let activated = 0;
     for (const t of tickets) {
+      if (activated >= limit) break;
+      const lcm = t.lastCustomerMessageAt!.getTime();
+      const needsWork = lcm > (lastAnswer.get(t.id) ?? 0) && lcm > (lastDraft.get(t.id) ?? 0);
+      if (!needsWork) continue;
+      // Stabiler dedupKey je Ticket: mehrere Nachrichten VOR der Antwort → nur EIN draft_request
+      // (eine zusammenfassende Antwort). Nach einer Antwort ist der alte Auftrag 'done' → neue Runde zulässig.
       const r = await this.enqueue(orgId, {
         type: 'draft_request', targetRole: 'lea', ticketId: t.id,
         dedupKey: `draftreq:${t.id}`, availableAt: t.firstMessageAt ?? t.createdAt,
-        payload: { trigger: 'new_ticket' },
+        payload: { trigger: (lastAnswer.get(t.id) ?? 0) > 0 ? 'followup' : 'new_ticket' },
       });
       if (!r.deduplicated) { activated++; await this.dispatchWebhook(orgId, 'lea', r.id); }
     }
