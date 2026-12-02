@@ -4,7 +4,7 @@ import { CsAuditService } from './cs-audit.service';
 import { CsTicketService } from './cs-ticket.service';
 import { CsAuthContext } from './cs-auth';
 import { renderCustomerEmailHtml } from './cs-email-format';
-import { ticketAgeCutoff } from './cs-wait.util';
+import { ticketAgeCutoff, isCompanyAddress, isTechnicalSender } from './cs-wait.util';
 
 /**
  * Zentrale Outlook-Anbindung über Microsoft Graph (App-only / Client-Credentials).
@@ -246,7 +246,7 @@ export class CsOutlookService {
    * (auch durch einen Mitarbeiter in Outlook — nicht nur Gelesen/Ungelesen). Nachrichten NACH
    * der letzten gesendeten Antwort gelten als offen (neue Frage in beantwortetem Thread).
    */
-  private async analyzeConversation(mailbox: string, conversationId: string): Promise<{ answered: boolean; outboundCount: number; unanswered: Array<{ id: string; fromName?: string; fromAddr?: string; subject?: string; body?: string; receivedAt: string }> }> {
+  private async analyzeConversation(mailbox: string, conversationId: string, customerEmail?: string | null): Promise<{ answered: boolean; outboundCount: number; unanswered: Array<{ id: string; fromName?: string; fromAddr?: string; subject?: string; body?: string; receivedAt: string }> }> {
     const filter = encodeURIComponent(`conversationId eq '${conversationId}'`);
     // VOLLSTÄNDIGER Body (body.content als Text) statt der 255-Zeichen-bodyPreview. Empfänger
     // (toRecipients/ccRecipients) werden mitgeladen, um ECHTE Kundenantworten von INTERNEN E-Mails
@@ -254,20 +254,21 @@ export class CsOutlookService {
     const d = await this.graph('GET', `/users/${encodeURIComponent(mailbox)}/messages?$filter=${filter}&$top=50&$select=id,from,toRecipients,ccRecipients,subject,body,bodyPreview,receivedDateTime`, undefined, { Prefer: 'outlook.body-content-type="text"' });
     const msgs: any[] = (d?.value ?? []).slice().sort((a, b) => new Date(a.receivedDateTime).getTime() - new Date(b.receivedDateTime).getTime());
     const mb = mailbox.toLowerCase();
-    // Firmendomain aus dem Postfach ableiten (z. B. filapen.de). Eine vom Postfach gesendete Nachricht
-    // zählt NUR dann als echte KUNDENANTWORT, wenn sie mindestens einen EXTERNEN Empfänger hat
-    // (Domain ≠ Firmendomain). KRITISCH (Block 8, FT-0157/0156): interne E-Mails, Mitarbeiter-
-    // Weiterleitungen, Notizen und Arbeitsanweisungen (Empfänger nur @firmendomain, z. B. kris@/yusuf@)
-    // sind KEINE Kundenantwort und dürfen weder den Doppelantwortenschutz auslösen noch ein Ticket als
-    // „durch Mitarbeiter beantwortet" schließen.
-    const companyDomain = mb.includes('@') ? mb.slice(mb.indexOf('@') + 1) : '';
-    const isExternalRecipient = (m: any): boolean => {
-      const rcpts = [...(m.toRecipients ?? []), ...(m.ccRecipients ?? [])]
-        .map((r: any) => String(r?.emailAddress?.address ?? '').toLowerCase())
-        .filter(Boolean);
-      return rcpts.some((a) => { const d2 = a.slice(a.indexOf('@') + 1); return !!d2 && d2 !== companyDomain; });
+    // EINDEUTIGE Kundenantwort-Erkennung (Priorität 2): Eine vom Postfach gesendete Nachricht zählt NUR
+    // dann als echte KUNDENANTWORT, wenn sie TATSÄCHLICH AN DIE KUNDENADRESSE ging. Ist die Kundenadresse
+    // bekannt (und keine technische Absenderadresse wie mailer@shopify.com), muss ein Empfänger exakt
+    // dieser Adresse entsprechen. Ist sie unbekannt/technisch, gilt ersatzweise: mindestens ein EXTERNER
+    // Empfänger (Domain ≠ Firmendomain). KRITISCH (Block 8): interne E-Mails, Weiterleitungen an kris@/
+    // yusuf@, Notizen und Arbeitsanweisungen (nur Firmendomain-Empfänger) sind NIEMALS eine Kundenantwort.
+    const custEmail = customerEmail && !isTechnicalSender(customerEmail) ? customerEmail.toLowerCase().trim() : null;
+    const recipientsOf = (m: any): string[] => [...(m.toRecipients ?? []), ...(m.ccRecipients ?? [])]
+      .map((r: any) => String(r?.emailAddress?.address ?? '').toLowerCase()).filter(Boolean);
+    const isCustomerAnswer = (m: any): boolean => {
+      if ((m.from?.emailAddress?.address ?? '').toLowerCase() !== mb) return false;
+      const rcpts = recipientsOf(m);
+      if (custEmail) return rcpts.includes(custEmail); // exakt an die Kundenadresse
+      return rcpts.some((a) => !isCompanyAddress(a)); // sonst: mind. ein externer Empfänger
     };
-    const isCustomerAnswer = (m: any): boolean => (m.from?.emailAddress?.address ?? '').toLowerCase() === mb && isExternalRecipient(m);
     let lastSentIdx = -1;
     let outboundCount = 0;
     msgs.forEach((m, i) => { if (isCustomerAnswer(m)) { lastSentIdx = i; outboundCount++; } });
@@ -275,7 +276,7 @@ export class CsOutlookService {
     const after = msgs.slice(lastSentIdx + 1).filter((m) => (m.from?.emailAddress?.address ?? '').toLowerCase() !== mb);
     return {
       answered: after.length === 0,
-      outboundCount, // Anzahl ECHTER Kundenantworten im Thread (vom Postfach an einen externen Empfänger)
+      outboundCount, // Anzahl ECHTER Kundenantworten im Thread (vom Postfach an die Kundenadresse)
       unanswered: after.map((m) => ({ id: m.id, fromName: m.from?.emailAddress?.name, fromAddr: m.from?.emailAddress?.address, subject: m.subject, body: (m.body?.content ?? m.bodyPreview), receivedAt: m.receivedDateTime })),
     };
   }
@@ -287,10 +288,10 @@ export class CsOutlookService {
    * Kundennachricht. „open" = es liegt (weiterhin) eine unbeantwortete Kundennachricht vor.
    * „unknown" = Graph-Prüfung nicht möglich (im Zweifel NICHT senden → vorübergehende Sperre).
    */
-  async threadAnsweredSince(mailbox: string, conversationId: string): Promise<'answered' | 'open' | 'unknown'> {
+  async threadAnsweredSince(mailbox: string, conversationId: string, customerEmail?: string | null): Promise<'answered' | 'open' | 'unknown'> {
     if (!this.appConfigured()) return 'unknown';
     try {
-      const a = await this.analyzeConversation(mailbox, conversationId);
+      const a = await this.analyzeConversation(mailbox, conversationId, customerEmail);
       return a.answered ? 'answered' : 'open';
     } catch {
       return 'unknown';
@@ -303,10 +304,10 @@ export class CsOutlookService {
    * protokollierten Sendungen: liegt outboundCount darüber, hat ein MITARBEITER zusätzlich geantwortet
    * (→ nicht erneut senden). Eigene Zwischenbescheide blockieren die finale Antwort dadurch NICHT.
    */
-  async threadOutboundInfo(mailbox: string, conversationId: string): Promise<{ outboundCount: number; lastIsCustomer: boolean } | 'unknown'> {
+  async threadOutboundInfo(mailbox: string, conversationId: string, customerEmail?: string | null): Promise<{ outboundCount: number; lastIsCustomer: boolean } | 'unknown'> {
     if (!this.appConfigured()) return 'unknown';
     try {
-      const a = await this.analyzeConversation(mailbox, conversationId);
+      const a = await this.analyzeConversation(mailbox, conversationId, customerEmail);
       return { outboundCount: a.outboundCount, lastIsCustomer: !a.answered };
     } catch {
       return 'unknown';
@@ -535,6 +536,31 @@ export class CsOutlookService {
         saveToSentItems: true,
       });
       await this.audit.log(orgId, { actorType: 'system', action: 'email.staff_notified', entityType: 'email', summary: `Mitarbeiter-Benachrichtigung an ${toEmail} (${from})` });
+      return { sent: true };
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      const mStatus = msg.match(/graph_(\d{3})/);
+      const status = mStatus ? parseInt(mStatus[1], 10) : null;
+      const definitiveFailure = status !== null && status >= 400 && status < 500 && status !== 429;
+      return { sent: false, unclear: !definitiveFailure, error: msg.slice(0, 180) };
+    }
+  }
+
+  /**
+   * Bestehende E-Mail VOLLSTÄNDIG weiterleiten (inkl. aller Originalanhänge). Nutzt die Graph-forward-
+   * Aktion, die Betreff („FW: …") und sämtliche Anhänge automatisch übernimmt. Läuft ausschließlich über
+   * die Freigabekontrolle (cs-approval), nie direkt durch Bots. Ziel ist eine INTERNE Adresse.
+   */
+  async forwardMessage(orgId: string, mailbox: string, sourceMessageId: string, toEmail: string, comment?: string): Promise<{ sent: boolean; error?: string; unclear?: boolean }> {
+    if (!this.appConfigured()) return { sent: false, unclear: false, error: 'graph_not_configured' };
+    const acct = await this.getAccountByMailbox(orgId, mailbox);
+    const from = acct?.mailbox ?? mailbox;
+    try {
+      await this.graph('POST', `/users/${encodeURIComponent(from)}/messages/${encodeURIComponent(sourceMessageId)}/forward`, {
+        comment: comment ?? '',
+        toRecipients: [{ emailAddress: { address: toEmail } }],
+      });
+      await this.audit.log(orgId, { actorType: 'system', action: 'email.forwarded', entityType: 'email', summary: `E-Mail weitergeleitet an ${toEmail} (${from})` });
       return { sent: true };
     } catch (e: any) {
       const msg = String(e?.message ?? e);

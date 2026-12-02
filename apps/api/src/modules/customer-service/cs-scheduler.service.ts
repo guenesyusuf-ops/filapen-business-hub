@@ -217,7 +217,10 @@ export class CsSchedulerService {
   }
 
   async ensureStaffNotifications(orgId: string) {
-    const open = await this.prisma.csStaffRequest.findMany({ where: { orgId, status: 'open', notifiedAt: null }, select: { id: true, ticketId: true, assignee: true }, take: 100 });
+    // NUR Arbeitsaufträge (notifyByEmail=true) erhalten eine interne E-Mail nachgezogen. Bewusst
+    // unterdrückte Benachrichtigungen (normale Zuweisung/Rückfrage/Entscheidung/Weiterleitung) dürfen
+    // NICHT nachträglich durch die Selbstheilung versendet werden (Priorität 1).
+    const open = await this.prisma.csStaffRequest.findMany({ where: { orgId, status: 'open', notifiedAt: null, notifyByEmail: true }, select: { id: true, ticketId: true, assignee: true }, take: 100 });
     let enqueued = 0;
     for (const sr of open) {
       if (!sr.assignee) continue;

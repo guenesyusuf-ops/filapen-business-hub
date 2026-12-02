@@ -39,6 +39,29 @@ export function ticketAgeCutoff(): Date {
 }
 
 /**
+ * Firmendomain(s) — eine E-Mail an eine dieser Domains ist INTERN (Mitarbeiter/Geschäftsführung),
+ * niemals eine Kundenantwort. Per Env (CS_COMPANY_DOMAINS, kommagetrennt) übersteuerbar.
+ */
+export const COMPANY_DOMAINS = (process.env.CS_COMPANY_DOMAINS ?? 'filapen.de')
+  .split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+
+export function isCompanyAddress(email?: string | null): boolean {
+  if (!email) return false;
+  const e = email.toLowerCase().trim();
+  const at = e.indexOf('@');
+  if (at < 0) return false;
+  const d = e.slice(at + 1);
+  return COMPANY_DOMAINS.some((cd) => d === cd || d.endsWith('.' + cd));
+}
+
+/**
+ * Interne E-Mail-Aktionen (NICHT kundengerichtet): gezielte interne E-Mail und Weiterleitung.
+ * Laufen durch dieselbe Freigabekontrolle wie Kundenantworten, aber OHNE kundenspezifische Prüfungen
+ * (Wartezeit, Doppelantwort-Schutz, Thread-Pre-Send, Altersgrenze) und zählen NIEMALS als Kundenantwort.
+ */
+export const INTERNAL_EMAIL_ACTIONS = new Set(['send_internal_email', 'forward_email']);
+
+/**
  * Darf eine zuvor BLOCKIERTE Ausführung erneut geprüft werden? true NUR, wenn die Sperre
  * vorübergehend war (Ursache kann entfallen). Dauerhafte/fachliche Sperren → false (keine
  * Endlosschleife). EINZIGE gemeinsame Grundlage für Scheduler (enqueueDueExecutions) UND

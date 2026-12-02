@@ -9,7 +9,7 @@ import { CsOrchestratorService } from './cs-orchestrator.service';
 import { CsOutlookService } from './cs-outlook.service';
 import { CsShopifyService } from './cs-shopify.service';
 import { computeKcReleaseSignature } from '../knowledge-center/kc-release.util';
-import { waitAnchorsByTicket, ticketAgeCutoff, isTechnicalSender, isRecheckableBlockReason } from './cs-wait.util';
+import { waitAnchorsByTicket, ticketAgeCutoff, isTechnicalSender, isRecheckableBlockReason, INTERNAL_EMAIL_ACTIONS, isCompanyAddress } from './cs-wait.util';
 
 const DECISIONS = ['approved', 'revision_required', 'escalate_kris', 'escalate_yusuf', 'blocked'];
 const ACTION_INTEGRATION: Record<string, string> = {
@@ -340,17 +340,17 @@ export class CsApprovalService {
         const revCount = await this.prisma.csApproval.count({ where: { orgId: bot.orgId, ticketId: draft.ticketId, decision: 'revision_required' } });
         if (revCount >= MAX_REVISION_CYCLES) {
           await this.prisma.csTicket.update({ where: { id: draft.ticketId }, data: { status: 'waiting_for_kris', assignee: 'kris' } }).catch(() => undefined);
-          const srId = await this.ensureEscalationStaffRequest(bot, draft.ticketId, 'kris', `max_revision_cycles (${revCount})`, input.correctionNotes ?? null, draft);
-          await this.orchestrator.enqueue(bot.orgId, { type: 'escalation_notify', targetRole: 'staff', ticketId: draft.ticketId, dedupKey: `escalate:${draft.ticketId}:max_revisions`, payload: { assignee: 'kris', reason: 'max_revision_cycles', cycles: revCount, staffRequestId: srId } });
-          await this.audit.log(bot.orgId, { actorType: 'system', action: 'approval.revision_cap_escalated', entityType: 'ticket', entityId: draft.ticketId, ticketId: draft.ticketId, summary: `Korrekturschleifen-Obergrenze (${MAX_REVISION_CYCLES}) erreicht → Eskalation an Kris` });
+          await this.ensureEscalationStaffRequest(bot, draft.ticketId, 'kris', `max_revision_cycles (${revCount})`, input.correctionNotes ?? null, draft);
+          // Priorität 1: erforderliche Mitarbeiterentscheidung → KEINE automatische E-Mail, nur Hub-Aufgabenliste.
+          await this.audit.log(bot.orgId, { actorType: 'system', action: 'approval.revision_cap_escalated', entityType: 'ticket', entityId: draft.ticketId, ticketId: draft.ticketId, summary: `Korrekturschleifen-Obergrenze (${MAX_REVISION_CYCLES}) erreicht → Eskalation an Kris (Hub-Aufgabe, keine E-Mail)` });
         } else {
           const t = await this.orchestrator.enqueue(bot.orgId, { type: 'revise', targetRole: 'lea', ticketId: draft.ticketId, draftId: draft.id, dedupKey: `revise:${draft.id}`, payload: { correctionNotes: input.correctionNotes ?? null } });
           await this.orchestrator.dispatchWebhook(bot.orgId, 'lea', t.id);
         }
       } else if (input.decision === 'escalate_kris' || input.decision === 'escalate_yusuf') {
         const assignee = input.decision === 'escalate_kris' ? 'kris' : 'yusuf';
-        const srId = await this.ensureEscalationStaffRequest(bot, draft.ticketId, assignee, input.decision, input.correctionNotes ?? null, draft);
-        await this.orchestrator.enqueue(bot.orgId, { type: 'escalation_notify', targetRole: 'staff', ticketId: draft.ticketId, dedupKey: `escalate:${draft.ticketId}:${input.decision}`, payload: { assignee, correctionNotes: input.correctionNotes ?? null, staffRequestId: srId } });
+        await this.ensureEscalationStaffRequest(bot, draft.ticketId, assignee, input.decision, input.correctionNotes ?? null, draft);
+        // Priorität 1: Eskalation zur Entscheidung → KEINE automatische E-Mail, nur Hub-Aufgabenliste des Zuständigen.
       }
     } catch { /* Orchestrierung ist best-effort; Entscheidung bleibt gültig. */ }
 
@@ -368,6 +368,92 @@ export class CsApprovalService {
       if ((max._max.versionNum ?? 0) !== r.versionNum) return false;
     }
     return true;
+  }
+
+  /**
+   * Interne E-Mail-Aktion ausführen (send_internal_email / forward_email). Die gemeinsamen Gate-Prüfungen
+   * (Not-Aus, Ticket/Entwurf/Freigabe, Prüfsumme) sind bereits erfolgt. Hier: Aktion freigegeben, INTERNER
+   * Empfänger (Firmendomain), Betriebsmodus, EINMALIGER Freigabe-Verbrauch, echte/simulierte Zustellung,
+   * Verlaufseintrag (direction='internal'). Dies ist KEINE Kundenantwort: kein Ticketabschluss, keine
+   * Fristen, kein Doppelantwort-Schutz, keine ausgehende Kundennachricht.
+   */
+  private async executeInternalEmailAction(
+    bot: CsBotContext,
+    input: { ticketId: string; draftId: string; actionType: string; idempotencyKey: string },
+    ctx: { ticket: any; draft: any; approval: any; settings: any; execId: string; checks: Record<string, boolean> },
+  ): Promise<any> {
+    const { ticket, draft, approval, settings, execId, checks } = ctx;
+    const block = async (reason: string) => {
+      await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'blocked', simulated: true, detail: { reason, internal: true, checks }, completedAt: new Date() } }).catch(() => undefined);
+      await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.blocked', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: reason });
+      return { allowed: false, reason, checks, executionId: execId };
+    };
+
+    const approvedActions = Array.isArray(approval.approvedActions) ? (approval.approvedActions as any[]) : [];
+    const act = approvedActions.find((a) => a?.type === input.actionType) ?? null;
+    checks.actionApproved = !!act;
+    if (!act) return block('aktion_nicht_freigegeben');
+
+    const to = String(act?.params?.to ?? (Array.isArray(draft.recipients) ? draft.recipients[0] : '') ?? '').trim();
+    checks.recipientPresent = to.length > 0;
+    if (!to) return block('interner_empfaenger_fehlt');
+    // SICHERHEIT: interne Aktionen gehen AUSSCHLIESSLICH an Firmenadressen — kein versehentlicher
+    // Kundenversand über den internen Pfad (der die Kundenprüfungen umgeht).
+    checks.recipientIsInternal = isCompanyAddress(to);
+    if (!checks.recipientIsInternal) return block('interner_empfaenger_erforderlich');
+
+    checks.operatingModeAllows = settings?.mode === 'test' || settings?.mode === 'production';
+    if (!checks.operatingModeAllows) return block('einrichtungsmodus_kein_versand');
+
+    const consume = await this.prisma.csApproval.updateMany({ where: { id: approval.id, valid: true, usedAt: null }, data: { usedAt: new Date() } });
+    checks.approvalNotUsed = consume.count === 1;
+    if (!checks.approvalNotUsed) return block('freigabe_bereits_verwendet');
+
+    const isProd = settings?.mode === 'production';
+    const canReal = isProd && ticket.simulated === false && this.outlook.appConfigured();
+    const fromMailbox = ticket.mailbox || (process.env.CS_STAFF_NOTIFY_FROM || 'info@filapen.de');
+    const subject = draft.subject ?? `Interne Mitteilung (${ticket.ticketNo ?? ''})`;
+    const bodyText = draft.body ?? '';
+    let actionResult: any = null;
+    let simulated = true;
+
+    if (canReal) {
+      try {
+        if (input.actionType === 'send_internal_email') {
+          const r = await this.outlook.sendInternalMail(bot.orgId, fromMailbox, to, subject, bodyText);
+          if (!r.sent) {
+            if (r.unclear) { await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'unknown', simulated: false, approvalId: approval.id, detail: { reason: 'versandergebnis_unklar', error: r.error, internal: true, checks }, completedAt: new Date() } }); return { allowed: false, unclear: true, reason: 'versandergebnis_unklar', executionId: execId, checks }; }
+            throw new Error(r.error || 'internal_send_failed');
+          }
+          actionResult = { internal: true, to, subject };
+        } else {
+          const sourceMessageId = String(act?.params?.sourceMessageId ?? act?.params?.messageId ?? '').trim();
+          if (!sourceMessageId) { await this.prisma.csApproval.updateMany({ where: { id: approval.id }, data: { usedAt: null } }).catch(() => undefined); return block('weiterleitung_quelle_fehlt'); }
+          const r = await this.outlook.forwardMessage(bot.orgId, fromMailbox, sourceMessageId, to, bodyText);
+          if (!r.sent) {
+            if (r.unclear) { await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'unknown', simulated: false, approvalId: approval.id, detail: { reason: 'versandergebnis_unklar', error: r.error, internal: true, checks }, completedAt: new Date() } }); return { allowed: false, unclear: true, reason: 'versandergebnis_unklar', executionId: execId, checks }; }
+            throw new Error(r.error || 'forward_failed');
+          }
+          actionResult = { internal: true, forwarded: true, to, sourceMessageId };
+        }
+        simulated = false;
+      } catch (e: any) {
+        const error = String(e?.message ?? e).slice(0, 200);
+        await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'failed', simulated: false, approvalId: approval.id, detail: { reason: 'interne_aktion_fehlgeschlagen', error, internal: true, checks }, completedAt: new Date() } });
+        await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.failed', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: `${input.actionType} intern fehlgeschlagen: ${error}` });
+        return { allowed: false, failed: true, reason: 'interne_aktion_fehlgeschlagen', error, executionId: execId, checks };
+      }
+    } else {
+      actionResult = { internal: true, to, subject, simulatedOnly: true };
+    }
+
+    await this.prisma.$transaction([
+      this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated, approvalId: approval.id, detail: { reason: simulated ? 'intern_simuliert' : 'intern_ausgefuehrt', internal: true, actionType: input.actionType, to, result: actionResult, checks }, completedAt: new Date() } }),
+      this.prisma.csDraft.update({ where: { id: draft.id }, data: { status: 'sent' } }),
+    ]);
+    await this.prisma.csTicketMessage.create({ data: { orgId: bot.orgId, ticketId: input.ticketId, direction: 'internal', author: 'bot', fromAddress: fromMailbox, subject: `${input.actionType === 'forward_email' ? 'Weiterleitung' : 'Interne E-Mail'} an ${to}: ${subject}`.slice(0, 500), body: bodyText, receivedAt: new Date() } }).catch(() => undefined);
+    await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: simulated ? 'execution.internal_simulated' : 'execution.internal_sent', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: `${input.actionType} → ${to} ${simulated ? '(simuliert)' : '(versendet)'}`, metadata: { internal: true, to, actionType: input.actionType } });
+    return { allowed: true, simulated, internal: true, executionId: execId, checks };
   }
 
   /**
@@ -452,6 +538,14 @@ export class CsApprovalService {
     const current = this.drafts.computeChecksum({ subject: draft!.subject, body: draft!.body, recipients: draft!.recipients, attachments: draft!.attachments, plannedActions: draft!.plannedActions, customerMessageId: draft!.customerMessageId });
     checks.checksumMatches = current === draft!.checksum && current === approval!.checksum;
     if (!checks.checksumMatches) return block('pruefsumme_abweichung', checks);
+
+    // INTERNE E-MAIL-AKTIONEN (send_internal_email / forward_email): NICHT kundengerichtet. Laufen durch
+    // dieselbe Freigabekontrolle (gültige Grokbot-Freigabe, Prüfsumme, Modus, Idempotenz, einmaliger
+    // Verbrauch), ABER ohne kundenspezifische Prüfungen (Wartezeit, Doppelantwort-Schutz, Thread-Pre-Send,
+    // Altersgrenze, neue Kundennachricht) — und zählen NIEMALS als Kundenantwort.
+    if (INTERNAL_EMAIL_ACTIONS.has(input.actionType)) {
+      return await this.executeInternalEmailAction(bot, input, { ticket: ticket!, draft: draft!, approval: approval!, settings, execId, checks });
+    }
 
     // 5. Keine neue Kundennachricht seit der Freigabe
     const newerMsg = await this.prisma.csTicketMessage.findFirst({ where: { orgId: bot.orgId, ticketId: input.ticketId, direction: 'inbound', createdAt: { gt: approval!.createdAt } }, select: { id: true } });
@@ -592,7 +686,7 @@ export class CsApprovalService {
         // Wenn ja → NICHT senden und Ticket als erledigt behandeln (keine weiteren Aufträge). Eine
         // weiterhin offene (neue) Kundenfrage ⇒ 'open' ⇒ regulärer Versand.
         if (ticket!.externalThreadId) {
-          const info = await this.outlook.threadOutboundInfo(ticket!.mailbox, ticket!.externalThreadId);
+          const info = await this.outlook.threadOutboundInfo(ticket!.mailbox, ticket!.externalThreadId, ticket!.customerEmail);
           if (info === 'unknown') {
             // Im Zweifel NICHT senden; vorübergehende Sperre → erneute Prüfung in der nächsten Runde.
             checks.threadStatusKnown = false;

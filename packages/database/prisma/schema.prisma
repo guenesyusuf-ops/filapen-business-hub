@@ -6030,6 +6030,14 @@ model CsStaffRequest {
   answeredAt      DateTime? @map("answered_at") @db.Timestamptz
   correctionNotes String?   @map("correction_notes") @db.Text
   draftRef        Json?     @map("draft_ref") @db.JsonB
+  // Kurze, verständliche Zusammenfassung für die Mitarbeiterübersicht (Priorität 4): strukturierte
+  // Felder {customerWants, history, decision, deadline, order}. Technische Recherche bleibt in
+  // summary/correctionNotes/researchNotes gespeichert, belastet aber nicht die Anzeige.
+  brief           Json?     @map("brief") @db.JsonB
+  // Steuert die interne E-Mail-Benachrichtigung: NUR true (konkreter operativer Arbeitsauftrag) oder
+  // urgency='urgent' (KC-0185) lösen eine interne E-Mail aus. Normale Zuweisungen/Rückfragen/Wissens-
+  // lücken/Entscheidungen/Weiterleitungen erscheinen ausschließlich in der Hub-Aufgabenübersicht.
+  notifyByEmail   Boolean   @default(false) @map("notify_by_email")
   notifiedAt      DateTime? @map("notified_at") @db.Timestamptz
   notifiedTo      String?   @map("notified_to") @db.VarChar(320)
   notifyError     String?   @map("notify_error") @db.VarChar(500)

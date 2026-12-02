@@ -10,12 +10,18 @@ export class CsStaffService {
   constructor(private readonly prisma: PrismaService, private readonly audit: CsAuditService, private readonly orchestrator: CsOrchestratorService, private readonly outlook: CsOutlookService) {}
 
   /** Lea bereitet eine Mitarbeiteranfrage (Eskalation) vor. Erste Wiedervorlage nach firstReminderHours. */
-  async create(bot: CsBotContext, input: { ticketId: string; assignee: string; reason?: string; summary?: string; customerHistory?: string; question?: string; urgency?: string }) {
+  async create(bot: CsBotContext, input: { ticketId: string; assignee: string; reason?: string; summary?: string; customerHistory?: string; question?: string; urgency?: string; notifyByEmail?: boolean; brief?: any }) {
     if (!['yusuf', 'kris', 'lager'].includes(input.assignee)) throw new BadRequestException('Ungültiger Empfänger');
     const ticket = await this.prisma.csTicket.findFirst({ where: { id: input.ticketId, orgId: bot.orgId } });
     if (!ticket) throw new NotFoundException('Ticket nicht gefunden');
     const settings = await this.prisma.csSettings.findUnique({ where: { orgId: bot.orgId } });
     const urgent = input.urgency === 'urgent';
+    // BENACHRICHTIGUNGSLOGIK (Priorität 1): Eine interne E-Mail wird NUR versendet, wenn ein konkreter
+    // operativer Arbeitsauftrag vorliegt (notifyByEmail=true) ODER es sich um eine dringende/sicherheits-
+    // relevante Meldung handelt (urgency='urgent', KC-0185). Normale Zuweisungen, Rückfragen, Wissens-
+    // lücken, erforderliche Entscheidungen und Weiterleitungen erscheinen AUSSCHLIESSLICH in der Hub-
+    // Aufgabenübersicht — keine automatische E-Mail.
+    const notifyByEmail = input.notifyByEmail === true;
 
     const req = await this.prisma.csStaffRequest.create({
       data: {
@@ -26,6 +32,8 @@ export class CsStaffService {
         summary: input.summary ?? null,
         customerHistory: input.customerHistory ?? null,
         question: input.question ?? null,
+        brief: input.brief ?? undefined,
+        notifyByEmail,
         urgency: input.urgency ?? 'normal',
         status: 'open',
       },
@@ -37,13 +45,13 @@ export class CsStaffService {
     const dueAt = urgent ? new Date() : new Date(Date.now() + hours * 60 * 60 * 1000);
     await this.prisma.csFollowup.create({ data: { orgId: bot.orgId, ticketId: input.ticketId, staffRequestId: req.id, kind: 'staff_reminder', dueAt, status: 'pending' } });
 
-    // ECHTE Mitarbeiterbenachrichtigung (E-Mail an den Zuständigen) — wie bei Grokbots Eskalation.
-    // Bisher wurden von Lea vorbereitete Anfragen NICHT per E-Mail zugestellt (notifiedAt fehlte),
-    // wodurch Kundenanliegen nach einem Zwischenbescheid liegen blieben. Zustellung übernimmt der
-    // Scheduler (processEscalationNotifications: Produktiv + Not-Aus aus), setzt notifiedAt.
-    try {
-      await this.orchestrator.enqueue(bot.orgId, { type: 'escalation_notify', targetRole: 'staff', ticketId: input.ticketId, dedupKey: `escalate:${input.ticketId}:req:${req.id}`, payload: { assignee: input.assignee, staffRequestId: req.id } });
-    } catch { /* best-effort; der Scheduler holt fehlende Benachrichtigungen ohnehin nach */ }
+    // Interne E-Mail-Benachrichtigung NUR bei konkretem Arbeitsauftrag (notifyByEmail) oder dringend.
+    // Sonst erscheint die Anfrage ausschließlich in der Hub-Aufgabenübersicht.
+    if (notifyByEmail || urgent) {
+      try {
+        await this.orchestrator.enqueue(bot.orgId, { type: 'escalation_notify', targetRole: 'staff', ticketId: input.ticketId, dedupKey: `escalate:${input.ticketId}:req:${req.id}`, payload: { assignee: input.assignee, staffRequestId: req.id } });
+      } catch { /* best-effort; der Scheduler stellt zu (nur für notifyByEmail/urgent) */ }
+    }
 
     // SICHERHEITSRELEVANT/DRINGEND (z. B. KC: Rauch, Brandgeruch, Überhitzung): SOFORT benachrichtigen,
     // nicht erst im nächsten 5-Minuten-Takt. Best-effort; bei Erfolg wird der Queue-Auftrag abgeschlossen
