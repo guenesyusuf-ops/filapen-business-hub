@@ -70,23 +70,27 @@ export class CsOrchestratorService {
     });
     if (tickets.length === 0) return { activated: 0 };
     const ids = tickets.map((t) => t.id);
-    const [sends, drafts] = await Promise.all([
+    const [sends, draftReqs] = await Promise.all([
       this.prisma.csExecution.findMany({ where: { orgId, ticketId: { in: ids }, actionType: 'send_email', status: 'succeeded' }, select: { ticketId: true, completedAt: true, createdAt: true }, orderBy: { createdAt: 'desc' } }),
-      this.prisma.csDraft.findMany({ where: { orgId, ticketId: { in: ids } }, select: { ticketId: true, createdAt: true }, orderBy: { createdAt: 'desc' } }),
+      // Letzte ÜBERGABE an Lea (draft_request) als „Runde bereits angestoßen"-Marker — UNABHÄNGIG davon,
+      // ob daraus ein Entwurf wurde. Lea kann eine Anfrage bewusst ohne Entwurf abschließen (durch eine
+      // gemeinsame Antwort abgedeckt); dann darf NICHT alle 5 Min erneut übergeben werden (Endlosschleife).
+      this.prisma.csBotTask.findMany({ where: { orgId, ticketId: { in: ids }, type: 'draft_request' }, select: { ticketId: true, createdAt: true }, orderBy: { createdAt: 'desc' } }),
     ]);
     const lastAnswer = new Map<string, number>();
     for (const e of sends) if (e.ticketId && !lastAnswer.has(e.ticketId)) lastAnswer.set(e.ticketId, (e.completedAt ?? e.createdAt).getTime());
-    const lastDraft = new Map<string, number>();
-    for (const d of drafts) if (!lastDraft.has(d.ticketId)) lastDraft.set(d.ticketId, d.createdAt.getTime());
+    const lastHandoff = new Map<string, number>();
+    for (const b of draftReqs) if (b.ticketId && !lastHandoff.has(b.ticketId)) lastHandoff.set(b.ticketId, b.createdAt.getTime());
     let activated = 0;
     for (const t of tickets) {
       if (activated >= limit) break;
       const lcm = t.lastCustomerMessageAt!.getTime();
-      // „Erledigt bis"-Grenze = letzte Antwort ODER Abschluss (resolvedAt). Ein abgeschlossenes Ticket
-      // OHNE neuere Kundennachricht wird NICHT reaktiviert (verhindert Wiederaktivierung alter Testtickets).
-      // Nur eine Kundennachricht NACH dieser Grenze (berechtigte Folgefrage) führt zu neuer Bearbeitung.
-      const handledUntil = Math.max(lastAnswer.get(t.id) ?? 0, t.resolvedAt ? t.resolvedAt.getTime() : 0);
-      const needsWork = lcm > handledUntil && lcm > (lastDraft.get(t.id) ?? 0);
+      // „Erledigt/angestoßen bis" = spätester Zeitpunkt aus: letzte Antwort, Abschluss (resolvedAt),
+      // letzte Übergabe an Lea (draft_request). NUR eine Kundennachricht NACH dieser Grenze (echte neue
+      // Anfrage/Folgefrage) führt zu neuer Übergabe. Verhindert Reaktivierung abgeschlossener Tickets
+      // UND die 5-Minuten-Endlosschleife bei ohne Entwurf abgeschlossenen (abgedeckten) Anfragen.
+      const handledUntil = Math.max(lastAnswer.get(t.id) ?? 0, t.resolvedAt ? t.resolvedAt.getTime() : 0, lastHandoff.get(t.id) ?? 0);
+      const needsWork = lcm > handledUntil;
       if (!needsWork) continue;
       // Stabiler dedupKey je Ticket: mehrere Nachrichten VOR der Antwort → nur EIN draft_request
       // (eine zusammenfassende Antwort). Nach einer Antwort ist der alte Auftrag 'done' → neue Runde zulässig.

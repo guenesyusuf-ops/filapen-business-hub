@@ -239,16 +239,17 @@ export class CsTicketService {
       select: { id: true, ticketNo: true, subject: true, status: true, mailbox: true, customerEmail: true, orderNumber: true, firstMessageAt: true, lastCustomerMessageAt: true, resolvedAt: true },
     });
     const ids = tickets.map((t) => t.id);
-    const [lastAnswer, drafts] = await Promise.all([
+    const [lastAnswer, draftReqs] = await Promise.all([
       this.lastAnswerByTicket(orgId, ids),
-      ids.length ? this.prisma.csDraft.findMany({ where: { orgId, ticketId: { in: ids } }, select: { ticketId: true, createdAt: true }, orderBy: { createdAt: 'desc' } }) : Promise.resolve([] as any[]),
+      // Letzte ÜBERGABE an Lea (draft_request) als „Runde bereits angestoßen"-Marker — s. Orchestrator.
+      ids.length ? this.prisma.csBotTask.findMany({ where: { orgId, ticketId: { in: ids }, type: 'draft_request' }, select: { ticketId: true, createdAt: true }, orderBy: { createdAt: 'desc' } }) : Promise.resolve([] as any[]),
     ]);
-    const lastDraft = new Map<string, number>();
-    for (const d of drafts) if (!lastDraft.has(d.ticketId)) lastDraft.set(d.ticketId, d.createdAt.getTime());
+    const lastHandoff = new Map<string, number>();
+    for (const b of draftReqs) if (b.ticketId && !lastHandoff.has(b.ticketId)) lastHandoff.set(b.ticketId, b.createdAt.getTime());
     return tickets.filter((t) => {
       const lcm = t.lastCustomerMessageAt!.getTime();
-      const handledUntil = Math.max(lastAnswer.get(t.id) ?? 0, t.resolvedAt ? t.resolvedAt.getTime() : 0);
-      return lcm > handledUntil && lcm > (lastDraft.get(t.id) ?? 0);
+      const handledUntil = Math.max(lastAnswer.get(t.id) ?? 0, t.resolvedAt ? t.resolvedAt.getTime() : 0, lastHandoff.get(t.id) ?? 0);
+      return lcm > handledUntil;
     }).slice(0, limit);
   }
 
