@@ -6,7 +6,7 @@ import { CsStaffService } from './cs-staff.service';
 import { CsReportService } from './cs-report.service';
 import { CsOutlookService } from './cs-outlook.service';
 import { CsAuditService } from './cs-audit.service';
-import { waitAnchorsByTicket, ticketAgeCutoff, CS_MAX_TICKET_AGE_DAYS } from './cs-wait.util';
+import { waitAnchorsByTicket, ticketAgeCutoff, CS_MAX_TICKET_AGE_DAYS, isRecheckableBlockReason } from './cs-wait.util';
 
 /**
  * Zeitgesteuerte Absicherung der Auftragssteuerung (Phase 1D, Punkt 6).
@@ -268,15 +268,8 @@ export class CsSchedulerService {
    * die explizite Bestätigung (confirmCondition) erneut geprüft.
    */
   private isRecheckable(reason: string, s: { killSwitch?: boolean; mode?: string } | null): boolean {
-    switch (reason) {
-      case 'not_aus_aktiv': return !s?.killSwitch; // Not-Aus aufgehoben
-      case 'einrichtungsmodus_kein_versand': return s?.mode !== 'setup'; // Einrichtungsmodus verlassen
-      case 'wartezeit_nicht_abgelaufen': return true; // Kandidat ist ohnehin bereits fällig
-      case 'thread_status_unklar': return true; // vorübergehender Graph-Fehler → erneut prüfen
-      case 'nachricht_unvollstaendig': return true; // Vollinhalt wird per Backfill nachgeladen → erneut prüfen
-      case 'bedingung_nicht_erfuellt': return false; // nur via confirmCondition
-      default: return false; // dauerhaft/unbekannt → keine automatische Wiederholung
-    }
+    // Gemeinsame Grundlage mit der Freigabekontrolle (cs-wait.util).
+    return isRecheckableBlockReason(reason, s);
   }
 
   async enqueueDueExecutions(orgId: string) {
@@ -325,16 +318,24 @@ export class CsSchedulerService {
       const activeCheck = await this.prisma.csBotTask.findFirst({ where: { orgId, type: 'execute_check', approvalId: a.id, status: { in: ['queued', 'claimed', 'processing'] } }, select: { id: true } });
       if (activeCheck) continue;
 
-      const lastExec = await this.prisma.csExecution.findFirst({ where: { orgId, ticketId: a.ticketId }, orderBy: { createdAt: 'desc' }, select: { status: true, detail: true } });
+      // WICHTIG: letzte Ausführung DIESER FREIGABE prüfen (nicht des gesamten Tickets). Sonst würde eine
+      // bereits erfolgreich versandte ERSTANTWORT jede spätere FOLGEFREIGABE zum selben Ticket blockieren
+      // (sie erhielte nie einen execute_check). Die Freigabe ist bereits auf valid+unbenutzt gefiltert —
+      // ein erfolgreicher Versand DIESER Freigabe hätte usedAt gesetzt; sie wäre also gar kein Kandidat.
+      const lastExec = await this.prisma.csExecution.findFirst({ where: { orgId, approvalId: a.id }, orderBy: { createdAt: 'desc' }, select: { status: true, detail: true } });
       if (lastExec) {
-        if (lastExec.status === 'succeeded') continue; // bereits ausgeführt
+        if (lastExec.status === 'succeeded') continue; // diese Freigabe wurde bereits ausgeführt
         const reason = (lastExec.detail as any)?.reason as string | undefined;
         if (reason && !this.isRecheckable(reason, s)) continue; // dauerhaft blockiert oder Ursache besteht fort → keine Schleife
-        // sonst: Ursache (vorübergehend) entfallen → kontrollierte erneute Prüfung
+        // sonst: vorübergehende Sperre entfallen → kontrollierte erneute Prüfung (Idempotenz-Recheck im Gate)
       } else {
-        // noch keine Ausführung: existiert bereits ein (unverarbeiteter) execute_check, nicht erneut erstellen.
-        const anyCheck = await this.prisma.csBotTask.findFirst({ where: { orgId, type: 'execute_check', approvalId: a.id }, select: { id: true } });
-        if (anyCheck) continue;
+        // Noch keine Ausführung FÜR DIESE FREIGABE → erste Prüfung. Begrenzung gegen Dauerschleifen, falls
+        // ein Bot execute_checks schließt, ohne eine Ausführung zu erzeugen (max. 8 Anläufe, dann Audit + Stopp).
+        const priorChecks = await this.prisma.csBotTask.count({ where: { orgId, type: 'execute_check', approvalId: a.id } });
+        if (priorChecks >= 8) {
+          await this.audit.log(orgId, { actorType: 'system', action: 'execution.stalled', entityType: 'approval', entityId: a.id, ticketId: a.ticketId ?? undefined, summary: `Freigabe ${a.id}: ${priorChecks} Versandprüfungen ohne Ausführung — automatische Wiederholung gestoppt (manuelle Prüfung nötig)` }).catch(() => undefined);
+          continue;
+        }
       }
 
       const r = await this.orchestrator.enqueue(orgId, {

@@ -100,12 +100,38 @@ export class CsOrchestratorService {
     // letzte gesendete Antwort UND es existiert noch kein Entwurf FÜR DIESE RUNDE.
     // Altersgrenze: nur Tickets, deren LETZTE Kundennachricht innerhalb der 30-Tage-Grenze liegt,
     // an Lea übergeben (ältere werden separat ausgeschlossen, s. Scheduler.excludeAgedTickets).
-    const tickets = await this.prisma.csTicket.findMany({
-      where: { orgId, lastCustomerMessageAt: { gte: ticketAgeCutoff() } },
-      orderBy: [{ firstMessageAt: 'asc' }, { createdAt: 'asc' }],
-      take: 300,
+    // Kandidaten SERVERSEITIG vorfiltern (FIFO) — nur Tickets, deren AKTUELLE Runde noch NICHT an Lea
+    // übergeben, noch nicht beantwortet und nicht abgeschlossen ist. Vorher wurden pauschal die 300
+    // ÄLTESTEN Tickets innerhalb der Altersgrenze geladen — INKLUSIVE bereits übergebener; diese
+    // verstopften das Fenster, sodass neuere unbeantwortete Tickets NIE einen draft_request erhielten
+    // (Entwurfsstau). Der Vorfilter entfernt bereits übergebene/beantwortete/abgeschlossene Runden,
+    // sodass die ältesten WIRKLICH OFFENEN Anfragen (auch neu eingegangene) zuerst erfasst werden.
+    const cutoff = ticketAgeCutoff();
+    const candidateRows = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT t.id FROM cs_tickets t
+      WHERE t.org_id = ${orgId}::uuid
+        AND t.last_customer_message_at >= ${cutoff}
+        AND t.status <> 'age_excluded'
+        AND NOT EXISTS (
+          SELECT 1 FROM cs_bot_tasks b
+          WHERE b.ticket_id = t.id AND b.type = 'draft_request'
+            AND b.status NOT IN ('cancelled','dead')
+            AND b.created_at >= t.last_customer_message_at )
+        AND NOT EXISTS (
+          SELECT 1 FROM cs_executions e
+          WHERE e.ticket_id = t.id AND e.action_type = 'send_email' AND e.status = 'succeeded'
+            AND COALESCE(e.completed_at, e.created_at) >= t.last_customer_message_at )
+        AND (t.resolved_at IS NULL OR t.resolved_at < t.last_customer_message_at)
+      ORDER BY t.first_message_at ASC NULLS LAST, t.created_at ASC
+      LIMIT 400`;
+    if (candidateRows.length === 0) return { activated: 0 };
+    const candidateIds = candidateRows.map((r) => r.id);
+    const orderIdx = new Map(candidateIds.map((id, i) => [id, i] as const));
+    const ticketsUnordered = await this.prisma.csTicket.findMany({
+      where: { orgId, id: { in: candidateIds } },
       select: { id: true, firstMessageAt: true, createdAt: true, lastCustomerMessageAt: true, resolvedAt: true, mailbox: true, customerEmail: true },
     });
+    const tickets = ticketsUnordered.sort((a, b) => (orderIdx.get(a.id)! - orderIdx.get(b.id)!));
     if (tickets.length === 0) return { activated: 0 };
     const ids = tickets.map((t) => t.id);
     const [sends, draftReqs, inflightDrafts] = await Promise.all([

@@ -39,6 +39,26 @@ export function ticketAgeCutoff(): Date {
 }
 
 /**
+ * Darf eine zuvor BLOCKIERTE Ausführung erneut geprüft werden? true NUR, wenn die Sperre
+ * vorübergehend war (Ursache kann entfallen). Dauerhafte/fachliche Sperren → false (keine
+ * Endlosschleife). EINZIGE gemeinsame Grundlage für Scheduler (enqueueDueExecutions) UND
+ * Freigabekontrolle (requestExecution-Idempotenz) — sonst bliebe eine vorübergehende Sperre
+ * (wartezeit/thread_status/unvollständig/Adressänderung) über die Idempotenz dauerhaft hängen.
+ */
+export function isRecheckableBlockReason(reason: string | undefined | null, s: { killSwitch?: boolean | null; mode?: string | null } | null): boolean {
+  switch (reason) {
+    case 'not_aus_aktiv': return !s?.killSwitch; // Not-Aus aufgehoben
+    case 'einrichtungsmodus_kein_versand': return s?.mode !== 'setup'; // Einrichtungsmodus verlassen
+    case 'wartezeit_nicht_abgelaufen': return true; // Frist läuft weiter → wird fällig
+    case 'thread_status_unklar': return true; // vorübergehender Graph-Fehler
+    case 'nachricht_unvollstaendig': return true; // Vollinhalt wird per Backfill nachgeladen
+    case 'adressaenderung_noch_nicht_erfolgt': return true; // Bestätigung erst nach erfolgter Adressänderung
+    case 'bedingung_nicht_erfuellt': return false; // nur via confirmCondition
+    default: return false; // dauerhaft/unbekannt → keine automatische Wiederholung
+  }
+}
+
+/**
  * Wartezeit-Anker je Ticket = Zeitpunkt der ERSTEN noch unbeantworteten Kundennachricht.
  *
  * Verbindliche Regeln (Grokbot-Korrektur):

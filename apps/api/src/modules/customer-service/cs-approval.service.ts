@@ -9,7 +9,7 @@ import { CsOrchestratorService } from './cs-orchestrator.service';
 import { CsOutlookService } from './cs-outlook.service';
 import { CsShopifyService } from './cs-shopify.service';
 import { computeKcReleaseSignature } from '../knowledge-center/kc-release.util';
-import { waitAnchorsByTicket, ticketAgeCutoff, isTechnicalSender } from './cs-wait.util';
+import { waitAnchorsByTicket, ticketAgeCutoff, isTechnicalSender, isRecheckableBlockReason } from './cs-wait.util';
 
 const DECISIONS = ['approved', 'revision_required', 'escalate_kris', 'escalate_yusuf', 'blocked'];
 const ACTION_INTEGRATION: Record<string, string> = {
@@ -261,6 +261,18 @@ export class CsApprovalService {
       validateConditions(input.requiredConditions);
     }
 
+    // Eine Freigabe OHNE konkrete freigegebene Aktion ist unausführbar (FT-0564): sie bliebe dauerhaft
+    // „gültig & unbenutzt", ohne je versendet werden zu können. Daher bei Freigabe mindestens eine
+    // gültige Aktion verlangen — verhindert leere approvedActions an der Quelle.
+    if (input.decision === 'approved') {
+      const validActions = Array.isArray(input.approvedActions)
+        ? input.approvedActions.filter((a) => a && typeof a.type === 'string' && a.type.trim().length > 0)
+        : [];
+      if (validActions.length === 0) {
+        throw new BadRequestException('Freigabe benötigt mindestens eine konkrete freigegebene Aktion (approvedActions), z. B. { "type": "send_email" }.');
+      }
+    }
+
     const releaseSig = await this.kcReleaseSig(bot.orgId);
     const approval = await this.prisma.$transaction(async (tx) => {
       // frühere Freigaben dieses Entwurfs-Satzes entwerten
@@ -370,22 +382,37 @@ export class CsApprovalService {
     if (!input.idempotencyKey?.trim()) throw new BadRequestException('idempotencyKey erforderlich');
     if (!input.actionType?.trim()) throw new BadRequestException('actionType erforderlich');
 
-    // Idempotenz: bereits bekannte Ausführung → gespeichertes Ergebnis zurückgeben (keine Wiederholung).
+    const settings = await this.cs.ensureSettings(bot.orgId);
+
+    // Idempotenz: bereits bekannte Ausführung → grundsätzlich gespeichertes Ergebnis zurückgeben
+    // (keine Wiederholung, kein Doppelversand). AUSNAHME: war das gespeicherte Ergebnis eine
+    // VORÜBERGEHENDE Sperre (wartezeit_nicht_abgelaufen, nachricht_unvollstaendig, thread_status_unklar,
+    // adressaenderung_noch_nicht_erfolgt, …), wird DIESELBE Ausführung erneut bewertet — sonst bliebe
+    // sie über den stabilen idempotencyKey DAUERHAFT blockiert (Lea verweigert korrekt einen neuen Key).
+    // Doppelversandsicher: eine vorübergehende Sperre greift VOR dem Freigabe-Verbrauch — es wurde
+    // nie etwas versendet und die Freigabe nie verbraucht.
+    let execId: string;
     const prior = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, idempotencyKey: input.idempotencyKey } });
     if (prior) {
-      return { idempotent: true, status: prior.status, simulated: prior.simulated, detail: prior.detail, executionId: prior.id };
-    }
-
-    // Ausführungs-Slot atomar belegen (Schutz gegen parallele Anfragen mit gleichem Key).
-    let execId: string;
-    try {
-      const exec = await this.prisma.csExecution.create({
-        data: { orgId: bot.orgId, ticketId: input.ticketId, approvalId: input.approvalId ?? null, idempotencyKey: input.idempotencyKey, actionType: input.actionType, status: 'pending' },
-      });
-      execId = exec.id;
-    } catch {
-      const now = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, idempotencyKey: input.idempotencyKey } });
-      return { idempotent: true, status: now?.status ?? 'pending', simulated: now?.simulated ?? true, detail: now?.detail ?? null, executionId: now?.id };
+      const priorReason = (prior.detail as any)?.reason as string | undefined;
+      const recheckable = prior.status === 'blocked' && isRecheckableBlockReason(priorReason, settings);
+      if (!recheckable) {
+        return { idempotent: true, status: prior.status, simulated: prior.simulated, detail: prior.detail, executionId: prior.id };
+      }
+      // Vorübergehende Sperre → dieselbe Ausführung zurücksetzen und erneut durch den Gate schicken.
+      execId = prior.id;
+      await this.prisma.csExecution.update({ where: { id: prior.id }, data: { status: 'pending', completedAt: null, concernKey: null } }).catch(() => undefined);
+    } else {
+      // Ausführungs-Slot atomar belegen (Schutz gegen parallele Anfragen mit gleichem Key).
+      try {
+        const exec = await this.prisma.csExecution.create({
+          data: { orgId: bot.orgId, ticketId: input.ticketId, approvalId: input.approvalId ?? null, idempotencyKey: input.idempotencyKey, actionType: input.actionType, status: 'pending' },
+        });
+        execId = exec.id;
+      } catch {
+        const now = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, idempotencyKey: input.idempotencyKey } });
+        return { idempotent: true, status: now?.status ?? 'pending', simulated: now?.simulated ?? true, detail: now?.detail ?? null, executionId: now?.id };
+      }
     }
 
     const block = async (reason: string, checks: any) => {
@@ -394,7 +421,6 @@ export class CsApprovalService {
       return { allowed: false, reason, checks, executionId: execId };
     };
 
-    const settings = await this.cs.ensureSettings(bot.orgId);
     const ticket = await this.prisma.csTicket.findFirst({ where: { id: input.ticketId, orgId: bot.orgId } });
     const draft = await this.prisma.csDraft.findFirst({ where: { id: input.draftId, orgId: bot.orgId } });
     const approval = draft
@@ -472,6 +498,19 @@ export class CsApprovalService {
     const approvedTypes = Array.isArray(approval!.approvedActions) ? (approval!.approvedActions as any[]).map((a) => a?.type) : [];
     checks.actionApproved = approvedTypes.includes(input.actionType);
     if (!checks.actionApproved) return block('aktion_nicht_freigegeben', checks);
+
+    // 9b. ADRESSÄNDERUNGS-KOPPLUNG (FT-0182/FT-0276): Umfasst die Freigabe NEBEN der Bestätigungs-E-Mail
+    // auch eine Adressänderung, darf die Bestätigung an den Kunden erst NACH TATSÄCHLICH ERFOLGREICHER
+    // Adressänderung versendet werden — niemals vorab (sonst „Adresse geändert", obwohl sie es nicht ist).
+    // Solange der Shopify-Schreibzugriff nicht aktiviert ist, bleibt die Bestätigung damit zurückgestellt.
+    if (input.actionType === 'send_email' && approvedTypes.some((t) => ADDRESS_ACTIONS.has(t))) {
+      const addrApplied = await this.prisma.csExecution.findFirst({
+        where: { orgId: bot.orgId, ticketId: input.ticketId, approvalId: approval!.id, actionType: { in: [...ADDRESS_ACTIONS] }, status: 'succeeded' },
+        select: { id: true },
+      });
+      checks.addressChangeApplied = !!addrApplied;
+      if (!addrApplied) return block('adressaenderung_noch_nicht_erfolgt', checks);
+    }
 
     // Doppelantwort-Schutz PRO ANFRAGE-RUNDE (unterscheidet berechtigte Folgefrage von wiederholter
     // Nachfrage): Der concernKey enthält einen RUNDEN-MARKER = Zeitpunkt der letzten beantworteten
@@ -614,8 +653,14 @@ export class CsApprovalService {
             try {
               await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'sending', simulated: false, concernKey } });
             } catch {
+              // FT-0258: Die Freigabe wurde oben bereits atomar VERBRAUCHT (usedAt gesetzt), doch der
+              // parallele Anliegens-Claim unterlag → es wurde NICHTS versendet. Freigabe wieder freigeben,
+              // damit sie nicht „verbraucht trotz blockierter Ausführung" hängt. Doppelversand bleibt
+              // ausgeschlossen: beim nächsten Versuch greift der Doppelantwort-Schutz (noDuplicateAnswer)
+              // VOR dem erneuten Verbrauch.
+              await this.prisma.csApproval.updateMany({ where: { id: approval!.id, usedAt: { not: null } }, data: { usedAt: null } }).catch(() => undefined);
               await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'blocked', simulated: true, detail: { reason: 'anliegen_ggf_bereits_beantwortet', race: true, checks }, completedAt: new Date() } }).catch(() => undefined);
-              await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.blocked', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: 'anliegen_ggf_bereits_beantwortet (parallel)' });
+              await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.blocked', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: 'anliegen_ggf_bereits_beantwortet (parallel) — Freigabe wieder freigegeben' });
               return { allowed: false, reason: 'anliegen_ggf_bereits_beantwortet', race: true, executionId: execId, checks };
             }
           }
