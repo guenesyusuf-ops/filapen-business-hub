@@ -5921,6 +5921,7 @@ model CsTicketMessage {
   ticketId          String    @map("ticket_id") @db.Uuid
   direction         String    @default("inbound") @db.VarChar(20)
   author            String    @default("customer") @db.VarChar(30)
+  fromAddress       String?   @map("from_address") @db.VarChar(320)
   externalMessageId String?   @map("external_message_id") @db.VarChar(255)
   subject           String?   @db.VarChar(500)
   body              String?   @db.Text

@@ -163,6 +163,39 @@ export class CsOrchestratorService {
     return { invalidated, revised, skipped };
   }
 
+  /**
+   * Nach dem Umklassifizieren fälschlich eingehender EIGENER Nachrichten: betroffene Tickets
+   * reparieren. Setzt lastCustomerMessageAt auf die letzte ECHTE Kundennachricht zurück und — falls
+   * das Ticket dadurch bereits beantwortet ist (Versand erfolgt, keine neuere echte Kundennachricht)
+   * — stoppt die irrtümlich ausgelöste neue Runde: offene Freigaben entwerten, offene Aufträge
+   * stornieren, Status auf 'waiting_for_customer'. Verhindert Doppelantworten. Verlauf bleibt erhalten.
+   */
+  async repairReactivatedByOwnMessage(orgId: string, ticketIds: string[]): Promise<{ fixedStatus: number; cancelled: number; invalidated: number }> {
+    let fixedStatus = 0; let cancelled = 0; let invalidated = 0;
+    for (const tid of ticketIds) {
+      const t = await this.prisma.csTicket.findFirst({ where: { id: tid, orgId }, select: { id: true, status: true, firstMessageAt: true, resolvedAt: true } });
+      if (!t) continue;
+      const lastIn = await this.prisma.csTicketMessage.findFirst({ where: { orgId, ticketId: tid, direction: 'inbound' }, orderBy: { receivedAt: 'desc' }, select: { receivedAt: true } });
+      const lcm = lastIn?.receivedAt ?? t.firstMessageAt ?? null;
+      if (lcm) await this.prisma.csTicket.update({ where: { id: tid }, data: { lastCustomerMessageAt: lcm } }).catch(() => undefined);
+      const sent = await this.prisma.csExecution.findFirst({ where: { orgId, ticketId: tid, actionType: 'send_email', status: 'succeeded' }, orderBy: { createdAt: 'desc' }, select: { completedAt: true, createdAt: true } });
+      const answerAt = sent ? (sent.completedAt ?? sent.createdAt) : null;
+      // Bereits beantwortet UND keine echte neuere Kundennachricht → irrtümliche Runde stoppen.
+      if (answerAt && (!lcm || lcm.getTime() <= answerAt.getTime()) && !t.resolvedAt) {
+        const inv = await this.prisma.csApproval.updateMany({ where: { orgId, ticketId: tid, valid: true, usedAt: null }, data: { valid: false, invalidatedReason: 'own_message_reclassified' } });
+        invalidated += inv.count;
+        const c = await this.prisma.csBotTask.updateMany({ where: { orgId, ticketId: tid, type: { in: ['draft_request', 'revise', 'execute_check', 'review_request'] }, status: { in: ['queued', 'claimed', 'processing'] } }, data: { status: 'cancelled', lastError: 'own_message_reclassified' } });
+        cancelled += c.count;
+        if (['new', 'in_progress', 'waiting_for_review', 'waiting_for_send', 'approved'].includes(t.status)) {
+          await this.prisma.csTicket.update({ where: { id: tid }, data: { status: 'waiting_for_customer' } }).catch(() => undefined);
+          fixedStatus++;
+        }
+        await this.audit.log(orgId, { actorType: 'system', action: 'ticket.repaired_own_message', entityType: 'ticket', entityId: tid, ticketId: tid, summary: 'Eigene Nachricht umklassifiziert → irrtümliche Neu-Runde gestoppt (keine Doppelantwort)' });
+      }
+    }
+    return { fixedStatus, cancelled, invalidated };
+  }
+
   /** Aktuell in Bearbeitung (claimed/processing) je Rolle — für die Kapazitätssteuerung. */
   private async inflightCount(orgId: string, targetRole: string): Promise<number> {
     return this.prisma.csBotTask.count({ where: { orgId, targetRole, status: { in: ['claimed', 'processing'] } } });

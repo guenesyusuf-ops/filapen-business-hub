@@ -61,6 +61,12 @@ export class CsSchedulerService {
     const reReviewed = backfill.affectedTicketIds.length
       ? await this.orchestrator.reReviewAfterBackfill(orgId, backfill.affectedTicketIds).catch(() => ({ invalidated: 0, revised: 0, skipped: 0 }))
       : { invalidated: 0, revised: 0, skipped: 0 };
+    // Bereinigung: fälschlich als eingehend gespeicherte EIGENE Antworten als ausgehend korrigieren
+    // und dadurch irrtümlich reaktivierte Tickets reparieren (keine Doppelantworten/Fristneustarts).
+    const reclass = await this.outlook.reclassifyOwnOutbound(orgId, { maxMessages: 50 }).catch((e: any) => ({ reclassified: 0, affectedTicketIds: [] as string[], reason: String(e?.message ?? e).slice(0, 80), candidates: 0, tagged: 0, failed: 0, morePending: false }));
+    const reclassRepair = reclass.affectedTicketIds.length
+      ? await this.orchestrator.repairReactivatedByOwnMessage(orgId, reclass.affectedTicketIds).catch(() => ({ fixedStatus: 0, cancelled: 0, invalidated: 0 }))
+      : { fixedStatus: 0, cancelled: 0, invalidated: 0 };
     const dueExecutions = await this.enqueueDueExecutions(orgId);
     // Posteingang abrufen — intern streng gated (nur Produktiv + freigeschaltet).
     const inbox = await this.outlook.ingestInbox(orgId).catch(() => ({ ingested: 0, reason: 'error' }));
@@ -78,7 +84,7 @@ export class CsSchedulerService {
     // aber bereits erfolgreich beantwortet wurden → korrekten Status wiederherstellen.
     const reconciled = await this.reconcileStuckTickets(orgId).catch(() => ({ reconciled: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, backfill, reReviewed, dueExecutions, inbox, activated, staffNotified, reconciled, backlog, dailyReport };
+    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, dueExecutions, inbox, activated, staffNotified, reconciled, backlog, dailyReport };
   }
 
   /**

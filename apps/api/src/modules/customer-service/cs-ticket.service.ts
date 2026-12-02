@@ -18,6 +18,7 @@ export interface InboundInput {
   mailbox?: string;
   externalThreadId?: string;
   externalMessageId?: string;
+  fromAddress?: string;
   body?: string;
   attachments?: any;
   receivedAt?: string;
@@ -153,6 +154,7 @@ export class CsTicketService {
         ticketId: ticket.id,
         direction: 'inbound',
         author: 'customer',
+        fromAddress: input.fromAddress ?? input.customerEmail ?? null,
         externalMessageId: input.externalMessageId ?? null,
         subject: input.subject ?? null,
         body: input.body ?? null,

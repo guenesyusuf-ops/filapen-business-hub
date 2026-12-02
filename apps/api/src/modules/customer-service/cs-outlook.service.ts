@@ -157,6 +157,12 @@ export class CsOutlookService {
    * Not-Aus aus, Postfach freigeschaltet, App konfiguriert. Sonst passiert NICHTS (keine echten
    * Kundendaten im Einrichtungsmodus).
    */
+  /** Adressen ALLER konfigurierten Postfächer (lowercase) — zum Ausschluss eigener Nachrichten. */
+  private async ownMailboxAddresses(orgId: string): Promise<Set<string>> {
+    const accts = await this.listAccounts(orgId);
+    return new Set(accts.map((a) => (a.mailbox ?? '').toLowerCase()).filter((x) => x.length > 0));
+  }
+
   async ingestInbox(orgId: string): Promise<{ ingested: number; reason?: string; perMailbox?: Record<string, number> }> {
     const settings = await this.prisma.csSettings.findUnique({ where: { orgId } });
     // Abruf = INTERNES Einlesen, KEINE Kundenaktion → NICHT durch Not-Aus blockiert. Der Not-Aus
@@ -166,6 +172,9 @@ export class CsOutlookService {
     if (!this.appConfigured()) return { ingested: 0, reason: 'graph_not_configured' };
     const accts = (await this.listAccounts(orgId)).filter((a) => a.inboundEnabled);
     if (accts.length === 0) return { ingested: 0, reason: 'disabled' };
+    // EIGENE Postfachadressen (beide Postfächer) — damit eigene AUSGEHENDE Antworten, die im
+    // Posteingang auftauchen, NIEMALS als eingehende Kundennachricht importiert werden.
+    const ownAddrs = await this.ownMailboxAddresses(orgId);
 
     let total = 0;
     const perMailbox: Record<string, number> = {};
@@ -186,6 +195,14 @@ export class CsOutlookService {
           // Absender verarbeitet. Nicht-zugelassene Mails werden übersprungen, aber die
           // Wasserlinie rückt trotzdem vor (sie gelten als gesehen, nicht erneut geprüft).
           const sender = (from.address ?? '').toLowerCase();
+          // EIGENE ausgehende Nachricht (von einem unserer Postfächer) → NIE als Kundennachricht
+          // importieren. Verhindert Doppelantworten, falsche Fristneustarts und Reaktivierung
+          // bereits beantworteter Tickets. Wasserlinie rückt trotzdem vor.
+          if (ownAddrs.has(sender)) {
+            const ts0 = new Date(m.receivedDateTime);
+            if (ts0 > maxTs) maxTs = ts0;
+            continue;
+          }
           if (allow.length > 0 && !allow.includes(sender)) {
             const ts0 = new Date(m.receivedDateTime);
             if (ts0 > maxTs) maxTs = ts0;
@@ -194,7 +211,7 @@ export class CsOutlookService {
           await this.tickets.createOrAppend(
             orgId,
             // mailbox = empfangendes Postfach → Reply geht später über dasselbe Postfach/denselben Thread.
-            { channel: 'email', mailbox: acct.mailbox, customerName: from.name ?? undefined, customerEmail: from.address ?? undefined, subject: m.subject ?? undefined, body: (m.body?.content ?? m.bodyPreview) ?? undefined, externalThreadId: m.conversationId ?? undefined, externalMessageId: m.id, receivedAt: m.receivedDateTime },
+            { channel: 'email', mailbox: acct.mailbox, customerName: from.name ?? undefined, customerEmail: from.address ?? undefined, fromAddress: from.address ?? undefined, subject: m.subject ?? undefined, body: (m.body?.content ?? m.bodyPreview) ?? undefined, externalThreadId: m.conversationId ?? undefined, externalMessageId: m.id, receivedAt: m.receivedDateTime },
             { name: 'Outlook' },
             false,
             { trusted: true },
@@ -272,10 +289,11 @@ export class CsOutlookService {
     const sinceDays = Math.min(Math.max(opts.sinceDays ?? 365, 1), 1095);
     const sinceIso = new Date(Date.now() - sinceDays * 86400000).toISOString();
 
+    const ownAddrs = await this.ownMailboxAddresses(orgId);
     let processed = 0;
     const perMailbox: Record<string, any> = {};
     for (const acct of accts) {
-      const stats = { created: 0, skippedAnswered: 0, skippedAllowlist: 0, skippedExisting: 0, uncertain: 0, scanned: 0, pages: 0 };
+      const stats = { created: 0, skippedAnswered: 0, skippedAllowlist: 0, skippedExisting: 0, skippedOwn: 0, uncertain: 0, scanned: 0, pages: 0 };
       const allow = (acct.ingestAllowlist ?? []).map((e) => e.toLowerCase());
       const seenConv = new Set<string>();
       try {
@@ -298,6 +316,7 @@ export class CsOutlookService {
             seenConv.add(cid);
             stats.scanned++;
             const sender = (m.from?.emailAddress?.address ?? '').toLowerCase();
+            if (ownAddrs.has(sender)) { stats.skippedOwn++; continue; } // eigene ausgehende Nachricht
             if (allow.length > 0 && !allow.includes(sender)) { stats.skippedAllowlist++; continue; }
             // Bereits importierter Thread? → günstig überspringen (kein Graph, kein maxPer-Verbrauch).
             const existing = await this.prisma.csTicket.findFirst({ where: { orgId, externalThreadId: cid }, select: { id: true } });
@@ -310,7 +329,7 @@ export class CsOutlookService {
             for (const um of analysis.unanswered) {
               await this.tickets.createOrAppend(
                 orgId,
-                { channel: 'email', mailbox: acct.mailbox, customerName: um.fromName, customerEmail: um.fromAddr, subject: um.subject, body: um.body, externalThreadId: cid, externalMessageId: um.id, receivedAt: um.receivedAt },
+                { channel: 'email', mailbox: acct.mailbox, customerName: um.fromName, customerEmail: um.fromAddr, fromAddress: um.fromAddr, subject: um.subject, body: um.body, externalThreadId: cid, externalMessageId: um.id, receivedAt: um.receivedAt },
                 { name: 'Outlook-Rückstand' }, false, { trusted: true },
               );
             }
@@ -367,6 +386,49 @@ export class CsOutlookService {
     }
     if (repaired) await this.audit.log(orgId, { actorType: 'system', action: 'email.body_backfilled', entityType: 'email', summary: `${repaired} abgeschnittene Nachricht(en) vollständig nachgeladen (${affected.size} Ticket(s))` });
     return { candidates: batch.length, repaired, failed, affectedTicketIds: [...affected], morePending };
+  }
+
+  /**
+   * BEREINIGUNG: bereits importierte Nachrichten, deren Absender noch unbekannt ist (from_address
+   * NULL, Alt-Import), anhand von Outlook nachtragen. Stammt die Nachricht von einem EIGENEN
+   * Postfach, wird sie als AUSGEHEND umklassifiziert (direction='outbound') — der Verlauf bleibt
+   * vollständig erhalten (kein Löschen), aber sie zählt nicht mehr als Kundennachricht. Idempotent
+   * (nur from_address IS NULL), in Chargen. Gibt betroffene (umklassifizierte) Ticket-IDs zurück.
+   */
+  async reclassifyOwnOutbound(orgId: string, opts: { maxMessages?: number } = {}): Promise<{ reason?: string; candidates: number; reclassified: number; tagged: number; failed: number; affectedTicketIds: string[]; morePending: boolean }> {
+    const empty = { candidates: 0, reclassified: 0, tagged: 0, failed: 0, affectedTicketIds: [] as string[], morePending: false };
+    const settings = await this.prisma.csSettings.findUnique({ where: { orgId } });
+    if (settings?.mode !== 'production') return { ...empty, reason: 'not_production' };
+    if (!this.appConfigured()) return { ...empty, reason: 'graph_not_configured' };
+    const ownAddrs = await this.ownMailboxAddresses(orgId);
+    const max = Math.min(Math.max(opts.maxMessages ?? 50, 1), 200);
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; emid: string; ticketId: string; mailbox: string | null }>>`
+      SELECT m.id, m.external_message_id AS emid, m.ticket_id AS "ticketId", t.mailbox
+      FROM cs_ticket_messages m JOIN cs_tickets t ON t.id = m.ticket_id
+      WHERE m.org_id = ${orgId}::uuid AND m.direction='inbound'
+        AND m.from_address IS NULL AND m.external_message_id IS NOT NULL
+      LIMIT ${max + 1}`;
+    const batch = rows.slice(0, max);
+    const morePending = rows.length > max;
+    let reclassified = 0; let tagged = 0; let failed = 0;
+    const affected = new Set<string>();
+    for (const r of batch) {
+      if (!r.mailbox) { failed++; continue; }
+      try {
+        const d = await this.graph('GET', `/users/${encodeURIComponent(r.mailbox)}/messages/${encodeURIComponent(r.emid)}?$select=from`);
+        const addr = (d?.from?.emailAddress?.address ?? '').toLowerCase();
+        if (!addr) { failed++; continue; }
+        if (ownAddrs.has(addr)) {
+          await this.prisma.csTicketMessage.update({ where: { id: r.id }, data: { fromAddress: addr, direction: 'outbound', author: 'staff' } });
+          reclassified++; affected.add(r.ticketId);
+        } else {
+          await this.prisma.csTicketMessage.update({ where: { id: r.id }, data: { fromAddress: addr } });
+          tagged++;
+        }
+      } catch { failed++; }
+    }
+    if (reclassified) await this.audit.log(orgId, { actorType: 'system', action: 'email.own_outbound_reclassified', entityType: 'email', summary: `${reclassified} fälschlich als eingehend gespeicherte EIGENE Nachricht(en) als ausgehend korrigiert (${affected.size} Ticket(s))` });
+    return { candidates: batch.length, reclassified, tagged, failed, affectedTicketIds: [...affected], morePending };
   }
 
   /**
