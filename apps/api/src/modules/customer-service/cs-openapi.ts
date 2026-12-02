@@ -9,7 +9,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
     openapi: '3.1.0',
     info: {
       title: 'Filapen KI-Kundenservice — Bot API (Lea + Grokbot)',
-      version: '1.26.0-internal-vs-customer-reply',
+      version: '1.27.0-staff-obsolete-pagination',
       description:
         'Getrennte Bot-Identitäten (csb_-Token, nur SHA-256-Hash gespeichert). Identität kommt ausschließlich aus dem Token. ' +
         'Lea (Rolle lea): operativer Service — Tickets, Entwürfe, Prüfanforderung, Mitarbeiteranfragen, Aktionsanforderung, automatische Auftragsannahme. ' +
@@ -32,6 +32,8 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
         'Deterministische SHA-256 über ALLE aktiven Wissenseinträge (je Eintrag knowledgeId + aktuelle Versionsnummer + Inhaltsprüfsumme, sortiert), ohne Mengenbegrenzung. Zusätzlich eine dauerhaft monoton steigende Revision (persistenter DB-Zähler), die nur bei tatsächlicher Inhaltsänderung steigt. Archivieren/Wiederherstellen/Zurücksetzen ändert die Signatur und entwertet damit alte Freigaben.\n\n' +
         '## Automatische Auftragssteuerung\n' +
         'Persistente Warteschlange mit Idempotenz (dedupKey → nur ein aktiver Auftrag), Wiederholungen mit Backoff, Bearbeitungs-Leases (Zeitüberschreitung → Rückrollen), Dead-Letter nach max. Versuchen und Endlosschleifen-Schutz. Bots nehmen Aufträge über /{rolle}/tasks/claim an und bestätigen mit ack/fail.\n\n' +
+        '## Vollständige Paginierung & Altersausschluss von Mitarbeiteranfragen (ab 1.27.0)\n' +
+        'Alle Listen-Endpunkte für Bots (/{rolle}/tasks, /{rolle}/tickets, /grokbot/staff-requests) liefern {items, total, limit, offset, nextOffset}. Die Seitengröße ist auf 500 begrenzt; total ist die AUTHORITATIVE Gesamtzahl. Für eine vollständige QC MUSS so lange mit offset=nextOffset nachgeladen werden, bis nextOffset=null ist — eine einzelne Antwort mit 500 Einträgen ist NICHT die Gesamtmenge. Mitarbeiteranfragen zu Tickets älter als 30 Tage bzw. altersausgeschlossenen Tickets werden automatisch als status=\"obsolete\" aus der aktiven Liste genommen (Verlauf bleibt erhalten; die 30-Tage-Regel ist ausnahmslos). Operative Anfragen zu aktiven Tickets bleiben unberührt.\n\n' +
         '## Folgefreigaben & Versand-Wiederaufnahme (ab 1.25.0)\n' +
         'Fällige Versandprüfungen (execute_check) werden PRO FREIGABE erzeugt — eine bereits versendete Erstantwort blockiert damit NICHT mehr spätere Folgefreigaben desselben Tickets. Eine VORÜBERGEHENDE Sperre (wartezeit_nicht_abgelaufen, nachricht_unvollstaendig, thread_status_unklar, adressaenderung_noch_nicht_erfolgt) wird bei erneuter Ausführung mit demselben idempotencyKey NEU bewertet (statt das alte Blockergebnis zurückzugeben) — Lea muss KEINEN neuen Key bilden. Dauerhafte/fachliche Sperren sowie erfolgreiche/unklare/fehlgeschlagene Versände bleiben idempotent (kein erneuter Versand). Umfasst eine Freigabe neben der Bestätigungs-E-Mail auch eine Adressänderung, wird die Bestätigung erst NACH erfolgreicher Adressänderung versendet (Block adressaenderung_noch_nicht_erfolgt). Eine Freigabe muss mindestens eine konkrete freigegebene Aktion enthalten (leere approvedActions werden bei der Freigabe abgelehnt).\n\n' +
         '## Webhook-Aktivierung (Phase 1D)\n' +

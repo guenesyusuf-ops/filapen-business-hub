@@ -69,6 +69,8 @@ export class CsSchedulerService {
       : { fixedStatus: 0, cancelled: 0, invalidated: 0 };
     // Altersgrenze: zu alte Tickets (letzte Kundennachricht > 30 Tage) aus der aktiven Bearbeitung nehmen.
     const aged = await this.excludeAgedTickets(orgId).catch(() => ({ excluded: 0, cancelledTasks: 0, invalidatedApprovals: 0 }));
+    // Überholte Mitarbeiteranfragen (Ticket >30 Tage/ausgeschlossen) aus der aktiven Aufgabenliste nehmen.
+    const staffObsolete = await this.obsoleteStaleStaffRequests(orgId).catch(() => ({ obsoleted: 0 }));
     const dueExecutions = await this.enqueueDueExecutions(orgId);
     // Posteingang abrufen — intern streng gated (nur Produktiv + freigeschaltet).
     const inbox = await this.outlook.ingestInbox(orgId).catch(() => ({ ingested: 0, reason: 'error' }));
@@ -92,7 +94,7 @@ export class CsSchedulerService {
     const pumpLea = await this.orchestrator.pumpRole(orgId, 'lea').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const pumpGrok = await this.orchestrator.pumpRole(orgId, 'grokbot').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, aged, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, outboundBackfill, pumpLea, pumpGrok, backlog, dailyReport };
+    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, outboundBackfill, pumpLea, pumpGrok, backlog, dailyReport };
   }
 
   /**
@@ -164,6 +166,29 @@ export class CsSchedulerService {
     await this.prisma.csTicket.updateMany({ where: { id: { in: ids } }, data: { status: 'age_excluded' } });
     await this.audit.log(orgId, { actorType: 'system', action: 'ticket.age_excluded', entityType: 'ticket', summary: `${ids.length} Ticket(s) wegen Altersgrenze (>${CS_MAX_TICKET_AGE_DAYS} Tage) ausgeschlossen; ${canc.count} Auftrag/Aufträge storniert, ${inv.count} Freigabe(n) entwertet` });
     return { excluded: ids.length, cancelledTasks: canc.count, invalidatedApprovals: inv.count };
+  }
+
+  /**
+   * ALTERSGRENZE für Mitarbeiteranfragen (Block 9): offene Anfragen zu Tickets, deren letzte echte
+   * Kundennachricht älter als 30 Tage ist ODER die altersausgeschlossen sind, werden als 'obsolete'
+   * aus der aktiven Aufgabenliste genommen (die 30-Tage-Regel ist ausnahmslos — ein solches Anliegen
+   * wird ohnehin nicht mehr beantwortet). KEIN Löschen: Verlauf/Nachweise/Antworten bleiben erhalten.
+   * Operative Anfragen zu AKTIVEN (≤30 Tage) Tickets bleiben unberührt (keine versehentliche Entfernung).
+   * Schreibt der Kunde erneut, rückt lastCustomerMessageAt vor → das Ticket wird regulär reaktiviert.
+   */
+  async obsoleteStaleStaffRequests(orgId: string) {
+    const cutoff = ticketAgeCutoff();
+    const rows = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT sr.id FROM cs_staff_requests sr JOIN cs_tickets t ON t.id = sr.ticket_id
+      WHERE sr.org_id = ${orgId}::uuid AND sr.status = 'open'
+        AND (t.status = 'age_excluded' OR t.last_customer_message_at < ${cutoff})
+      LIMIT 500`;
+    if (!rows.length) return { obsoleted: 0 };
+    const ids = rows.map((r) => r.id);
+    await this.prisma.csStaffRequest.updateMany({ where: { orgId, id: { in: ids } }, data: { status: 'obsolete' } });
+    await this.prisma.csFollowup.updateMany({ where: { orgId, staffRequestId: { in: ids }, status: 'pending' }, data: { status: 'cancelled' } }).catch(() => undefined);
+    await this.audit.log(orgId, { actorType: 'system', action: 'staff_request.obsoleted_age', entityType: 'staff_request', summary: `${ids.length} überholte Mitarbeiteranfrage(n) (Ticket älter als ${CS_MAX_TICKET_AGE_DAYS} Tage/ausgeschlossen) aus der aktiven Liste genommen (Verlauf bleibt erhalten)` });
+    return { obsoleted: ids.length };
   }
 
   /**
