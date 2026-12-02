@@ -222,6 +222,23 @@ export class CsOutlookService {
   }
 
   /**
+   * Pre-Send-Schutz: prüft am ECHTEN Postfach, ob der Thread bereits (ggf. durch einen
+   * Mitarbeiter in Outlook ODER über den Hub) beantwortet wurde. „answered" = die letzte
+   * Nachricht im Thread stammt vom Postfach selbst und es gibt danach KEINE offene
+   * Kundennachricht. „open" = es liegt (weiterhin) eine unbeantwortete Kundennachricht vor.
+   * „unknown" = Graph-Prüfung nicht möglich (im Zweifel NICHT senden → vorübergehende Sperre).
+   */
+  async threadAnsweredSince(mailbox: string, conversationId: string): Promise<'answered' | 'open' | 'unknown'> {
+    if (!this.appConfigured()) return 'unknown';
+    try {
+      const a = await this.analyzeConversation(mailbox, conversationId);
+      return a.answered ? 'answered' : 'open';
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  /**
    * RÜCKSTAND abarbeiten: ALLE noch unbeantworteten Kunden-E-Mails aus BEIDEN Postfächern,
    * nicht nur ab Aktivierung. Älteste zuerst (FIFO über receivedDateTime). Pro Konversation wird
    * geprüft, ob bereits (ggf. durch einen Mitarbeiter) geantwortet wurde; bereits beantwortete

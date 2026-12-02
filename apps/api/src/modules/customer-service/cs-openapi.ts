@@ -9,7 +9,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
     openapi: '3.1.0',
     info: {
       title: 'Filapen KI-Kundenservice — Bot API (Lea + Grokbot)',
-      version: '1.15.0-wait-first-unanswered',
+      version: '1.16.0-staff-presend-guard',
       description:
         'Getrennte Bot-Identitäten (csb_-Token, nur SHA-256-Hash gespeichert). Identität kommt ausschließlich aus dem Token. ' +
         'Lea (Rolle lea): operativer Service — Tickets, Entwürfe, Prüfanforderung, Mitarbeiteranfragen, Aktionsanforderung, automatische Auftragsannahme. ' +
@@ -24,7 +24,9 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
         'Dieselbe Prüfsumme wird bei Freigabe und unmittelbar vor Ausführung berechnet und verglichen; jede Abweichung blockiert (pruefsumme_abweichung).\n\n' +
         '## Freigabebindungen\n' +
         'Eine Freigabe ist gebunden an: Entwurf (draftId) + Entwurfsversion + draftGroupId, customerMessageId, Prüfsumme, vollständige KC-Release-Signatur zum Freigabezeitpunkt und die ausdrücklich freigegebenen Aktionstypen. ' +
-        'Ungültig werden Freigaben automatisch bei: neuer Entwurfsversion (draft_changed), neuer Kundennachricht (new_customer_message), neuer Mitarbeiterinformation (new_staff_info), Korrektur der Eingangszeit (received_at_corrected), neuer Entscheidung (superseded_by_new_decision). Jede Freigabe ist einmalig verwendbar (atomar verbraucht).\n\n' +
+        'Ungültig werden Freigaben automatisch bei: neuer Entwurfsversion (draft_changed), neuer Kundennachricht (new_customer_message), neuer Mitarbeiterinformation (new_staff_info), Korrektur der Eingangszeit (received_at_corrected), neuer Entscheidung (superseded_by_new_decision), bereits durch Mitarbeiter beantwortet (answered_by_staff). Jede Freigabe ist einmalig verwendbar (atomar verbraucht).\n\n' +
+        '## Pre-Send-Schutz (Mitarbeiter-Antwort)\n' +
+        'UNMITTELBAR vor jedem realen E-Mail-Versand wird der Thread erneut am echten Postfach geprüft. Hat ein Mitarbeiter das Anliegen bereits beantwortet (in Outlook ODER über den Hub — jede vom Postfach gesendete Antwort ohne nachfolgende offene Kundennachricht), wird NICHT gesendet (Block anliegen_durch_mitarbeiter_beantwortet): die Freigabe wird entwertet (answered_by_staff) und das Ticket als erledigt (resolved) markiert, sodass KEINE weiteren Bearbeitungsaufträge entstehen. Eine weiterhin offene bzw. neue Kundenfrage wird regulär bearbeitet. Ist der Thread-Status nicht prüfbar (Graph-Fehler), wird vorsorglich NICHT gesendet (vorübergehende Sperre thread_status_unklar, erneute Prüfung in der nächsten Runde). KEINE zusätzliche Freigabestufe.\n\n' +
         '## Vollständige KC-Release-Signatur (monoton)\n' +
         'Deterministische SHA-256 über ALLE aktiven Wissenseinträge (je Eintrag knowledgeId + aktuelle Versionsnummer + Inhaltsprüfsumme, sortiert), ohne Mengenbegrenzung. Zusätzlich eine dauerhaft monoton steigende Revision (persistenter DB-Zähler), die nur bei tatsächlicher Inhaltsänderung steigt. Archivieren/Wiederherstellen/Zurücksetzen ändert die Signatur und entwertet damit alte Freigaben.\n\n' +
         '## Automatische Auftragssteuerung\n' +

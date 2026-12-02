@@ -74,6 +74,20 @@ export class CsApprovalService {
   }
 
   /**
+   * Anliegen wurde durch einen Mitarbeiter (Outlook/Hub) beantwortet → als erledigt behandeln:
+   *  - offene Freigabe(n) entwerten (kein erneuter execute_check im Scheduler),
+   *  - Ticket auf „resolved" setzen (verhindert neue draft_request/Aufträge über handledUntil),
+   *  - offene Aufträge dieses Tickets stornieren.
+   * KEINE Kundenaktion, KEINE zusätzliche Freigabestufe.
+   */
+  private async markAnsweredByStaff(bot: CsBotContext, ticketId: string, approvalId: string) {
+    await this.prisma.csApproval.updateMany({ where: { orgId: bot.orgId, ticketId, valid: true, usedAt: null }, data: { valid: false, invalidatedReason: 'answered_by_staff' } }).catch(() => undefined);
+    await this.prisma.csTicket.update({ where: { id: ticketId }, data: { status: 'resolved', resolvedAt: new Date(), resolvedReason: 'answered_by_staff', assignee: null } }).catch(() => undefined);
+    await this.prisma.csBotTask.updateMany({ where: { orgId: bot.orgId, ticketId, status: { in: ['queued', 'claimed', 'processing'] } }, data: { status: 'cancelled', lastError: 'answered_by_staff' } }).catch(() => undefined);
+    await this.audit.log(bot.orgId, { actorType: 'system', action: 'ticket.answered_by_staff', entityType: 'ticket', entityId: ticketId, ticketId, summary: 'Durch Mitarbeiter beantwortet (Outlook/Hub) — kein automatischer Versand, Ticket erledigt' });
+  }
+
+  /**
    * Grokbot reicht eine Prüfentscheidung ein. Identität kommt aus dem Token.
    * SELBSTFREIGABE-SPERRE: der prüfende Bot darf nicht der Ersteller des Entwurfs
    * sein und muss Rolle "grokbot" haben. Prüfsumme wird serverseitig berechnet.
@@ -493,6 +507,24 @@ export class CsApprovalService {
         if (!ticket!.mailbox || !acct) return block('produktiv_postfach_unbekannt', checks);
         const graphMessageId = await this.resolveReplyMessageId(bot.orgId, input.ticketId);
         if (!graphMessageId) return block('produktiv_kein_thread_bezug', checks);
+        // PRE-SEND-SCHUTZ: unmittelbar vor dem Versand erneut am echten Postfach prüfen, ob das
+        // Anliegen bereits (durch einen Mitarbeiter in Outlook ODER über den Hub) beantwortet wurde.
+        // Wenn ja → NICHT senden und Ticket als erledigt behandeln (keine weiteren Aufträge). Eine
+        // weiterhin offene (neue) Kundenfrage ⇒ 'open' ⇒ regulärer Versand.
+        if (ticket!.externalThreadId) {
+          const threadState = await this.outlook.threadAnsweredSince(ticket!.mailbox, ticket!.externalThreadId);
+          if (threadState === 'answered') {
+            checks.notAnsweredByStaff = false;
+            await this.markAnsweredByStaff(bot, input.ticketId, approval!.id);
+            return block('anliegen_durch_mitarbeiter_beantwortet', checks);
+          }
+          if (threadState === 'unknown') {
+            // Im Zweifel NICHT senden; vorübergehende Sperre → erneute Prüfung in der nächsten Runde.
+            checks.threadStatusKnown = false;
+            return block('thread_status_unklar', checks);
+          }
+          checks.notAnsweredByStaff = true;
+        }
         realPlan = { kind: 'email', mailbox: ticket!.mailbox, graphMessageId };
       } else if (integrationKey === 'shopify') {
         if (!(settings as any)?.shopifyWriteEnabled) return block('produktiv_shopify_schreibzugriff_nicht_aktiviert', checks);

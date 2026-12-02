@@ -180,6 +180,7 @@ export class CsSchedulerService {
       case 'not_aus_aktiv': return !s?.killSwitch; // Not-Aus aufgehoben
       case 'einrichtungsmodus_kein_versand': return s?.mode !== 'setup'; // Einrichtungsmodus verlassen
       case 'wartezeit_nicht_abgelaufen': return true; // Kandidat ist ohnehin bereits fällig
+      case 'thread_status_unklar': return true; // vorübergehender Graph-Fehler → erneut prüfen
       case 'bedingung_nicht_erfuellt': return false; // nur via confirmCondition
       default: return false; // dauerhaft/unbekannt → keine automatische Wiederholung
     }
