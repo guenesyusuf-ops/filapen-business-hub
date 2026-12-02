@@ -248,17 +248,34 @@ export class CsOutlookService {
    */
   private async analyzeConversation(mailbox: string, conversationId: string): Promise<{ answered: boolean; outboundCount: number; unanswered: Array<{ id: string; fromName?: string; fromAddr?: string; subject?: string; body?: string; receivedAt: string }> }> {
     const filter = encodeURIComponent(`conversationId eq '${conversationId}'`);
-    // VOLLSTÄNDIGER Body (body.content als Text) statt der 255-Zeichen-bodyPreview.
-    const d = await this.graph('GET', `/users/${encodeURIComponent(mailbox)}/messages?$filter=${filter}&$top=50&$select=id,from,subject,body,bodyPreview,receivedDateTime`, undefined, { Prefer: 'outlook.body-content-type="text"' });
+    // VOLLSTÄNDIGER Body (body.content als Text) statt der 255-Zeichen-bodyPreview. Empfänger
+    // (toRecipients/ccRecipients) werden mitgeladen, um ECHTE Kundenantworten von INTERNEN E-Mails
+    // zu unterscheiden (siehe unten).
+    const d = await this.graph('GET', `/users/${encodeURIComponent(mailbox)}/messages?$filter=${filter}&$top=50&$select=id,from,toRecipients,ccRecipients,subject,body,bodyPreview,receivedDateTime`, undefined, { Prefer: 'outlook.body-content-type="text"' });
     const msgs: any[] = (d?.value ?? []).slice().sort((a, b) => new Date(a.receivedDateTime).getTime() - new Date(b.receivedDateTime).getTime());
     const mb = mailbox.toLowerCase();
+    // Firmendomain aus dem Postfach ableiten (z. B. filapen.de). Eine vom Postfach gesendete Nachricht
+    // zählt NUR dann als echte KUNDENANTWORT, wenn sie mindestens einen EXTERNEN Empfänger hat
+    // (Domain ≠ Firmendomain). KRITISCH (Block 8, FT-0157/0156): interne E-Mails, Mitarbeiter-
+    // Weiterleitungen, Notizen und Arbeitsanweisungen (Empfänger nur @firmendomain, z. B. kris@/yusuf@)
+    // sind KEINE Kundenantwort und dürfen weder den Doppelantwortenschutz auslösen noch ein Ticket als
+    // „durch Mitarbeiter beantwortet" schließen.
+    const companyDomain = mb.includes('@') ? mb.slice(mb.indexOf('@') + 1) : '';
+    const isExternalRecipient = (m: any): boolean => {
+      const rcpts = [...(m.toRecipients ?? []), ...(m.ccRecipients ?? [])]
+        .map((r: any) => String(r?.emailAddress?.address ?? '').toLowerCase())
+        .filter(Boolean);
+      return rcpts.some((a) => { const d2 = a.slice(a.indexOf('@') + 1); return !!d2 && d2 !== companyDomain; });
+    };
+    const isCustomerAnswer = (m: any): boolean => (m.from?.emailAddress?.address ?? '').toLowerCase() === mb && isExternalRecipient(m);
     let lastSentIdx = -1;
     let outboundCount = 0;
-    msgs.forEach((m, i) => { if ((m.from?.emailAddress?.address ?? '').toLowerCase() === mb) { lastSentIdx = i; outboundCount++; } });
+    msgs.forEach((m, i) => { if (isCustomerAnswer(m)) { lastSentIdx = i; outboundCount++; } });
+    // Offene Kundennachrichten = eingehende Nachrichten (NICHT vom Postfach) nach der letzten echten Kundenantwort.
     const after = msgs.slice(lastSentIdx + 1).filter((m) => (m.from?.emailAddress?.address ?? '').toLowerCase() !== mb);
     return {
       answered: after.length === 0,
-      outboundCount, // Anzahl vom Postfach ausgehender Nachrichten im Thread (eigene + evtl. Mitarbeiter)
+      outboundCount, // Anzahl ECHTER Kundenantworten im Thread (vom Postfach an einen externen Empfänger)
       unanswered: after.map((m) => ({ id: m.id, fromName: m.from?.emailAddress?.name, fromAddr: m.from?.emailAddress?.address, subject: m.subject, body: (m.body?.content ?? m.bodyPreview), receivedAt: m.receivedDateTime })),
     };
   }
