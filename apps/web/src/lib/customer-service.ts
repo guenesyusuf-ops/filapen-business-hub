@@ -43,8 +43,18 @@ export const CS_STATUS_LABELS: Record<CsTicketStatus, string> = {
 export interface CsSettings {
   mode: CsMode; killSwitch: boolean; emailSendEnabled: boolean;
   waitMinutes: number; firstReminderHours: number; reminderIntervalHours?: number; reminderIntervalsEnabled: boolean;
-  autoOrchestration?: boolean; simulatedAutomation?: boolean; sandboxAutomation?: boolean; backlogEnabled?: boolean; shopifyWriteEnabled?: boolean;
+  autoOrchestration?: boolean; simulatedAutomation?: boolean; sandboxAutomation?: boolean; backlogEnabled?: boolean; shopifyWriteEnabled?: boolean; marketingPaused?: boolean;
   updatedByName: string | null; updatedAt: string;
+}
+
+export interface CsAttachment { id: string; name: string | null; contentType: string | null; size: number | null; isInline: boolean; contentId: string | null; status: string; available: boolean; createdAt: string; }
+
+/** Anhang authentifiziert laden und als Blob-URL bereitstellen (private Vorschau/Download, nie öffentlich). */
+export async function fetchAttachmentBlobUrl(attId: string, download = false): Promise<string> {
+  const res = await fetch(`${API_URL}/api/customer-service/attachments/${attId}/content${download ? '?download=1' : ''}`, { headers: getAuthHeaders() });
+  if (!res.ok) throw new Error('Anhang nicht verfügbar');
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
 }
 
 export interface CsSystemStatus {
@@ -97,7 +107,8 @@ export interface CsApproval { id: string; draftId: string; draftGroupId: string;
 export interface CsExecution { id: string; approvalId: string | null; idempotencyKey: string; actionType: string; status: string; simulated: boolean; detail: any; createdAt: string; completedAt: string | null; }
 export interface CsTicketDetail extends CsTicket { messages: CsMessage[]; drafts: CsDraft[]; approvals: CsApproval[]; staffRequests: CsStaffRequest[]; executions: CsExecution[]; }
 
-export interface CsStaffRequest { id: string; ticketId: string; assignee: string; reason: string | null; summary: string | null; customerHistory: string | null; question: string | null; urgency: string; status: string; answer: string | null; answeredBy: string | null; answeredAt: string | null; notifiedAt?: string | null; notifiedTo?: string | null; notifyError?: string | null; createdAt: string; updatedAt: string; }
+export interface CsStaffRequestBrief { customerWants?: string; history?: string; decision?: string; deadline?: string; order?: string; }
+export interface CsStaffRequest { id: string; ticketId: string; assignee: string; reason: string | null; summary: string | null; customerHistory: string | null; question: string | null; brief?: CsStaffRequestBrief | null; notifyByEmail?: boolean; urgency: string; status: string; answer: string | null; answeredBy: string | null; answeredAt: string | null; notifiedAt?: string | null; notifiedTo?: string | null; notifyError?: string | null; createdAt: string; updatedAt: string; }
 export interface CsFollowup { id: string; ticketId: string | null; staffRequestId: string | null; kind: string; dueAt: string; sentAt: string | null; status: string; createdAt: string; }
 export interface CsReport { id: string; reportDate: string; content: any; markdown: string | null; recipients: any; emailSent: boolean; createdAt: string; }
 export interface CsIntegration { id: string; key: string; status: string; permissions: any; lastSuccessAt: string | null; lastError: string | null; lastErrorAt: string | null; updatedAt: string; grantedPermissions?: string[]; writeActions?: string[]; testable?: boolean; detail?: any; }
@@ -114,7 +125,7 @@ export const csApi = {
   getSettings: () => call<CsSettings>('/settings'),
   setMode: (mode: CsMode) => call<CsSettings>('/settings/mode', { method: 'POST', body: JSON.stringify({ mode }) }),
   setKillSwitch: (on: boolean) => call<CsSettings>('/settings/kill-switch', { method: 'POST', body: JSON.stringify({ on }) }),
-  updateConfig: (body: Partial<Pick<CsSettings, 'waitMinutes' | 'firstReminderHours' | 'reminderIntervalHours' | 'reminderIntervalsEnabled' | 'emailSendEnabled' | 'autoOrchestration' | 'simulatedAutomation' | 'sandboxAutomation' | 'backlogEnabled' | 'shopifyWriteEnabled'>>) =>
+  updateConfig: (body: Partial<Pick<CsSettings, 'waitMinutes' | 'firstReminderHours' | 'reminderIntervalHours' | 'reminderIntervalsEnabled' | 'emailSendEnabled' | 'autoOrchestration' | 'simulatedAutomation' | 'sandboxAutomation' | 'backlogEnabled' | 'shopifyWriteEnabled' | 'marketingPaused'>>) =>
     call<CsSettings>('/settings/config', { method: 'POST', body: JSON.stringify(body) }),
   systemStatus: () => call<CsSystemStatus>('/system-status'),
   orchestrationTasks: (filter: { status?: string; targetRole?: string; ticketId?: string } = {}) => call<CsBotTask[]>(`/orchestration/tasks${qs(filter)}`),
@@ -132,6 +143,10 @@ export const csApi = {
   getTicket: (id: string) => call<CsTicketDetail>(`/tickets/${id}`),
   listStaffRequests: (filter: { assignee?: string; status?: string } = {}) => call<CsStaffRequest[]>(`/staff-requests${qs(filter)}`),
   answerStaffRequest: (id: string, answer: string) => call(`/staff-requests/${id}/answer`, { method: 'POST', body: JSON.stringify({ answer }) }),
+  reassignStaffRequest: (id: string, assignee: string) => call(`/staff-requests/${id}/reassign`, { method: 'POST', body: JSON.stringify({ assignee }) }),
+  assignTicket: (id: string, assignee: string) => call(`/tickets/${id}/assign`, { method: 'POST', body: JSON.stringify({ assignee }) }),
+  listTicketAttachments: (ticketId: string) => call<CsAttachment[]>(`/tickets/${ticketId}/attachments`),
+  attachmentContentUrl: (attId: string, download = false) => `${API_URL}/api/customer-service/attachments/${attId}/content${download ? '?download=1' : ''}`,
   listFollowups: (status?: string) => call<CsFollowup[]>(`/followups${qs({ status })}`),
   listReports: () => call<CsReport[]>('/reports'),
   listAudit: (filter: { ticketId?: string; action?: string; actorType?: string; actorName?: string } = {}) => call<CsAuditEntry[]>(`/audit${qs(filter)}`),

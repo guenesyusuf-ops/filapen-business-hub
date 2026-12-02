@@ -41,13 +41,28 @@ export default function CsTicketsPage() {
       setLoading(false);
     }
   }, [status, query, sort]);
+  // Prio 6: Ausgangszustand aus der URL übernehmen (Filter/Suche/Sortierung bleiben beim Zurück erhalten).
+  const [restored, setRestored] = useState(false);
   useEffect(() => {
     if (typeof window !== 'undefined') {
-      const s = new URLSearchParams(window.location.search).get('status');
-      if (s) setStatus(s);
+      const sp = new URLSearchParams(window.location.search);
+      const s = sp.get('status'); if (s) setStatus(s);
+      const qq = sp.get('q'); if (qq) { setQ(qq); setQuery(qq); }
+      const so = sp.get('sort'); if (so) setSort(so);
     }
+    setRestored(true);
   }, []);
   useEffect(() => { load(); }, [load]);
+  // Aktuellen Filterzustand in die URL schreiben (ohne Navigation) → Browser-Zurück landet exakt hier.
+  useEffect(() => {
+    if (!restored || typeof window === 'undefined') return;
+    const sp = new URLSearchParams();
+    if (status) sp.set('status', status);
+    if (query) sp.set('q', query);
+    if (sort && sort !== 'updated') sp.set('sort', sort);
+    const qsStr = sp.toString();
+    window.history.replaceState(null, '', `${window.location.pathname}${qsStr ? `?${qsStr}` : ''}`);
+  }, [status, query, sort, restored]);
 
   const columns: Column<CsTicket>[] = [
     { key: 'no', header: 'Ticket', width: '110px', render: (t) => <span className="font-mono text-[12px] text-[var(--text-secondary)]">{t.ticketNo}</span> },

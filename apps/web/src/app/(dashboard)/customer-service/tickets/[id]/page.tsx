@@ -2,11 +2,54 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { ArrowLeft, FlaskConical, User, Bot, ShieldCheck, Zap, FileText } from 'lucide-react';
+import { ArrowLeft, FlaskConical, User, Bot, ShieldCheck, Zap, FileText, Paperclip, Download, Forward } from 'lucide-react';
 import { PageHeader, Card, CardBody, CardHeader, StatusPill, buttonClass, Textarea, Button } from '@/components/ds';
-import { csApi, CsTicketDetail, CS_STATUS_LABELS, CsTicketStatus } from '@/lib/customer-service';
+import { csApi, CsTicketDetail, CS_STATUS_LABELS, CsTicketStatus, CsAttachment, fetchAttachmentBlobUrl } from '@/lib/customer-service';
 import { renderCustomerEmailHtml } from '@/lib/email-format';
 import { useAuthStore } from '@/stores/auth';
+
+const EXEC_STATUS_LABEL: Record<string, string> = { succeeded: 'ausgeführt', blocked: 'blockiert', failed: 'fehlgeschlagen', pending: 'läuft', sending: 'wird gesendet', unknown: 'unklar' };
+const ASSIGNEES: Array<{ key: string; label: string }> = [{ key: 'kris', label: 'Kris' }, { key: 'yusuf', label: 'Geschäftsführung' }, { key: 'lager', label: 'Lager' }];
+const fmtBytes = (n: number | null) => (n == null ? '' : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+
+/** Anhang: Bildvorschau / Video / Download — authentifiziert als Blob geladen (nie öffentlich). */
+function AttachmentItem({ att }: { att: CsAttachment }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [err, setErr] = useState(false);
+  const isImage = (att.contentType ?? '').startsWith('image/');
+  const isVideo = (att.contentType ?? '').startsWith('video/');
+  useEffect(() => {
+    let revoked: string | null = null;
+    if (att.available && (isImage || isVideo)) {
+      fetchAttachmentBlobUrl(att.id).then((u) => { revoked = u; setUrl(u); }).catch(() => setErr(true));
+    }
+    return () => { if (revoked) URL.revokeObjectURL(revoked); };
+  }, [att.id, att.available, isImage, isVideo]);
+  const download = async () => {
+    try {
+      const u = await fetchAttachmentBlobUrl(att.id, true);
+      const a = document.createElement('a'); a.href = u; a.download = att.name ?? 'anhang'; a.click();
+      setTimeout(() => URL.revokeObjectURL(u), 10000);
+    } catch { setErr(true); }
+  };
+  return (
+    <div className="rounded-lg border border-[var(--border-color)] p-2 flex flex-col gap-1 w-[180px]">
+      <div className="h-[120px] flex items-center justify-center bg-[var(--bg-secondary)]/40 rounded overflow-hidden">
+        {!att.available ? <span className="text-[11px] text-[rgb(var(--color-warning))] px-2 text-center">An der Quelle nicht verfügbar</span>
+          : isImage && url ? <img src={url} alt={att.name ?? ''} className="max-h-[120px] max-w-full object-contain" />
+          : isVideo && url ? <video src={url} controls className="max-h-[120px] max-w-full" />
+          : err ? <span className="text-[11px] text-[rgb(var(--color-error))]">Fehler</span>
+          : (isImage || isVideo) ? <span className="text-[11px] text-[var(--text-tertiary)]">lädt …</span>
+          : <Paperclip size={28} className="text-[var(--text-tertiary)]" />}
+      </div>
+      <div className="text-[11px] text-[var(--text-primary)] truncate" title={att.name ?? ''}>{att.name ?? 'Anhang'}</div>
+      <div className="flex items-center justify-between">
+        <span className="text-[10px] text-[var(--text-tertiary)]">{fmtBytes(att.size)}{att.isInline ? ' · inline' : ''}</span>
+        {att.available && <button onClick={download} className="text-[11px] text-primary-500 inline-flex items-center gap-1"><Download size={11} />Download</button>}
+      </div>
+    </div>
+  );
+}
 
 const TONE: Record<CsTicketStatus, 'ok' | 'warn' | 'crit' | 'neutral' | 'info'> = {
   new: 'info', in_progress: 'info', waiting_for_review: 'warn', revision_required: 'warn', approved: 'ok',
@@ -34,11 +77,27 @@ export default function CsTicketDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
+  const [atts, setAtts] = useState<CsAttachment[]>([]);
 
   const load = useCallback(async () => {
-    try { setT(await csApi.getTicket(id)); } catch (e: any) { setError(e.message ?? 'Fehler'); } finally { setLoading(false); }
+    try {
+      setT(await csApi.getTicket(id));
+      csApi.listTicketAttachments(id).then(setAtts).catch(() => setAtts([]));
+    } catch (e: any) { setError(e.message ?? 'Fehler'); } finally { setLoading(false); }
   }, [id]);
   useEffect(() => { load(); }, [load]);
+
+  const reassignTicket = async (assignee: string) => {
+    setBusy('assign');
+    try { await csApi.assignTicket(id, assignee); await load(); }
+    catch (e: any) { setError(e.message ?? 'Weiterleitung fehlgeschlagen'); } finally { setBusy(null); }
+  };
+  const reassignStaff = async (srId: string, assignee: string) => {
+    setBusy(srId);
+    try { await csApi.reassignStaffRequest(srId, assignee); await load(); }
+    catch (e: any) { setError(e.message ?? 'Weiterleitung fehlgeschlagen'); } finally { setBusy(null); }
+  };
+  const goBack = () => { if (typeof window !== 'undefined' && window.history.length > 1) router.back(); else router.push('/customer-service/tickets'); };
 
   const answerStaff = async (srId: string) => {
     const txt = (answers[srId] ?? '').trim();
@@ -56,7 +115,7 @@ export default function CsTicketDetailPage() {
       <PageHeader
         eyebrow={`Ticket ${t.ticketNo}`}
         title={t.subject || '(ohne Betreff)'}
-        actions={<button onClick={() => router.push('/customer-service/tickets')} className={buttonClass('ghost', 'md')}><ArrowLeft size={16} /> Zurück</button>}
+        actions={<button onClick={goBack} className={buttonClass('ghost', 'md')}><ArrowLeft size={16} /> Zurück</button>}
       />
 
       <div className="flex flex-wrap items-center gap-2">
@@ -65,6 +124,16 @@ export default function CsTicketDetailPage() {
         {t.priority && <span className="text-[12px] text-[var(--text-tertiary)]">Priorität: {t.priority}</span>}
         {t.assignee && <span className="text-[12px] text-[var(--text-tertiary)]">· zuständig: {t.assignee}</span>}
       </div>
+
+      {/* Weiterleiten / Zuständigkeit (Prio 5) — nur Owner/Admin; keine E-Mail, keine Kundenantwort. */}
+      {isAdmin && (
+        <div className="flex flex-wrap items-center gap-2 text-[12px]">
+          <span className="text-[var(--text-tertiary)] inline-flex items-center gap-1"><Forward size={13} />Weiterleiten an:</span>
+          {ASSIGNEES.map((as) => (
+            <button key={as.key} disabled={busy === 'assign' || t.assignee === as.key} onClick={() => reassignTicket(as.key)} className={buttonClass('ghost', 'sm')}>{as.label}</button>
+          ))}
+        </div>
+      )}
 
       {/* Abschluss & Zusammenhang (Nachvollziehbarkeit) */}
       {((t as any).resolvedReason || (t as any).resolvedByTicketNo || t.status === 'resolved' || t.status === 'age_excluded' || ((t as any).related?.length > 0)) && (
@@ -141,6 +210,18 @@ export default function CsTicketDetailPage() {
         </CardBody>
       </Card>
 
+      {/* Kundenanhänge (Bilder/Videos/PDFs) */}
+      {atts.length > 0 && (
+        <Card>
+          <CardHeader title="Anhänge des Kunden" meta={`${atts.length}`} />
+          <CardBody>
+            <div className="flex flex-wrap gap-3">
+              {atts.map((att) => <AttachmentItem key={att.id} att={att} />)}
+            </div>
+          </CardBody>
+        </Card>
+      )}
+
       {/* Entwürfe + Versionen */}
       <Card>
         <CardHeader title="Antwortentwürfe & Versionen" meta={`${t.drafts.length} Versionen`} />
@@ -209,8 +290,9 @@ export default function CsTicketDetailPage() {
                   <div className="flex flex-col">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-medium text-[var(--text-primary)]">{x.actionType}</span>
-                      <StatusPill tone={x.status === 'succeeded' ? 'ok' : x.status === 'blocked' ? 'crit' : x.status === 'failed' ? 'crit' : 'warn'}>{x.status}</StatusPill>
-                      {x.simulated && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-secondary)] text-[var(--text-tertiary)]">simuliert</span>}
+                      <StatusPill tone={x.status === 'succeeded' ? 'ok' : x.status === 'blocked' ? 'crit' : x.status === 'failed' ? 'crit' : 'warn'}>{EXEC_STATUS_LABEL[x.status] ?? x.status}</StatusPill>
+                      {/* „simuliert" NUR bei tatsächlich simuliertem Erfolg — blockierte Produktivaktionen sind NICHT simuliert. */}
+                      {x.simulated && x.status === 'succeeded' && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-secondary)] text-[var(--text-tertiary)]">simuliert</span>}
                       <span className="text-[12px] text-[var(--text-tertiary)]">{dt(x.createdAt)}</span>
                     </div>
                     {x.status === 'blocked' && x.detail?.reason && <div className="text-[12px] text-[rgb(var(--color-error))]">Grund: {x.detail.reason}</div>}
@@ -230,11 +312,27 @@ export default function CsTicketDetailPage() {
             <div className="flex flex-col divide-y divide-[var(--border-color)]">
               {t.staffRequests.map((sr) => (
                 <div key={sr.id} className="py-2 text-[13px]">
-                  <div className="flex items-center gap-2"><StatusPill tone={sr.status === 'answered' ? 'ok' : 'warn'}>{sr.status}</StatusPill><span className="text-[var(--text-secondary)]">→ {sr.assignee} · {sr.reason ?? ''} · {dt(sr.createdAt)}</span></div>
+                  <div className="flex items-center gap-2 flex-wrap"><StatusPill tone={sr.status === 'answered' ? 'ok' : sr.status === 'obsolete' ? 'neutral' : 'warn'}>{sr.status === 'obsolete' ? 'überholt' : sr.status}</StatusPill><span className="text-[var(--text-secondary)]">→ {sr.assignee} · {sr.reason ?? ''} · {dt(sr.createdAt)}</span>{sr.notifyByEmail && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-secondary)] text-[var(--text-tertiary)]">E-Mail gesendet</span>}</div>
+                  {/* Kurze, verständliche Zusammenfassung (Prio 4) */}
+                  {sr.brief && (sr.brief.customerWants || sr.brief.decision || sr.brief.deadline || sr.brief.order || sr.brief.history) && (
+                    <div className="mt-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-secondary)]/30 p-2 flex flex-col gap-0.5 text-[12px]">
+                      {sr.brief.customerWants && <div><span className="text-[var(--text-tertiary)]">Kunde möchte: </span><span className="text-[var(--text-primary)]">{sr.brief.customerWants}</span></div>}
+                      {sr.brief.history && <div><span className="text-[var(--text-tertiary)]">Bisher: </span><span className="text-[var(--text-primary)]">{sr.brief.history}</span></div>}
+                      {sr.brief.decision && <div><span className="text-[var(--text-tertiary)]">Zu entscheiden/erledigen: </span><span className="text-[var(--text-primary)]">{sr.brief.decision}</span></div>}
+                      {sr.brief.deadline && <div><span className="text-[var(--text-tertiary)]">Frist: </span><span className="text-[var(--text-primary)]">{sr.brief.deadline}</span></div>}
+                      {sr.brief.order && <div><span className="text-[var(--text-tertiary)]">Bestellung/Produkt: </span><span className="text-[var(--text-primary)]">{sr.brief.order}</span></div>}
+                    </div>
+                  )}
                   {sr.question && <div className="text-[var(--text-primary)] mt-1">{sr.question}</div>}
                   {sr.answer && <div className="text-[var(--text-secondary)] mt-1">Antwort: {sr.answer} ({sr.answeredBy})</div>}
-                  {sr.status !== 'answered' && isAdmin && (
+                  {sr.status === 'open' && isAdmin && (
                     <div className="flex flex-col gap-2 mt-2">
+                      <div className="flex items-center gap-2 flex-wrap text-[12px]">
+                        <span className="text-[var(--text-tertiary)] inline-flex items-center gap-1"><Forward size={12} />Weiterleiten:</span>
+                        {ASSIGNEES.filter((as) => as.key !== sr.assignee).map((as) => (
+                          <button key={as.key} disabled={busy === sr.id} onClick={() => reassignStaff(sr.id, as.key)} className={buttonClass('ghost', 'sm')}>{as.label}</button>
+                        ))}
+                      </div>
                       <Textarea rows={2} value={answers[sr.id] ?? ''} onChange={(e) => setAnswers((a) => ({ ...a, [sr.id]: e.target.value }))} placeholder={`Als Super-Admin beantworten (zugewiesen: ${sr.assignee}) …`} />
                       <Button variant="primary" size="sm" loading={busy === sr.id} onClick={() => answerStaff(sr.id)} className="w-fit">Antwort senden</Button>
                     </div>
