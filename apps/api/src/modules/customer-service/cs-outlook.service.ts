@@ -314,4 +314,26 @@ export class CsOutlookService {
       return { sent: false, unclear: !definitiveFailure, error: msg.slice(0, 180) };
     }
   }
+
+  /** Interne Benachrichtigung (NEUE E-Mail, kein Thread-Reply) an einen Mitarbeiter — z. B. Eskalation an Kris. */
+  async sendInternalMail(orgId: string, fromMailbox: string, toEmail: string, subject: string, bodyHtml: string): Promise<{ sent: boolean; error?: string; unclear?: boolean }> {
+    if (!this.appConfigured()) return { sent: false, unclear: false, error: 'graph_not_configured' };
+    const acct = await this.getAccountByMailbox(orgId, fromMailbox);
+    const from = acct?.mailbox ?? fromMailbox;
+    try {
+      const html = renderCustomerEmailHtml(bodyHtml);
+      await this.graph('POST', `/users/${encodeURIComponent(from)}/sendMail`, {
+        message: { subject, body: { contentType: 'HTML', content: html }, toRecipients: [{ emailAddress: { address: toEmail } }] },
+        saveToSentItems: true,
+      });
+      await this.audit.log(orgId, { actorType: 'system', action: 'email.staff_notified', entityType: 'email', summary: `Mitarbeiter-Benachrichtigung an ${toEmail} (${from})` });
+      return { sent: true };
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      const mStatus = msg.match(/graph_(\d{3})/);
+      const status = mStatus ? parseInt(mStatus[1], 10) : null;
+      const definitiveFailure = status !== null && status >= 400 && status < 500 && status !== 429;
+      return { sent: false, unclear: !definitiveFailure, error: msg.slice(0, 180) };
+    }
+  }
 }

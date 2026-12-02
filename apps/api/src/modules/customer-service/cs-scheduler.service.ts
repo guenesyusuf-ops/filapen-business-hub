@@ -56,6 +56,8 @@ export class CsSchedulerService {
     const inbox = await this.outlook.ingestInbox(orgId).catch(() => ({ ingested: 0, reason: 'error' }));
     // Neue/offene Tickets an Lea übergeben (draft_request, FIFO, dedupliziert) — nur im Live-Betrieb.
     const activated = await this.orchestrator.activateNewTickets(orgId).catch(() => ({ activated: 0, reason: 'error' }));
+    // Eskalations-Benachrichtigungen an Mitarbeiter real zustellen (Produktiv + Not-Aus aus).
+    const staffNotified = await this.processEscalationNotifications(orgId).catch(() => ({ sent: 0, reason: 'error' }));
     // Rückstand in kontrollierten Chargen abarbeiten — NUR wenn ausdrücklich freigeschaltet
     // (backlogEnabled; zusätzlich greift die Gatelogik in ingestBacklog: Produktiv + Not-Aus aus).
     const s = await this.prisma.csSettings.findUnique({ where: { orgId }, select: { backlogEnabled: true } });
@@ -63,7 +65,72 @@ export class CsSchedulerService {
       ? await this.outlook.ingestBacklog(orgId, { maxPerMailbox: 50 }).catch(() => ({ processed: 0, reason: 'error' }))
       : { processed: 0, reason: 'disabled' };
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, dueExecutions, inbox, activated, backlog, dailyReport };
+    return { reclaimed, dueExecutions, inbox, activated, staffNotified, backlog, dailyReport };
+  }
+
+  /** Von-Postfach für interne Mitarbeiter-Benachrichtigungen (Eskalationen). */
+  private readonly STAFF_NOTIFY_FROM = process.env.CS_STAFF_NOTIFY_FROM || 'info@filapen.de';
+  private staffEmail(assignee: string): string | null {
+    if (!['kris', 'yusuf', 'lager'].includes(assignee)) return null;
+    return `${assignee}@filapen.de`;
+  }
+
+  /**
+   * Zustellung der Mitarbeiter-Eskalationen: offene escalation_notify-Aufgaben werden real per
+   * E-Mail an den Zuständigen (Kris/Yusuf/Lager) aus info@ versendet, mit Nachweis am Staff-Request.
+   * Streng gated: NUR Produktivmodus und Not-Aus aus. Sonst bleiben die Aufgaben in der Queue.
+   */
+  async processEscalationNotifications(orgId: string) {
+    const s = await this.prisma.csSettings.findUnique({ where: { orgId }, select: { mode: true, killSwitch: true } });
+    if (s?.mode !== 'production') return { sent: 0, reason: 'not_production' };
+    if (s?.killSwitch) return { sent: 0, reason: 'not_aus_aktiv' };
+
+    const tasks = await this.prisma.csBotTask.findMany({
+      where: { orgId, type: 'escalation_notify', targetRole: 'staff', status: 'queued', availableAt: { lte: new Date() } },
+      orderBy: { createdAt: 'asc' }, take: 20,
+      select: { id: true, ticketId: true, payload: true, attempts: true },
+    });
+    let sent = 0;
+    for (const t of tasks) {
+      // Atomar beanspruchen (gegen parallele Ticks) — nur wer queued→processing dreht, verarbeitet.
+      const claim = await this.prisma.csBotTask.updateMany({ where: { id: t.id, status: 'queued' }, data: { status: 'processing' } });
+      if (claim.count !== 1) continue;
+      const p = (t.payload ?? {}) as any;
+      const assignee = String(p.assignee ?? 'kris');
+      const to = this.staffEmail(assignee);
+      const srId = p.staffRequestId as string | undefined;
+      const ticket = t.ticketId ? await this.prisma.csTicket.findFirst({ where: { id: t.ticketId, orgId }, select: { ticketNo: true, subject: true, customerEmail: true } }) : null;
+      if (!to) {
+        await this.prisma.csBotTask.update({ where: { id: t.id }, data: { status: 'failed', lastError: `unbekannter Empfänger: ${assignee}` } }).catch(() => undefined);
+        continue;
+      }
+      const subject = `[Kundenservice-Eskalation] ${ticket?.ticketNo ?? ''} — ${ticket?.subject ?? 'Kundenanliegen'}`.slice(0, 250);
+      const body = [
+        `Es wurde ein Kundenfall an dich eskaliert.`,
+        ``,
+        `Ticket: ${ticket?.ticketNo ?? t.ticketId}`,
+        `Betreff: ${ticket?.subject ?? '—'}`,
+        `Kunde: ${ticket?.customerEmail ?? '—'}`,
+        `Grund: ${p.reason ?? p.correctionNotes ? (p.reason ?? 'Qualitätsprüfung') : 'Eskalation'}`,
+        p.correctionNotes ? `\nHinweise aus der Qualitätsprüfung:\n${p.correctionNotes}` : ``,
+        ``,
+        `Bitte im Business Hub bearbeiten:`,
+        `https://business.filapen.de/customer-service/tickets/${t.ticketId}`,
+      ].join('\n');
+
+      const r = await this.outlook.sendInternalMail(orgId, this.STAFF_NOTIFY_FROM, to, subject, body);
+      if (r.sent) {
+        sent++;
+        await this.prisma.csBotTask.update({ where: { id: t.id }, data: { status: 'done' } }).catch(() => undefined);
+        if (srId) await this.prisma.csStaffRequest.update({ where: { id: srId }, data: { notifiedAt: new Date(), notifiedTo: to, notifyError: null } }).catch(() => undefined);
+      } else {
+        // Unklar (Timeout/5xx) → zurück in die Queue für den nächsten Tick; definitiver Fehler → failed.
+        const nextStatus = r.unclear ? 'queued' : 'failed';
+        await this.prisma.csBotTask.update({ where: { id: t.id }, data: { status: nextStatus, lastError: (r.error ?? 'send_failed').slice(0, 500) } }).catch(() => undefined);
+        if (srId) await this.prisma.csStaffRequest.update({ where: { id: srId }, data: { notifyError: (r.error ?? 'send_failed').slice(0, 500) } }).catch(() => undefined);
+      }
+    }
+    return { sent, processed: tasks.length };
   }
 
   /**

@@ -5897,6 +5897,8 @@ model CsTicket {
   firstMessageAt  DateTime? @map("first_message_at") @db.Timestamptz
   lastCustomerMessageAt DateTime? @map("last_customer_message_at") @db.Timestamptz
   resolvedAt      DateTime? @map("resolved_at") @db.Timestamptz
+  resolvedByTicketId String? @map("resolved_by_ticket_id") @db.Uuid
+  resolvedReason  String?   @map("resolved_reason") @db.VarChar(120)
   metadata        Json?     @db.JsonB
   createdByName   String?   @map("created_by_name") @db.VarChar(255)
   createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
@@ -5945,6 +5947,8 @@ model CsDraft {
   recipients        Json?    @db.JsonB
   attachments       Json?    @db.JsonB
   plannedActions    Json?    @map("planned_actions") @db.JsonB
+  coveredTicketIds  String[] @default([]) @map("covered_ticket_ids") @db.Uuid
+  researchNotes     Json?    @map("research_notes") @db.JsonB
   knowledgeRefs     Json?    @map("knowledge_refs") @db.JsonB
   kcRelease         Json?    @map("kc_release") @db.JsonB
   checksum          String   @db.VarChar(64)
@@ -6022,6 +6026,11 @@ model CsStaffRequest {
   answer          String?   @db.Text
   answeredBy      String?   @map("answered_by") @db.VarChar(255)
   answeredAt      DateTime? @map("answered_at") @db.Timestamptz
+  correctionNotes String?   @map("correction_notes") @db.Text
+  draftRef        Json?     @map("draft_ref") @db.JsonB
+  notifiedAt      DateTime? @map("notified_at") @db.Timestamptz
+  notifiedTo      String?   @map("notified_to") @db.VarChar(320)
+  notifyError     String?   @map("notify_error") @db.VarChar(500)
   createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
   updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz
 

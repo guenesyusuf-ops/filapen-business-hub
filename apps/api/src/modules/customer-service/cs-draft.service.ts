@@ -15,6 +15,11 @@ export interface DraftInput {
   plannedActions?: Array<{ type: string; params?: any }>;
   knowledgeRefs?: Array<{ knowledgeId: string; versionNum: number }>;
   kcRelease?: any;
+  /** Weitere Tickets (zusammengehörige Mehrfachanfragen), die DIESE eine Antwort mit abdeckt.
+   *  Nach erfolgreichem Versand werden sie automatisch abgeschlossen. Fachliche Zuordnung: Lea/Grokbot (KC-0182). */
+  coveredTicketIds?: string[];
+  /** Strukturierte Recherche-Doku (z. B. Shopify-Abgleich) — für Grokbots Nachvollziehbarkeit. */
+  researchNotes?: any;
 }
 
 /** Deterministische Serialisierung (Schlüssel rekursiv sortiert) für reproduzierbare Prüfsummen. */
@@ -73,6 +78,18 @@ export class CsDraftService {
     const versionNum = (max._max.versionNum ?? 0) + 1;
     const checksum = this.computeChecksum(input);
 
+    // Abgedeckte Tickets validieren: nur existierende Tickets DIESER Org; das eigene Ticket nie doppelt.
+    let coveredTicketIds: string[] = [];
+    if (Array.isArray(input.coveredTicketIds) && input.coveredTicketIds.length) {
+      const wanted = [...new Set(input.coveredTicketIds.map((x) => String(x)))].filter((x) => x && x !== input.ticketId);
+      if (wanted.length) {
+        const found = await this.prisma.csTicket.findMany({ where: { orgId: bot.orgId, id: { in: wanted } }, select: { id: true } });
+        coveredTicketIds = found.map((t) => t.id);
+        const missing = wanted.filter((w) => !coveredTicketIds.includes(w));
+        if (missing.length) throw new BadRequestException(`Unbekannte abgedeckte Ticket-ID(s): ${missing.join(', ')}`);
+      }
+    }
+
     const draft = await this.prisma.$transaction(async (tx) => {
       // frühere Versionen als überholt markieren
       await tx.csDraft.updateMany({ where: { orgId: bot.orgId, draftGroupId: groupId, status: 'submitted' }, data: { status: 'superseded' } });
@@ -88,6 +105,8 @@ export class CsDraftService {
           recipients: input.recipients ?? undefined,
           attachments: input.attachments ?? undefined,
           plannedActions: input.plannedActions ?? undefined,
+          coveredTicketIds,
+          researchNotes: input.researchNotes ?? undefined,
           knowledgeRefs: input.knowledgeRefs ?? undefined,
           kcRelease: input.kcRelease ?? undefined,
           checksum,
@@ -100,8 +119,8 @@ export class CsDraftService {
       return created;
     });
 
-    await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'draft.submitted', entityType: 'draft', entityId: draft.id, ticketId: input.ticketId, summary: `${ticket.ticketNo} · Entwurf v${versionNum}`, metadata: { draftGroupId: groupId, versionNum, checksum } });
-    return { id: draft.id, draftGroupId: groupId, versionNum, checksum, status: draft.status };
+    await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'draft.submitted', entityType: 'draft', entityId: draft.id, ticketId: input.ticketId, summary: `${ticket.ticketNo} · Entwurf v${versionNum}${coveredTicketIds.length ? ` · deckt ${coveredTicketIds.length} weitere(s) Ticket(s)` : ''}`, metadata: { draftGroupId: groupId, versionNum, checksum, coveredTicketIds } });
+    return { id: draft.id, draftGroupId: groupId, versionNum, checksum, status: draft.status, coveredTicketIds };
   }
 
   async get(orgId: string, draftId: string) {

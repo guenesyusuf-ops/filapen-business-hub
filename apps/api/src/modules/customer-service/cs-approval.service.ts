@@ -294,14 +294,17 @@ export class CsApprovalService {
         const revCount = await this.prisma.csApproval.count({ where: { orgId: bot.orgId, ticketId: draft.ticketId, decision: 'revision_required' } });
         if (revCount >= MAX_REVISION_CYCLES) {
           await this.prisma.csTicket.update({ where: { id: draft.ticketId }, data: { status: 'waiting_for_kris', assignee: 'kris' } }).catch(() => undefined);
-          await this.orchestrator.enqueue(bot.orgId, { type: 'escalation_notify', targetRole: 'staff', ticketId: draft.ticketId, dedupKey: `escalate:${draft.ticketId}:max_revisions`, payload: { assignee: 'kris', reason: 'max_revision_cycles', cycles: revCount } });
+          const srId = await this.ensureEscalationStaffRequest(bot, draft.ticketId, 'kris', `max_revision_cycles (${revCount})`, input.correctionNotes ?? null, draft);
+          await this.orchestrator.enqueue(bot.orgId, { type: 'escalation_notify', targetRole: 'staff', ticketId: draft.ticketId, dedupKey: `escalate:${draft.ticketId}:max_revisions`, payload: { assignee: 'kris', reason: 'max_revision_cycles', cycles: revCount, staffRequestId: srId } });
           await this.audit.log(bot.orgId, { actorType: 'system', action: 'approval.revision_cap_escalated', entityType: 'ticket', entityId: draft.ticketId, ticketId: draft.ticketId, summary: `Korrekturschleifen-Obergrenze (${MAX_REVISION_CYCLES}) erreicht → Eskalation an Kris` });
         } else {
           const t = await this.orchestrator.enqueue(bot.orgId, { type: 'revise', targetRole: 'lea', ticketId: draft.ticketId, draftId: draft.id, dedupKey: `revise:${draft.id}`, payload: { correctionNotes: input.correctionNotes ?? null } });
           await this.orchestrator.dispatchWebhook(bot.orgId, 'lea', t.id);
         }
       } else if (input.decision === 'escalate_kris' || input.decision === 'escalate_yusuf') {
-        await this.orchestrator.enqueue(bot.orgId, { type: 'escalation_notify', targetRole: 'staff', ticketId: draft.ticketId, dedupKey: `escalate:${draft.ticketId}:${input.decision}`, payload: { assignee: input.decision === 'escalate_kris' ? 'kris' : 'yusuf', correctionNotes: input.correctionNotes ?? null } });
+        const assignee = input.decision === 'escalate_kris' ? 'kris' : 'yusuf';
+        const srId = await this.ensureEscalationStaffRequest(bot, draft.ticketId, assignee, input.decision, input.correctionNotes ?? null, draft);
+        await this.orchestrator.enqueue(bot.orgId, { type: 'escalation_notify', targetRole: 'staff', ticketId: draft.ticketId, dedupKey: `escalate:${draft.ticketId}:${input.decision}`, payload: { assignee, correctionNotes: input.correctionNotes ?? null, staffRequestId: srId } });
       }
     } catch { /* Orchestrierung ist best-effort; Entscheidung bleibt gültig. */ }
 
@@ -577,6 +580,64 @@ export class CsApprovalService {
       summary: `${input.actionType} ${simulated ? 'simuliert' : 'PRODUKTIV ausgeführt'} (Freigabe ${approval!.id})${exemptionUsed ? ` · Wartezeit-Ausnahme: ${approval!.waitExemptionReason}` : ''}`,
       metadata: { simulated, realEffect, waitExemption: exemptionUsed, waitExemptionReason: exemptionUsed ? approval!.waitExemptionReason : null },
     });
-    return { allowed: true, simulated, executionId: execId, realEffect, waitExemptionUsed: exemptionUsed, checks };
+
+    // §2: Gemeinsame Antwort deckt mehrere zusammengehörige Anfragen ab → nach bestätigtem Versand
+    // werden ALLE abgedeckten Tickets automatisch abgeschlossen (resolvedAt greift → keine Reaktivierung,
+    // keine weiteren Aufträge). Welche Tickets abgedeckt sind, bestimmen Lea/Grokbot fachlich (KC-0182)
+    // über draft.coveredTicketIds. Funktioniert für 2, 3, 5, 10 … Nachrichten.
+    let coveredClosed = 0;
+    const covered = Array.isArray((draft as any)?.coveredTicketIds) ? ((draft as any).coveredTicketIds as string[]) : [];
+    if (input.actionType === 'send_email' && covered.length) {
+      coveredClosed = await this.closeCoveredTickets(bot, input.ticketId, covered, execId);
+    }
+    return { allowed: true, simulated, executionId: execId, realEffect, waitExemptionUsed: exemptionUsed, coveredClosed, checks };
+  }
+
+  /** Legt bei einer Eskalation ein nachvollziehbares Staff-Request an (idempotent je Ticket+Empfänger+offen). */
+  private async ensureEscalationStaffRequest(bot: { orgId: string; botId: string; name: string }, ticketId: string, assignee: string, reason: string, correctionNotes: string | null, draft?: { id: string; draftGroupId: string; versionNum: number }): Promise<string | null> {
+    try {
+      const existing = await this.prisma.csStaffRequest.findFirst({ where: { orgId: bot.orgId, ticketId, assignee, status: 'open' }, select: { id: true } });
+      if (existing) return existing.id;
+      const ticket = await this.prisma.csTicket.findFirst({ where: { id: ticketId, orgId: bot.orgId }, select: { ticketNo: true, subject: true, customerEmail: true } });
+      const sr = await this.prisma.csStaffRequest.create({
+        data: {
+          orgId: bot.orgId, ticketId, assignee,
+          reason: reason.slice(0, 255),
+          summary: `${ticket?.ticketNo ?? ''}: ${ticket?.subject ?? ''}`.slice(0, 2000),
+          customerHistory: ticket?.customerEmail ?? null,
+          question: correctionNotes ?? null,
+          correctionNotes: correctionNotes ?? null,
+          draftRef: draft ? { draftId: draft.id, draftGroupId: draft.draftGroupId, versionNum: draft.versionNum } : undefined,
+          urgency: 'high', status: 'open',
+        },
+      });
+      // Erinnerungs-Followup (4h), damit eine unbeantwortete Eskalation sichtbar bleibt.
+      await this.prisma.csFollowup.create({ data: { orgId: bot.orgId, ticketId, staffRequestId: sr.id, kind: 'staff_reminder', dueAt: new Date(Date.now() + 4 * 3600 * 1000), status: 'pending' } }).catch(() => undefined);
+      await this.audit.log(bot.orgId, { actorType: 'system', action: 'staff_request.created', entityType: 'staff_request', entityId: sr.id, ticketId, summary: `${ticket?.ticketNo ?? ticketId} Eskalation → ${assignee} (${reason})` });
+      return sr.id;
+    } catch { return null; }
+  }
+
+  /** Schließt die durch eine gemeinsame Antwort abgedeckten Tickets und entwertet ihre offenen Aufträge. */
+  private async closeCoveredTickets(bot: { orgId: string; botId: string; name: string }, mainTicketId: string, coveredIds: string[], execId: string): Promise<number> {
+    const ids = [...new Set(coveredIds.map((x) => String(x)))].filter((x) => x && x !== mainTicketId);
+    if (!ids.length) return 0;
+    // Nur noch nicht abgeschlossene, zur selben Org gehörende Tickets.
+    const tickets = await this.prisma.csTicket.findMany({ where: { orgId: bot.orgId, id: { in: ids }, status: { not: 'resolved' } }, select: { id: true, ticketNo: true } });
+    let closed = 0;
+    for (const t of tickets) {
+      try {
+        await this.prisma.$transaction([
+          this.prisma.csTicket.update({ where: { id: t.id }, data: { status: 'resolved', resolvedAt: new Date(), resolvedByTicketId: mainTicketId, resolvedReason: 'covered_by_common_answer', assignee: null } }),
+          // Offene Entwürfe/Freigaben dieses abgedeckten Tickets entwerten.
+          this.prisma.csApproval.updateMany({ where: { orgId: bot.orgId, ticketId: t.id, valid: true, usedAt: null }, data: { valid: false, invalidatedReason: 'covered_by_common_answer' } }),
+          // Offene Aufträge (draft_request etc.) entwerten → keine Endlosschleife, keine Doppelbearbeitung.
+          this.prisma.csBotTask.updateMany({ where: { orgId: bot.orgId, ticketId: t.id, status: { in: ['queued', 'claimed', 'processing'] } }, data: { status: 'cancelled', lastError: 'covered_by_common_answer' } }),
+        ]);
+        closed++;
+        await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'ticket.covered_closed', entityType: 'ticket', entityId: t.id, ticketId: t.id, summary: `${t.ticketNo} durch gemeinsame Antwort abgeschlossen (Ausführung ${execId})`, metadata: { resolvedByTicketId: mainTicketId, execId } });
+      } catch { /* einzelnes Ticket darf den Hauptversand nicht scheitern lassen */ }
+    }
+    return closed;
   }
 }
