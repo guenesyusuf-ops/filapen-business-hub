@@ -73,7 +73,7 @@ export interface CsBacklog {
   oldestOpenTicketNo: string | null; oldestOpenAt: string | null; oldestOpenAgeMinutes: number | null;
 }
 export interface CsDashboard {
-  mode: CsMode; killSwitch: boolean; since: string; backlogEnabled?: boolean; backlog?: CsBacklog;
+  mode: CsMode; killSwitch: boolean; autoOrchestration?: boolean; since: string; backlogEnabled?: boolean; backlog?: CsBacklog;
   metrics: {
     incomingToday: number; open: number; resolved: number; waitingForGrokbot: number;
     waitingForYusuf: number; waitingForKris: number; overdueStaffRequests: number;

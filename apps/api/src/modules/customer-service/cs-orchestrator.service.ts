@@ -48,6 +48,35 @@ export class CsOrchestratorService {
     }
   }
 
+  /**
+   * Übergabe neuer Kundenanfragen an Lea (Teil des vereinbarten automatischen Ablaufs). Für jedes
+   * offene, noch unbearbeitete Ticket (status 'new', KEIN Entwurf) wird GENAU EIN draft_request-
+   * Auftrag für Lea eingereiht (dedupKey je Ticket → keine Doppelaufträge) und Lea aktiviert.
+   * FIFO: availableAt = erste Kundennachricht → claimNext (ORDER BY available_at ASC) liefert die
+   * ÄLTESTE unbeantwortete Anfrage zuerst. Nur im Live-Betrieb (autoOrchestration). Deckt neu
+   * importierte UND bereits vorhandene offene Tickets ab (z. B. beim Klick auf LIVE).
+   */
+  async activateNewTickets(orgId: string, limit = 50): Promise<{ activated: number; reason?: string }> {
+    const s = await this.prisma.csSettings.findUnique({ where: { orgId }, select: { autoOrchestration: true } });
+    if (!s?.autoOrchestration) return { activated: 0, reason: 'not_live' };
+    const tickets = await this.prisma.csTicket.findMany({
+      where: { orgId, status: 'new', drafts: { none: {} } },
+      orderBy: [{ firstMessageAt: 'asc' }, { createdAt: 'asc' }],
+      take: limit,
+      select: { id: true, firstMessageAt: true, createdAt: true },
+    });
+    let activated = 0;
+    for (const t of tickets) {
+      const r = await this.enqueue(orgId, {
+        type: 'draft_request', targetRole: 'lea', ticketId: t.id,
+        dedupKey: `draftreq:${t.id}`, availableAt: t.firstMessageAt ?? t.createdAt,
+        payload: { trigger: 'new_ticket' },
+      });
+      if (!r.deduplicated) { activated++; await this.dispatchWebhook(orgId, 'lea', r.id); }
+    }
+    return { activated };
+  }
+
   /** Abgelaufene Leases zurückrollen (Zeitüberschreitung): wieder verfügbar machen oder Dead-Letter. */
   async reclaimExpired(orgId: string) {
     const now = new Date();

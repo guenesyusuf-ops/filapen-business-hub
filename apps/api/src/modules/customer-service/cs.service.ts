@@ -206,32 +206,33 @@ export class CsService {
     const settings = await this.ensureSettings(orgId);
     const sinceDate = since ? new Date(since) : new Date(new Date().setHours(0, 0, 0, 0));
     const now = new Date();
-    const baseTicket = { orgId };
-    const [incomingToday, open, resolved, waitReview, waitYusuf, waitKris, blocked, overdueFollowups, approvals, rejected, newSuggestions] = await Promise.all([
-      this.prisma.csTicket.count({ where: { ...baseTicket, createdAt: { gte: sinceDate } } }),
-      this.prisma.csTicket.count({ where: { ...baseTicket, status: { notIn: ['resolved'] } } }),
-      this.prisma.csTicket.count({ where: { ...baseTicket, status: 'resolved' } }),
-      this.prisma.csTicket.count({ where: { ...baseTicket, status: 'waiting_for_review' } }),
-      this.prisma.csTicket.count({ where: { ...baseTicket, status: 'waiting_for_yusuf' } }),
-      this.prisma.csTicket.count({ where: { ...baseTicket, status: 'waiting_for_kris' } }),
-      this.prisma.csTicket.count({ where: { ...baseTicket, status: 'blocked' } }),
+    // Last reduziert (verhindert intermittierende 500 durch zu viele parallele Queries + DB-Latenz):
+    // alle Ticket-Status in EINEM groupBy statt ~8 Einzel-Counts, Executions ebenso.
+    const [ticketStatus, execStatus, incomingToday, overdueFollowups, approvals, rejected, backlog] = await Promise.all([
+      this.prisma.csTicket.groupBy({ by: ['status'], where: { orgId }, _count: { _all: true } }),
+      this.prisma.csExecution.groupBy({ by: ['status'], where: { orgId }, _count: { _all: true } }),
+      this.prisma.csTicket.count({ where: { orgId, createdAt: { gte: sinceDate } } }),
       this.prisma.csFollowup.count({ where: { orgId, status: 'pending', dueAt: { lte: now } } }),
       this.prisma.csApproval.count({ where: { orgId, decision: 'approved' } }),
       this.prisma.csApproval.count({ where: { orgId, decision: 'revision_required' } }),
-      // Lernvorschläge werden im Knowledge Center geführt; hier als 0 (eigener Zähler folgt in 1B).
-      Promise.resolve(0),
+      this.tickets.backlogMetrics(orgId),
     ]);
-    const waitGrokbot = waitReview;
-    const [errors, blockedActions, revisionTickets] = await Promise.all([
-      this.prisma.csExecution.count({ where: { orgId, status: { in: ['failed', 'unknown'] } } }),
-      this.prisma.csExecution.count({ where: { orgId, status: 'blocked' } }),
-      this.prisma.csTicket.count({ where: { ...baseTicket, status: 'revision_required' } }),
-    ]);
-    const backlog = await this.tickets.backlogMetrics(orgId);
+    const tc = (s: string) => ticketStatus.find((g) => g.status === s)?._count._all ?? 0;
+    const ec = (s: string) => execStatus.find((g) => g.status === s)?._count._all ?? 0;
+    const open = ticketStatus.filter((g) => g.status !== 'resolved').reduce((a, g) => a + g._count._all, 0);
+    const resolved = tc('resolved');
+    const waitGrokbot = tc('waiting_for_review');
+    const waitYusuf = tc('waiting_for_yusuf');
+    const waitKris = tc('waiting_for_kris');
+    const revisionTickets = tc('revision_required');
+    const errors = ec('failed') + ec('unknown');
+    const blockedActions = ec('blocked');
+    const newSuggestions = 0;
 
     return {
       mode: settings.mode,
       killSwitch: settings.killSwitch,
+      autoOrchestration: settings.autoOrchestration, // für den zentralen LIVE/STOP-Schalter (kein separater systemStatus-Call nötig)
       backlog, // Rückstands-Transparenz: offen/unbeantwortet, Mehrfachanfragen, bearbeitet, Rest, Alter der ältesten Anfrage
       backlogEnabled: (settings as any).backlogEnabled ?? false,
       metrics: {

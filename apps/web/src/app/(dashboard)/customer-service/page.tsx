@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { ShieldAlert, Activity, AlertTriangle, Bot, PlayCircle } from 'lucide-react';
 import { PageHeader, Card, CardBody, StatusPill, Select } from '@/components/ds';
-import { csApi, CsDashboard, CsSystemStatus, CS_MODE_LABELS, CsMode } from '@/lib/customer-service';
+import { csApi, CsDashboard, CS_MODE_LABELS, CsMode } from '@/lib/customer-service';
 
 const MODE_TONE: Record<CsMode, 'ok' | 'warn' | 'neutral'> = { setup: 'neutral', test: 'warn', production: 'ok' };
 
@@ -33,7 +33,6 @@ function Tile({ label, value, tone, onClick }: { label: string; value: number | 
 export default function CsDashboardPage() {
   const router = useRouter();
   const [data, setData] = useState<CsDashboard | null>(null);
-  const [sys, setSys] = useState<CsSystemStatus | null>(null);
   const [range, setRange] = useState('today');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
@@ -44,8 +43,7 @@ export default function CsDashboardPage() {
     try {
       setError(null);
       const since = range === 'today' ? undefined : new Date(Date.now() - Number(range) * 86400000).toISOString();
-      const [d, s] = await Promise.all([csApi.dashboard(since), csApi.systemStatus().catch(() => null)]);
-      setData(d); setSys(s);
+      setData(await csApi.dashboard(since));
     } catch (e: any) {
       setError(e.message ?? 'Fehler beim Laden');
     } finally {
@@ -58,13 +56,18 @@ export default function CsDashboardPage() {
   const go = (status: string) => router.push(`/customer-service/tickets?status=${status}`);
 
   // LIVE = Produktivbetrieb + Live-Orchestrierung AN + Not-Aus AUS. Ein Klick setzt die bestehenden
-  // Schalter (autoOrchestration an, Not-Aus aus); STOP aktiviert den bestehenden Not-Aus.
-  const isLive = !!sys && sys.mode === 'production' && !sys.notAus && !!sys.autoOrchestration?.enabled;
+  // Schalter (autoOrchestration an, Not-Aus aus) und stößt einmalig die Übergabe offener Tickets an
+  // Lea an (orchestration/tick → activateNewTickets). STOP aktiviert den bestehenden Not-Aus.
+  const isLive = !!data && data.mode === 'production' && !data.killSwitch && !!data.autoOrchestration;
   const goLive = async () => {
     if (typeof window !== 'undefined' && !window.confirm('KI-Kundenservice LIVE schalten?\n\nLea & Grokbot werden automatisch aktiviert; freigegebene Antworten werden gemäß deinen Einstellungen REAL versendet. Not-Aus wird deaktiviert.')) return;
     setBusy('live'); setError(null);
-    try { await csApi.updateConfig({ autoOrchestration: true }); await csApi.setKillSwitch(false); await load(); }
-    catch (e: any) { setError(e.message ?? 'Fehler'); } finally { setBusy(null); }
+    try {
+      await csApi.updateConfig({ autoOrchestration: true });
+      await csApi.setKillSwitch(false);
+      await csApi.orchestrationTick().catch(() => undefined); // offene Tickets sofort an Lea übergeben
+      await load();
+    } catch (e: any) { setError(e.message ?? 'Fehler'); } finally { setBusy(null); }
   };
   const stop = async () => {
     setBusy('stop'); setError(null);
@@ -75,7 +78,7 @@ export default function CsDashboardPage() {
   return (
     <div className="max-w-6xl mx-auto px-4 py-6 flex flex-col gap-5">
       {/* Zentraler LIVE/STOP-Schalter — oben, gut sichtbar */}
-      {sys && (
+      {data && (
         <div className={`rounded-2xl border px-5 py-4 flex items-center justify-between gap-4 flex-wrap ${isLive ? 'border-[rgb(var(--color-success))]/40 bg-[rgb(var(--color-success))]/10' : 'border-[var(--border-color)] bg-[var(--card-bg)]'}`}>
           <div className="flex items-center gap-3">
             {isLive ? (
@@ -90,8 +93,8 @@ export default function CsDashboardPage() {
               <div>
                 <div className="text-[18px] font-bold text-[var(--text-primary)] leading-tight">Kundenservice gestoppt</div>
                 <div className="text-[12.5px] text-[var(--text-secondary)]">
-                  {sys.notAus ? 'Not-Aus aktiv — keine externen Aktionen. ' : ''}
-                  {sys.mode !== 'production' ? `Betriebsmodus: ${sys.mode} (für Live „production" nötig). ` : ''}
+                  {data.killSwitch ? 'Not-Aus aktiv — keine externen Aktionen. ' : ''}
+                  {data.mode !== 'production' ? `Betriebsmodus: ${data.mode} (für Live „production" nötig). ` : ''}
                   Mit „LIVE starten" läuft alles gemäß deinen Einstellungen automatisch an.
                 </div>
               </div>

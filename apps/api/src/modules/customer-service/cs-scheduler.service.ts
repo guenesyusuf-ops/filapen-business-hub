@@ -52,8 +52,10 @@ export class CsSchedulerService {
     const reclaimed = await this.orchestrator.reclaimExpired(orgId);
     await this.staff.listFollowups(orgId, {}); // löst wiederkehrende Erinnerungen (rollOverdue) aus
     const dueExecutions = await this.enqueueDueExecutions(orgId);
-    // Posteingang abrufen — intern streng gated (nur Produktiv + freigeschaltet + Not-Aus aus).
+    // Posteingang abrufen — intern streng gated (nur Produktiv + freigeschaltet).
     const inbox = await this.outlook.ingestInbox(orgId).catch(() => ({ ingested: 0, reason: 'error' }));
+    // Neue/offene Tickets an Lea übergeben (draft_request, FIFO, dedupliziert) — nur im Live-Betrieb.
+    const activated = await this.orchestrator.activateNewTickets(orgId).catch(() => ({ activated: 0, reason: 'error' }));
     // Rückstand in kontrollierten Chargen abarbeiten — NUR wenn ausdrücklich freigeschaltet
     // (backlogEnabled; zusätzlich greift die Gatelogik in ingestBacklog: Produktiv + Not-Aus aus).
     const s = await this.prisma.csSettings.findUnique({ where: { orgId }, select: { backlogEnabled: true } });
@@ -61,7 +63,7 @@ export class CsSchedulerService {
       ? await this.outlook.ingestBacklog(orgId, { maxPerMailbox: 50 }).catch(() => ({ processed: 0, reason: 'error' }))
       : { processed: 0, reason: 'disabled' };
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, dueExecutions, inbox, backlog, dailyReport };
+    return { reclaimed, dueExecutions, inbox, activated, backlog, dailyReport };
   }
 
   /**

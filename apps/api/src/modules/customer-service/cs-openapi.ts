@@ -9,7 +9,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
     openapi: '3.1.0',
     info: {
       title: 'Filapen KI-Kundenservice — Bot API (Lea + Grokbot)',
-      version: '1.10.3-ingest-real',
+      version: '1.11.0-new-ticket-handoff',
       description:
         'Getrennte Bot-Identitäten (csb_-Token, nur SHA-256-Hash gespeichert). Identität kommt ausschließlich aus dem Token. ' +
         'Lea (Rolle lea): operativer Service — Tickets, Entwürfe, Prüfanforderung, Mitarbeiteranfragen, Aktionsanforderung, automatische Auftragsannahme. ' +
@@ -211,7 +211,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
           description: 'Ein beanspruchter Auftrag aus der Warteschlange. null = aktuell nichts fällig.',
           properties: {
             id: { type: 'string', format: 'uuid' },
-            type: { type: 'string', enum: ['review_request', 'decision_ready', 'revise', 'staff_answered', 'execute_check', 'escalation_notify'], description: 'review_request→Grokbot; decision_ready/revise/staff_answered/execute_check→Lea; escalation_notify→Mitarbeiterprozess (nicht von Bots beanspruchbar).' },
+            type: { type: 'string', enum: ['draft_request', 'review_request', 'decision_ready', 'revise', 'staff_answered', 'execute_check', 'escalation_notify'], description: 'draft_request→Lea (NEUES Ticket: Entwurf erstellen); review_request→Grokbot; decision_ready/revise/staff_answered/execute_check→Lea; escalation_notify→Mitarbeiterprozess (nicht von Bots beanspruchbar). Verarbeitung von draft_request: Ticket per GET /lea/tickets/{ticketId} lesen → Entwurf POST /lea/drafts → POST /lea/review-request → Auftrag ack.' },
             ticketId: { type: 'string', format: 'uuid', nullable: true },
             draftId: { type: 'string', format: 'uuid', nullable: true },
             approvalId: { type: 'string', format: 'uuid', nullable: true },
