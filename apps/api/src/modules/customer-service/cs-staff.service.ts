@@ -36,6 +36,14 @@ export class CsStaffService {
     const dueAt = urgent ? new Date() : new Date(Date.now() + hours * 60 * 60 * 1000);
     await this.prisma.csFollowup.create({ data: { orgId: bot.orgId, ticketId: input.ticketId, staffRequestId: req.id, kind: 'staff_reminder', dueAt, status: 'pending' } });
 
+    // ECHTE Mitarbeiterbenachrichtigung (E-Mail an den Zuständigen) — wie bei Grokbots Eskalation.
+    // Bisher wurden von Lea vorbereitete Anfragen NICHT per E-Mail zugestellt (notifiedAt fehlte),
+    // wodurch Kundenanliegen nach einem Zwischenbescheid liegen blieben. Zustellung übernimmt der
+    // Scheduler (processEscalationNotifications: Produktiv + Not-Aus aus), setzt notifiedAt.
+    try {
+      await this.orchestrator.enqueue(bot.orgId, { type: 'escalation_notify', targetRole: 'staff', ticketId: input.ticketId, dedupKey: `escalate:${input.ticketId}:req:${req.id}`, payload: { assignee: input.assignee, staffRequestId: req.id } });
+    } catch { /* best-effort; der Scheduler holt fehlende Benachrichtigungen ohnehin nach */ }
+
     await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'staff_request.created', entityType: 'staff_request', entityId: req.id, ticketId: input.ticketId, summary: `${ticket.ticketNo} → ${input.assignee}` });
     return req;
   }

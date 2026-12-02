@@ -72,7 +72,8 @@ export class CsSchedulerService {
     const inbox = await this.outlook.ingestInbox(orgId).catch(() => ({ ingested: 0, reason: 'error' }));
     // Neue/offene Tickets an Lea übergeben (draft_request, FIFO, dedupliziert) — nur im Live-Betrieb.
     const activated = await this.orchestrator.activateNewTickets(orgId).catch(() => ({ activated: 0, reason: 'error' }));
-    // Eskalations-Benachrichtigungen an Mitarbeiter real zustellen (Produktiv + Not-Aus aus).
+    // Fehlende Mitarbeiterbenachrichtigungen nachziehen, dann real zustellen (Produktiv + Not-Aus aus).
+    const staffNotifyEnsured = await this.ensureStaffNotifications(orgId).catch(() => ({ enqueued: 0, open: 0 }));
     const staffNotified = await this.processEscalationNotifications(orgId).catch(() => ({ sent: 0, reason: 'error' }));
     // Rückstand in kontrollierten Chargen abarbeiten — NUR wenn ausdrücklich freigeschaltet
     // (backlogEnabled; zusätzlich greift die Gatelogik in ingestBacklog: Produktiv + Not-Aus aus).
@@ -88,7 +89,7 @@ export class CsSchedulerService {
     const pumpLea = await this.orchestrator.pumpRole(orgId, 'lea').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const pumpGrok = await this.orchestrator.pumpRole(orgId, 'grokbot').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, dueExecutions, inbox, activated, staffNotified, reconciled, pumpLea, pumpGrok, backlog, dailyReport };
+    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, pumpLea, pumpGrok, backlog, dailyReport };
   }
 
   /**
@@ -127,6 +128,22 @@ export class CsSchedulerService {
    * E-Mail an den Zuständigen (Kris/Yusuf/Lager) aus info@ versendet, mit Nachweis am Staff-Request.
    * Streng gated: NUR Produktivmodus und Not-Aus aus. Sonst bleiben die Aufgaben in der Queue.
    */
+  /**
+   * Selbstheilung: offene Mitarbeiteranfragen OHNE Benachrichtigung (notifiedAt NULL) erhalten einen
+   * escalation_notify-Auftrag. Behebt frühere von Lea vorbereitete Anfragen, die nie zugestellt wurden
+   * (keine E-Mail an Kris/Yusuf → Kundenanliegen blieb liegen). Idempotent über dedupKey je Anfrage.
+   */
+  async ensureStaffNotifications(orgId: string) {
+    const open = await this.prisma.csStaffRequest.findMany({ where: { orgId, status: 'open', notifiedAt: null }, select: { id: true, ticketId: true, assignee: true }, take: 100 });
+    let enqueued = 0;
+    for (const sr of open) {
+      if (!sr.assignee) continue;
+      const r = await this.orchestrator.enqueue(orgId, { type: 'escalation_notify', targetRole: 'staff', ticketId: sr.ticketId ?? undefined, dedupKey: `escalate:${sr.ticketId}:req:${sr.id}`, payload: { assignee: sr.assignee, staffRequestId: sr.id } });
+      if (!r.deduplicated) enqueued++;
+    }
+    return { enqueued, open: open.length };
+  }
+
   async processEscalationNotifications(orgId: string) {
     const s = await this.prisma.csSettings.findUnique({ where: { orgId }, select: { mode: true, killSwitch: true } });
     if (s?.mode !== 'production') return { sent: 0, reason: 'not_production' };

@@ -11,6 +11,22 @@ const BACKOFF_BASE_MS = 30 * 1000; // exponentielles Backoff bei Wiederholung.
 // Per Env tunebar (CS_MAX_INFLIGHT_PER_ROLE), Default bewusst konservativ.
 const MAX_INFLIGHT_PER_ROLE = Math.max(1, parseInt(process.env.CS_MAX_INFLIGHT_PER_ROLE ?? '5', 10) || 5);
 
+// Auftragspriorität je Typ. claimNext sortiert ORDER BY priority DESC, available_at ASC. Ohne
+// Priorität würden VERSANDaufträge (execute_check/decision_ready, availableAt=Freigabezeitpunkt)
+// hinter den historischen ERSTENTWÜRFEN (draft_request, availableAt=altes E-Mail-Datum) einsortiert
+// und dauerhaft verdrängt. Höhere Priorität für Versand/Fortsetzung stellt sicher, dass gültig
+// freigegebene, fällige Antworten ZUERST ausgeführt werden — die FIFO-Reihenfolge der Erstentwürfe
+// (nach E-Mail-Eingangsdatum) bleibt innerhalb des Typs erhalten.
+const TYPE_PRIORITY: Record<string, number> = {
+  execute_check: 30, // Versand freigegebener Antworten
+  decision_ready: 30, // Grokbot-Entscheidung → Versand
+  staff_answered: 25, // Mitarbeiterentscheidung liegt vor → fortsetzen
+  revise: 20, // Korrektur/Neuprüfung eines bestehenden Vorgangs
+  review_request: 15, // Grokbot-QC
+  escalation_notify: 15, // Mitarbeiterbenachrichtigung
+  draft_request: 0, // Erstbearbeitung neuer/historischer Anfragen (niedrigste, FIFO nach Eingang)
+};
+
 /**
  * HUB-SEITE der automatischen Bot-Zusammenarbeit.
  *
@@ -48,7 +64,7 @@ export class CsOrchestratorService {
           orgId, type: input.type, targetRole: input.targetRole,
           ticketId: input.ticketId ?? null, draftId: input.draftId ?? null, approvalId: input.approvalId ?? null,
           dedupKey: input.dedupKey ?? null, customerKey: input.customerKey ?? null, payload: input.payload ?? undefined,
-          availableAt: input.availableAt ?? new Date(), maxAttempts: input.maxAttempts ?? 5, priority: input.priority ?? 0,
+          availableAt: input.availableAt ?? new Date(), maxAttempts: input.maxAttempts ?? 5, priority: input.priority ?? TYPE_PRIORITY[input.type] ?? 0,
         },
       });
       await this.audit.log(orgId, { actorType: 'system', action: 'task.enqueued', entityType: 'task', entityId: t.id, ticketId: input.ticketId, summary: `${input.type} → ${input.targetRole}` });
