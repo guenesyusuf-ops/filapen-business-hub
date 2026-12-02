@@ -242,7 +242,7 @@ export class CsTicketService {
     const [lastAnswer, draftReqs] = await Promise.all([
       this.lastAnswerByTicket(orgId, ids),
       // Letzte ÜBERGABE an Lea (draft_request) als „Runde bereits angestoßen"-Marker — s. Orchestrator.
-      ids.length ? this.prisma.csBotTask.findMany({ where: { orgId, ticketId: { in: ids }, type: 'draft_request' }, select: { ticketId: true, createdAt: true }, orderBy: { createdAt: 'desc' } }) : Promise.resolve([] as any[]),
+      ids.length ? this.prisma.csBotTask.findMany({ where: { orgId, ticketId: { in: ids }, type: 'draft_request', status: { notIn: ['cancelled', 'dead'] } }, select: { ticketId: true, createdAt: true }, orderBy: { createdAt: 'desc' } }) : Promise.resolve([] as any[]),
     ]);
     const lastHandoff = new Map<string, number>();
     for (const b of draftReqs) if (b.ticketId && !lastHandoff.has(b.ticketId)) lastHandoff.set(b.ticketId, b.createdAt.getTime());

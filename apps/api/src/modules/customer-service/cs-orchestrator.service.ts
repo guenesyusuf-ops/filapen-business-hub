@@ -84,7 +84,7 @@ export class CsOrchestratorService {
       // Letzte ÜBERGABE an Lea (draft_request) als „Runde bereits angestoßen"-Marker — UNABHÄNGIG davon,
       // ob daraus ein Entwurf wurde. Lea kann eine Anfrage bewusst ohne Entwurf abschließen (durch eine
       // gemeinsame Antwort abgedeckt); dann darf NICHT alle 5 Min erneut übergeben werden (Endlosschleife).
-      this.prisma.csBotTask.findMany({ where: { orgId, ticketId: { in: ids }, type: 'draft_request' }, select: { ticketId: true, createdAt: true }, orderBy: { createdAt: 'desc' } }),
+      this.prisma.csBotTask.findMany({ where: { orgId, ticketId: { in: ids }, type: 'draft_request', status: { notIn: ['cancelled', 'dead'] } }, select: { ticketId: true, createdAt: true }, orderBy: { createdAt: 'desc' } }),
       // Entwürfe mit einer laufenden Antwort (eingereicht/freigegeben, noch nicht versandt): weder das
       // Hauptticket noch die davon ABGEDECKTEN Tickets dürfen in diesem Fenster neu an Lea übergeben werden.
       this.prisma.csDraft.findMany({ where: { orgId, status: { in: ['submitted', 'approved'] } }, select: { ticketId: true, coveredTicketIds: true } }),
