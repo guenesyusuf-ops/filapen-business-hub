@@ -222,7 +222,7 @@ export class CsService {
     const now = new Date();
     // Last reduziert (verhindert intermittierende 500 durch zu viele parallele Queries + DB-Latenz):
     // alle Ticket-Status in EINEM groupBy statt ~8 Einzel-Counts, Executions ebenso.
-    const [ticketStatus, execStatus, incomingToday, overdueFollowups, approvals, rejected, backlog, sentRows] = await Promise.all([
+    const [ticketStatus, execStatus, incomingToday, overdueFollowups, approvals, rejected, backlog, sentRows, staffOpenGroups] = await Promise.all([
       this.prisma.csTicket.groupBy({ by: ['status'], where: { orgId }, _count: { _all: true } }),
       this.prisma.csExecution.groupBy({ by: ['status'], where: { orgId }, _count: { _all: true } }),
       this.prisma.csTicket.count({ where: { orgId, createdAt: { gte: sinceDate } } }),
@@ -232,7 +232,14 @@ export class CsService {
       this.tickets.backlogMetrics(orgId),
       // Tatsächlich versendete Kundenantworten (distinct Tickets mit erfolgreichem echtem Versand).
       this.prisma.$queryRaw<Array<{ c: bigint }>>`SELECT count(DISTINCT ticket_id)::bigint c FROM cs_executions WHERE org_id = ${orgId}::uuid AND action_type='send_email' AND status='succeeded' AND simulated = false`,
+      // OFFENE Mitarbeiteranfragen je Zuständigem — UNABHÄNGIG vom Ticketstatus (sonst unsichtbar,
+      // sobald der Ticketstatus durch Entwurf/Prüfung/Versand weiterzieht).
+      this.prisma.csStaffRequest.groupBy({ by: ['assignee'], where: { orgId, status: 'open' }, _count: { _all: true } }),
     ]);
+    const staffOpenBy = (who: string) => staffOpenGroups.find((g) => g.assignee === who)?._count._all ?? 0;
+    const openStaffKris = staffOpenBy('kris');
+    const openStaffYusuf = staffOpenBy('yusuf');
+    const openStaffTotal = staffOpenGroups.reduce((a, g) => a + g._count._all, 0);
     const tc = (s: string) => ticketStatus.find((g) => g.status === s)?._count._all ?? 0;
     const ec = (s: string) => execStatus.find((g) => g.status === s)?._count._all ?? 0;
     // 'Offen' zählt NUR aktive Tickets — abgeschlossene UND altersbedingt ausgeschlossene bleiben außen vor.
@@ -260,8 +267,11 @@ export class CsService {
         ageExcluded, // altersbedingt ausgeschlossen (nicht in 'offen' enthalten)
         sent: Number(sentRows?.[0]?.c ?? 0), // tatsächlich versendete Kundenantworten (nachvollziehbar)
         waitingForGrokbot: waitGrokbot,
-        waitingForYusuf: waitYusuf,
-        waitingForKris: waitKris,
+        // Sichtbarkeit: offene Mitarbeiteranfragen zählen nach der ANFRAGE (status='open'),
+        // nicht nach dem Ticketstatus — so bleiben sie sichtbar, egal wie das Ticket weiterläuft.
+        waitingForYusuf: openStaffYusuf,
+        waitingForKris: openStaffKris,
+        openStaffRequests: openStaffTotal,
         overdueStaffRequests: overdueFollowups,
         avgResponseMinutes: null, // folgt in 1B (benötigt Versand-Zeitstempel)
         approvedResponses: approvals,

@@ -24,6 +24,7 @@ const TYPE_PRIORITY: Record<string, number> = {
   staff_answered: 25, // Mitarbeiterentscheidung liegt vor → fortsetzen
   revise: 20, // Korrektur/Neuprüfung eines bestehenden Vorgangs
   review_request: 15, // Grokbot-QC
+  close_review: 15, // Grokbot-QC für Fälle ohne Antwortbedarf
   escalation_notify: 15, // Mitarbeiterbenachrichtigung
   draft_request: 0, // Erstbearbeitung neuer/historischer Anfragen (niedrigste, FIFO nach Eingang)
 };
@@ -341,6 +342,21 @@ export class CsOrchestratorService {
     if (filter.targetRole) where.targetRole = filter.targetRole;
     if (filter.ticketId) where.ticketId = filter.ticketId;
     return this.prisma.csBotTask.findMany({ where, orderBy: { createdAt: 'desc' }, take: Math.min(filter.limit ?? 100, 300) });
+  }
+
+  /** Paginierte Auftragsliste (behebt die 100er-Grenze ohne Paginierung für Grokbot). */
+  async listPaged(orgId: string, filter: { status?: string; targetRole?: string; ticketId?: string; limit?: number; offset?: number } = {}) {
+    const where: any = { orgId };
+    if (filter.status) where.status = filter.status;
+    if (filter.targetRole) where.targetRole = filter.targetRole;
+    if (filter.ticketId) where.ticketId = filter.ticketId;
+    const take = Math.min(Math.max(filter.limit ?? 100, 1), 500);
+    const skip = Math.max(filter.offset ?? 0, 0);
+    const [items, total] = await Promise.all([
+      this.prisma.csBotTask.findMany({ where, orderBy: { createdAt: 'desc' }, take, skip }),
+      this.prisma.csBotTask.count({ where }),
+    ]);
+    return { items, total, limit: take, offset: skip, nextOffset: skip + items.length < total ? skip + items.length : null };
   }
 
   async stats(orgId: string) {

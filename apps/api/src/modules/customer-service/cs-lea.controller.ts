@@ -166,6 +166,16 @@ export class CsLeaController {
     return res;
   }
 
+  /** Abschluss ohne Antwortbedarf vorschlagen (automatische Benachrichtigung / laut KC keine Antwort /
+   *  bereits ausreichend beantwortete Mehrfachanfrage) → UNABHÄNGIGE Grokbot-Prüfung, kein Entwurf. */
+  @Post('close-review-request')
+  async requestCloseReview(@Headers('authorization') a: string, @Body() body: { ticketId: string; reason?: string; knowledgeRefs?: any }) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'review:request');
+    if (!body?.ticketId) throw new BadRequestException('ticketId erforderlich');
+    return this.approvals.proposeCloseReview(c, body.ticketId, { reason: body.reason, knowledgeRefs: body.knowledgeRefs });
+  }
+
   @Post('staff-requests')
   async prepareStaffRequest(@Headers('authorization') a: string, @Body() body: any) {
     const c = await this.ctx(a);

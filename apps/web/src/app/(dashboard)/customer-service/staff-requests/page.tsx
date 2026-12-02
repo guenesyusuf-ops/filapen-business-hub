@@ -63,6 +63,7 @@ export default function CsStaffRequestsPage() {
                   <span className="text-[13px] font-medium text-[var(--text-primary)]">→ {s.assignee}</span>
                   <StatusPill tone={URG_TONE[s.urgency] ?? 'neutral'}>{s.urgency}</StatusPill>
                   {s.reason && <span className="text-[13px] text-[var(--text-secondary)]">· {s.reason}</span>}
+                  {s.notifiedAt ? <StatusPill tone="ok">benachrichtigt {dt(s.notifiedAt)}</StatusPill> : <StatusPill tone="crit">nicht benachrichtigt</StatusPill>}
                   <a href={`/customer-service/tickets/${s.ticketId}`} className="text-[12px] text-primary-600 hover:underline ml-auto inline-flex items-center gap-1">Ticket <ArrowRight size={12} /></a>
                 </div>
                 {s.summary && <p className="text-[13px] text-[var(--text-secondary)] mt-2">{s.summary}</p>}

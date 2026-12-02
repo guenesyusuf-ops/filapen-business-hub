@@ -76,8 +76,8 @@ export interface CsBacklog {
 export interface CsDashboard {
   mode: CsMode; killSwitch: boolean; autoOrchestration?: boolean; since: string; backlogEnabled?: boolean; backlog?: CsBacklog;
   metrics: {
-    incomingToday: number; open: number; resolved: number; sent?: number; waitingForGrokbot: number;
-    waitingForYusuf: number; waitingForKris: number; overdueStaffRequests: number;
+    incomingToday: number; open: number; resolved: number; sent?: number; ageExcluded?: number; waitingForGrokbot: number;
+    waitingForYusuf: number; waitingForKris: number; openStaffRequests?: number; overdueStaffRequests: number;
     avgResponseMinutes: number | null; approvedResponses: number; rejectedDrafts: number;
     revisionTickets: number; blockedActions: number; knowledgeGaps: number; newSuggestions: number; technicalErrors: number;
   };
@@ -97,7 +97,7 @@ export interface CsApproval { id: string; draftId: string; draftGroupId: string;
 export interface CsExecution { id: string; approvalId: string | null; idempotencyKey: string; actionType: string; status: string; simulated: boolean; detail: any; createdAt: string; completedAt: string | null; }
 export interface CsTicketDetail extends CsTicket { messages: CsMessage[]; drafts: CsDraft[]; approvals: CsApproval[]; staffRequests: CsStaffRequest[]; executions: CsExecution[]; }
 
-export interface CsStaffRequest { id: string; ticketId: string; assignee: string; reason: string | null; summary: string | null; customerHistory: string | null; question: string | null; urgency: string; status: string; answer: string | null; answeredBy: string | null; answeredAt: string | null; createdAt: string; updatedAt: string; }
+export interface CsStaffRequest { id: string; ticketId: string; assignee: string; reason: string | null; summary: string | null; customerHistory: string | null; question: string | null; urgency: string; status: string; answer: string | null; answeredBy: string | null; answeredAt: string | null; notifiedAt?: string | null; notifiedTo?: string | null; notifyError?: string | null; createdAt: string; updatedAt: string; }
 export interface CsFollowup { id: string; ticketId: string | null; staffRequestId: string | null; kind: string; dueAt: string; sentAt: string | null; status: string; createdAt: string; }
 export interface CsReport { id: string; reportDate: string; content: any; markdown: string | null; recipients: any; emailSent: boolean; createdAt: string; }
 export interface CsIntegration { id: string; key: string; status: string; permissions: any; lastSuccessAt: string | null; lastError: string | null; lastErrorAt: string | null; updatedAt: string; grantedPermissions?: string[]; writeActions?: string[]; testable?: boolean; detail?: any; }

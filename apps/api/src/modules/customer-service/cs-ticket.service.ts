@@ -314,40 +314,61 @@ export class CsTicketService {
     };
   }
 
-  async list(orgId: string, filter: { status?: string; assignee?: string; q?: string; limit?: number } = {}) {
+  /** Where-Aufbau für Ticketlisten inkl. Pseudo-Filter ('sent','tech_error') + Ausblenden von age_excluded. */
+  private async buildListWhere(orgId: string, filter: { status?: string; assignee?: string; q?: string }): Promise<any> {
     const where: any = { orgId };
-    // Sonderfilter 'sent' = Tickets mit tatsächlich ERFOLGREICH versendeter Kundenantwort
-    // (unabhängig vom aktuellen Status: 'Wartet auf Kunde' nach Versand ODER 'resolved' bei
-    // gemeinsamer Antwort) — damit versendete Antworten jederzeit nachvollziehbar sind.
     if (filter.status === 'sent') {
-      const sentRows = await this.prisma.$queryRaw<Array<{ ticket_id: string }>>`
-        SELECT DISTINCT ticket_id FROM cs_executions
-        WHERE org_id = ${orgId}::uuid AND action_type='send_email' AND status='succeeded' AND simulated = false AND ticket_id IS NOT NULL`;
+      const sentRows = await this.prisma.$queryRaw<Array<{ ticket_id: string }>>`SELECT DISTINCT ticket_id FROM cs_executions WHERE org_id = ${orgId}::uuid AND action_type='send_email' AND status='succeeded' AND simulated = false AND ticket_id IS NOT NULL`;
       where.id = { in: sentRows.map((r) => r.ticket_id) };
     } else if (filter.status === 'tech_error') {
-      // Technische Fehler = Tickets mit fehlgeschlagener/unklarer Ausführung.
-      const errRows = await this.prisma.$queryRaw<Array<{ ticket_id: string }>>`
-        SELECT DISTINCT ticket_id FROM cs_executions
-        WHERE org_id = ${orgId}::uuid AND status IN ('failed','unknown') AND ticket_id IS NOT NULL`;
+      const errRows = await this.prisma.$queryRaw<Array<{ ticket_id: string }>>`SELECT DISTINCT ticket_id FROM cs_executions WHERE org_id = ${orgId}::uuid AND status IN ('failed','unknown') AND ticket_id IS NOT NULL`;
       where.id = { in: errRows.map((r) => r.ticket_id) };
+    } else if (filter.status === 'waiting_for_kris' || filter.status === 'waiting_for_yusuf') {
+      // Sichtbarkeit offener Mitarbeiteranfragen: ein Ticket erscheint hier, wenn sein Status so ist
+      // ODER eine OFFENE Mitarbeiteranfrage für diese Person existiert — unabhängig davon, wie der
+      // Ticketstatus inzwischen weitergezogen ist (Entwurf/Prüfung/Versand).
+      const who = filter.status === 'waiting_for_kris' ? 'kris' : 'yusuf';
+      const srRows = await this.prisma.$queryRaw<Array<{ ticket_id: string }>>`SELECT DISTINCT ticket_id FROM cs_staff_requests WHERE org_id = ${orgId}::uuid AND status='open' AND assignee=${who} AND ticket_id IS NOT NULL`;
+      where.OR = [{ status: filter.status }, { id: { in: srRows.map((r) => r.ticket_id) } }];
+    } else if (filter.status === 'staff_open') {
+      // Alle Tickets mit IRGENDEINER offenen Mitarbeiteranfrage.
+      const srRows = await this.prisma.$queryRaw<Array<{ ticket_id: string }>>`SELECT DISTINCT ticket_id FROM cs_staff_requests WHERE org_id = ${orgId}::uuid AND status='open' AND ticket_id IS NOT NULL`;
+      where.id = { in: srRows.map((r) => r.ticket_id) };
     } else if (filter.status) {
       where.status = filter.status;
     } else {
-      // Standardliste zeigt NUR aktive/relevante Tickets — altersbedingt Ausgeschlossene nur über
-      // den expliziten Filter 'age_excluded'.
       where.status = { not: 'age_excluded' };
     }
     if (filter.assignee) where.assignee = filter.assignee;
     if (filter.q?.trim()) {
       const q = filter.q.trim();
-      where.OR = [
-        { ticketNo: { contains: q, mode: 'insensitive' } },
-        { subject: { contains: q, mode: 'insensitive' } },
-        { customerName: { contains: q, mode: 'insensitive' } },
-        { customerEmail: { contains: q, mode: 'insensitive' } },
+      const qOr = [
+        { ticketNo: { contains: q, mode: 'insensitive' } }, { subject: { contains: q, mode: 'insensitive' } },
+        { customerName: { contains: q, mode: 'insensitive' } }, { customerEmail: { contains: q, mode: 'insensitive' } },
         { orderNumber: { contains: q, mode: 'insensitive' } },
       ];
+      // Falls bereits eine OR-Bedingung gesetzt ist (z. B. Mitarbeiteranfrage-Sichtbarkeit),
+      // per AND kombinieren, statt sie zu überschreiben.
+      if (where.OR) { where.AND = [{ OR: where.OR }, { OR: qOr }]; delete where.OR; }
+      else where.OR = qOr;
     }
+    return where;
+  }
+
+  /** Paginierte Ticketliste (für Grokbots vollständige QC über ALLE Tickets). */
+  async listPaged(orgId: string, filter: { status?: string; assignee?: string; q?: string; limit?: number; offset?: number } = {}) {
+    const where = await this.buildListWhere(orgId, filter);
+    const take = Math.min(Math.max(filter.limit ?? 100, 1), 500);
+    const skip = Math.max(filter.offset ?? 0, 0);
+    const [items, total] = await Promise.all([
+      this.prisma.csTicket.findMany({ where, orderBy: { updatedAt: 'desc' }, take, skip }),
+      this.prisma.csTicket.count({ where }),
+    ]);
+    return { items, total, limit: take, offset: skip, nextOffset: skip + items.length < total ? skip + items.length : null };
+  }
+
+  async list(orgId: string, filter: { status?: string; assignee?: string; q?: string; limit?: number } = {}) {
+    const where = await this.buildListWhere(orgId, filter);
     return this.prisma.csTicket.findMany({ where, orderBy: { updatedAt: 'desc' }, take: Math.min(filter.limit ?? 100, 300) });
   }
 

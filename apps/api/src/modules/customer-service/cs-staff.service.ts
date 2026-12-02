@@ -3,10 +3,11 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuditService } from './cs-audit.service';
 import { CsAuthContext, CsBotContext } from './cs-auth';
 import { CsOrchestratorService } from './cs-orchestrator.service';
+import { CsOutlookService } from './cs-outlook.service';
 
 @Injectable()
 export class CsStaffService {
-  constructor(private readonly prisma: PrismaService, private readonly audit: CsAuditService, private readonly orchestrator: CsOrchestratorService) {}
+  constructor(private readonly prisma: PrismaService, private readonly audit: CsAuditService, private readonly orchestrator: CsOrchestratorService, private readonly outlook: CsOutlookService) {}
 
   /** Lea bereitet eine Mitarbeiteranfrage (Eskalation) vor. Erste Wiedervorlage nach firstReminderHours. */
   async create(bot: CsBotContext, input: { ticketId: string; assignee: string; reason?: string; summary?: string; customerHistory?: string; question?: string; urgency?: string }) {
@@ -43,6 +44,30 @@ export class CsStaffService {
     try {
       await this.orchestrator.enqueue(bot.orgId, { type: 'escalation_notify', targetRole: 'staff', ticketId: input.ticketId, dedupKey: `escalate:${input.ticketId}:req:${req.id}`, payload: { assignee: input.assignee, staffRequestId: req.id } });
     } catch { /* best-effort; der Scheduler holt fehlende Benachrichtigungen ohnehin nach */ }
+
+    // SICHERHEITSRELEVANT/DRINGEND (z. B. KC: Rauch, Brandgeruch, Überhitzung): SOFORT benachrichtigen,
+    // nicht erst im nächsten 5-Minuten-Takt. Best-effort; bei Erfolg wird der Queue-Auftrag abgeschlossen
+    // (kein Doppelversand). Fehlschlag → der Scheduler stellt regulär zu.
+    if (urgent && settings?.mode === 'production' && !settings?.killSwitch) {
+      const to = ['kris', 'yusuf', 'lager'].includes(input.assignee) ? `${input.assignee}@filapen.de` : null;
+      if (to) {
+        const from = process.env.CS_STAFF_NOTIFY_FROM || 'info@filapen.de';
+        const subject = `[DRINGEND – Kundenservice] ${ticket.ticketNo} — ${ticket.subject ?? 'Sicherheitsrelevanter Kundenfall'}`.slice(0, 250);
+        const body = [
+          `DRINGENDE Eskalation – bitte sofort prüfen.`, ``,
+          `Ticket: ${ticket.ticketNo}`, `Betreff: ${ticket.subject ?? '—'}`, `Kunde: ${ticket.customerEmail ?? '—'}`,
+          `Grund: ${input.reason ?? 'dringend'}`, input.question ? `\nFrage: ${input.question}` : ``, input.summary ? `\n${input.summary}` : ``, ``,
+          `Im Business Hub bearbeiten: https://business.filapen.de/customer-service/tickets/${input.ticketId}`,
+        ].join('\n');
+        try {
+          const r = await this.outlook.sendInternalMail(bot.orgId, from, to, subject, body);
+          if (r.sent) {
+            await this.prisma.csStaffRequest.update({ where: { id: req.id }, data: { notifiedAt: new Date(), notifiedTo: to, notifyError: null } }).catch(() => undefined);
+            await this.prisma.csBotTask.updateMany({ where: { orgId: bot.orgId, dedupKey: `escalate:${input.ticketId}:req:${req.id}`, status: 'queued' }, data: { status: 'done' } }).catch(() => undefined);
+          }
+        } catch { /* Scheduler stellt regulär zu */ }
+      }
+    }
 
     await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'staff_request.created', entityType: 'staff_request', entityId: req.id, ticketId: input.ticketId, summary: `${ticket.ticketNo} → ${input.assignee}` });
     return req;

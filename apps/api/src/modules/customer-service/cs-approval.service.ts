@@ -692,6 +692,46 @@ export class CsApprovalService {
     return { allowed: true, simulated, executionId: execId, realEffect, waitExemptionUsed: exemptionUsed, coveredClosed, checks };
   }
 
+  /**
+   * ABSCHLUSS OHNE ANTWORTBEDARF — Vorschlag durch Lea (z. B. automatische Benachrichtigung ohne
+   * Handlungsbedarf, bereits ausreichend beantwortete Mehrfachanfrage, laut KC keine Antwort nötig).
+   * Erzeugt eine UNABHÄNGIGE Grokbot-Prüfung (close_review) OHNE künstlichen Entwurf/E-Mail-Versand.
+   * Der bestehende Schutz gegen leere Review-Requests bei bereits versendeten Antworten bleibt unberührt
+   * (dies ist ein getrennter Pfad).
+   */
+  async proposeCloseReview(leaBot: CsBotContext, ticketId: string, input: { reason?: string; knowledgeRefs?: any }) {
+    if (leaBot.role !== 'lea') throw new ForbiddenException('Nur Lea darf einen Abschluss ohne Antwortbedarf vorschlagen');
+    const ticket = await this.prisma.csTicket.findFirst({ where: { id: ticketId, orgId: leaBot.orgId }, select: { id: true, ticketNo: true } });
+    if (!ticket) throw new NotFoundException('Ticket nicht gefunden');
+    const r = await this.orchestrator.enqueue(leaBot.orgId, { type: 'close_review', targetRole: 'grokbot', ticketId, dedupKey: `closereview:${ticketId}`, payload: { reason: input.reason ?? null, knowledgeRefs: input.knowledgeRefs ?? null } });
+    await this.prisma.csTicket.update({ where: { id: ticketId }, data: { status: 'waiting_for_review' } }).catch(() => undefined);
+    if (!r.deduplicated) await this.orchestrator.dispatchWebhook(leaBot.orgId, 'grokbot').catch(() => undefined);
+    await this.audit.log(leaBot.orgId, { actorType: 'bot', actorId: leaBot.botId, actorName: leaBot.name, action: 'ticket.close_proposed', entityType: 'ticket', entityId: ticketId, ticketId, summary: `${ticket.ticketNo}: Abschluss ohne Antwortbedarf vorgeschlagen (${input.reason ?? '—'})` });
+    return { ok: true, taskId: r.id };
+  }
+
+  /**
+   * Grokbots UNABHÄNGIGE Entscheidung über einen Abschluss ohne Antwortbedarf. approve=true →
+   * Ticket 'resolved' (Grund 'no_reply_needed'), offene Aufträge storniert; approve=false → zurück
+   * in die reguläre Bearbeitung (Lea erstellt eine echte Antwort). KEIN E-Mail-Versand in beiden Fällen.
+   */
+  async decideClose(grokBot: CsBotContext, input: { ticketId: string; approve: boolean; notes?: string; knowledgeRefs?: any }) {
+    if (grokBot.role !== 'grokbot') throw new ForbiddenException('Nur Grokbot darf diese Prüfung abschließen');
+    const ticket = await this.prisma.csTicket.findFirst({ where: { id: input.ticketId, orgId: grokBot.orgId }, select: { id: true, ticketNo: true } });
+    if (!ticket) throw new NotFoundException('Ticket nicht gefunden');
+    if (input.approve) {
+      await this.prisma.csTicket.update({ where: { id: input.ticketId }, data: { status: 'resolved', resolvedAt: new Date(), resolvedReason: 'no_reply_needed' } });
+      await this.prisma.csBotTask.updateMany({ where: { orgId: grokBot.orgId, ticketId: input.ticketId, status: { in: ['queued', 'claimed', 'processing'] } }, data: { status: 'cancelled', lastError: 'closed_no_reply' } }).catch(() => undefined);
+      await this.audit.log(grokBot.orgId, { actorType: 'bot', actorId: grokBot.botId, actorName: grokBot.name, action: 'ticket.closed_no_reply', entityType: 'ticket', entityId: input.ticketId, ticketId: input.ticketId, summary: `${ticket.ticketNo}: ohne Antwortbedarf abgeschlossen${input.notes ? ` — ${input.notes}` : ''}`, metadata: { knowledgeRefs: input.knowledgeRefs ?? null } });
+    } else {
+      await this.prisma.csTicket.update({ where: { id: input.ticketId }, data: { status: 'in_progress' } }).catch(() => undefined);
+      const r = await this.orchestrator.enqueue(grokBot.orgId, { type: 'draft_request', targetRole: 'lea', ticketId: input.ticketId, dedupKey: `draftreq:${input.ticketId}`, payload: { trigger: 'close_rejected' } });
+      if (!r.deduplicated) await this.orchestrator.dispatchWebhook(grokBot.orgId, 'lea').catch(() => undefined);
+      await this.audit.log(grokBot.orgId, { actorType: 'bot', actorId: grokBot.botId, actorName: grokBot.name, action: 'ticket.close_rejected', entityType: 'ticket', entityId: input.ticketId, ticketId: input.ticketId, summary: `${ticket.ticketNo}: Abschluss abgelehnt — reguläre Antwort nötig${input.notes ? ` (${input.notes})` : ''}` });
+    }
+    return { ok: true, decision: input.approve ? 'closed' : 'needs_answer' };
+  }
+
   /** Legt bei einer Eskalation ein nachvollziehbares Staff-Request an (idempotent je Ticket+Empfänger+offen). */
   private async ensureEscalationStaffRequest(bot: { orgId: string; botId: string; name: string }, ticketId: string, assignee: string, reason: string, correctionNotes: string | null, draft?: { id: string; draftGroupId: string; versionNum: number }): Promise<string | null> {
     try {

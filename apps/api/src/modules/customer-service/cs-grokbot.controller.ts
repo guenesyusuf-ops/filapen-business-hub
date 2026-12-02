@@ -55,10 +55,19 @@ export class CsGrokbotController {
   }
 
   @Get('tasks')
-  async listTasks(@Headers('authorization') a: string, @Query('status') status?: string) {
+  async listTasks(@Headers('authorization') a: string, @Query('status') status?: string, @Query('limit') limit?: string, @Query('offset') offset?: string) {
     const c = await this.ctx(a);
     this.botAuth.assertScope(c, 'draft:read');
-    return this.orchestrator.list(c.orgId, { targetRole: 'grokbot', status });
+    // Paginierbar (behebt die 100er-Grenze). Ohne Parameter wie bisher (erste Seite).
+    return this.orchestrator.listPaged(c.orgId, { targetRole: 'grokbot', status, limit: limit ? parseInt(limit, 10) : undefined, offset: offset ? parseInt(offset, 10) : undefined });
+  }
+
+  /** Paginierte Ticketliste — damit Grokbot im Rahmen seiner QC SÄMTLICHE Tickets prüfen kann. */
+  @Get('tickets')
+  async listTickets(@Headers('authorization') a: string, @Query('status') status?: string, @Query('q') q?: string, @Query('limit') limit?: string, @Query('offset') offset?: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'draft:read');
+    return this.tickets.listPaged(c.orgId, { status, q, limit: limit ? parseInt(limit, 10) : undefined, offset: offset ? parseInt(offset, 10) : undefined });
   }
 
   @Post('tasks/:id/ack')
@@ -121,6 +130,14 @@ export class CsGrokbotController {
     const c = await this.ctx(a);
     this.botAuth.assertScope(c, 'approve');
     return this.approvals.submitDecision(c, body);
+  }
+
+  /** Unabhängige Entscheidung über einen Abschluss OHNE Antwortbedarf (kein Entwurf, kein Versand). */
+  @Post('close-decisions')
+  async decideClose(@Headers('authorization') a: string, @Body() body: { ticketId: string; approve: boolean; notes?: string; knowledgeRefs?: any }) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'approve');
+    return this.approvals.decideClose(c, { ticketId: body?.ticketId, approve: !!body?.approve, notes: body?.notes, knowledgeRefs: body?.knowledgeRefs });
   }
 
   @Post('reports')

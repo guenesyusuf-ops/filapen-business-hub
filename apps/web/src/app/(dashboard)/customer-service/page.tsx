@@ -159,7 +159,7 @@ export default function CsDashboardPage() {
             <Tile label="Wartet auf Kris" value={m.waitingForKris} onClick={() => go('waiting_for_kris')} />
             <Tile label="Abgelehnte Entwürfe" value={m.revisionTickets} tone={m.revisionTickets ? 'warn' : 'default'} onClick={() => go('revision_required')} />
             <Tile label="Freigegebene Antworten" value={m.approvedResponses} tone="ok" />
-            <Tile label="Offene Mitarbeiteranfragen" value={m.overdueStaffRequests} tone={m.overdueStaffRequests ? 'warn' : 'default'} onClick={() => router.push('/customer-service/staff-requests')} />
+            <Tile label="Offene Mitarbeiteranfragen" value={m.openStaffRequests ?? m.overdueStaffRequests} tone={(m.openStaffRequests ?? m.overdueStaffRequests) ? 'warn' : 'default'} onClick={() => router.push('/customer-service/staff-requests')} />
             <Tile label="Überfällige Wiedervorlagen" value={m.overdueStaffRequests} tone={m.overdueStaffRequests ? 'crit' : 'default'} onClick={() => router.push('/customer-service/followups')} />
             <Tile label="Blockierte Aktionen" value={m.blockedActions} tone={m.blockedActions ? 'crit' : 'default'} onClick={() => go('blocked')} />
             <Tile label="Technische Fehler" value={m.technicalErrors} tone={m.technicalErrors ? 'crit' : 'default'} />
