@@ -86,12 +86,13 @@ export class CsSchedulerService {
     // Selbstheilung: Tickets, die ohne prüfbaren Entwurf in 'Wartet auf Grokbot/Versand' hängen,
     // aber bereits erfolgreich beantwortet wurden → korrekten Status wiederherstellen.
     const reconciled = await this.reconcileStuckTickets(orgId).catch(() => ({ reconciled: 0 }));
+    const outboundBackfill = await this.backfillOutboundMessages(orgId).catch(() => ({ created: 0, candidates: 0 }));
     // PUMPE: beide Rollen bis zur freien Kapazität wecken, solange fällige Aufträge warten —
     // auch solche aus früheren Takten, die nie abgeholt wurden (behebt liegengebliebene Freigaben).
     const pumpLea = await this.orchestrator.pumpRole(orgId, 'lea').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const pumpGrok = await this.orchestrator.pumpRole(orgId, 'grokbot').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, aged, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, pumpLea, pumpGrok, backlog, dailyReport };
+    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, aged, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, outboundBackfill, pumpLea, pumpGrok, backlog, dailyReport };
   }
 
   /**
@@ -163,6 +164,31 @@ export class CsSchedulerService {
     await this.prisma.csTicket.updateMany({ where: { id: { in: ids } }, data: { status: 'age_excluded' } });
     await this.audit.log(orgId, { actorType: 'system', action: 'ticket.age_excluded', entityType: 'ticket', summary: `${ids.length} Ticket(s) wegen Altersgrenze (>${CS_MAX_TICKET_AGE_DAYS} Tage) ausgeschlossen; ${canc.count} Auftrag/Aufträge storniert, ${inv.count} Freigabe(n) entwertet` });
     return { excluded: ids.length, cancelledTasks: canc.count, invalidatedApprovals: inv.count };
+  }
+
+  /**
+   * Nachtrag: tatsächlich versendete Antworten, die VOR Einführung der Verlauf-Protokollierung
+   * gesendet wurden, als AUSGEHENDE Nachricht nachtragen — ausschließlich aus dem tatsächlich
+   * gesendeten Entwurf (status='sent') und den vorhandenen Versanddaten. KEINE erfundenen Inhalte,
+   * KEIN erneuter Versand. Idempotent (nur wo noch keine ausgehende Nachricht existiert).
+   */
+  async backfillOutboundMessages(orgId: string) {
+    const rows = await this.prisma.$queryRaw<Array<{ ticket_id: string; completed_at: Date | null; detail: any; mailbox: string | null }>>`
+      SELECT e.ticket_id, e.completed_at, e.detail, t.mailbox
+      FROM cs_executions e JOIN cs_tickets t ON t.id = e.ticket_id
+      WHERE e.org_id = ${orgId}::uuid AND e.action_type='send_email' AND e.status='succeeded' AND e.simulated = false
+        AND NOT EXISTS (SELECT 1 FROM cs_ticket_messages m WHERE m.ticket_id = e.ticket_id AND m.direction='outbound')
+      ORDER BY e.completed_at ASC LIMIT 150`;
+    let created = 0;
+    for (const r of rows) {
+      const draft = await this.prisma.csDraft.findFirst({ where: { orgId, ticketId: r.ticket_id, status: 'sent' }, orderBy: { createdAt: 'desc' }, select: { subject: true, body: true } });
+      if (!draft) continue; // kein gesendeter Entwurf belegbar → nichts erfinden
+      const msgId = (r.detail as any)?.result?.sentMessageId ?? null;
+      await this.prisma.csTicketMessage.create({ data: { orgId, ticketId: r.ticket_id, direction: 'outbound', author: 'bot', fromAddress: r.mailbox ?? null, externalMessageId: msgId, subject: draft.subject ?? null, body: draft.body ?? null, receivedAt: r.completed_at ?? new Date() } }).catch(() => undefined);
+      created++;
+    }
+    if (created) await this.audit.log(orgId, { actorType: 'system', action: 'email.outbound_backfilled', entityType: 'email', summary: `${created} frühere versendete Antwort(en) im Verlauf nachgetragen` });
+    return { created, candidates: rows.length };
   }
 
   async ensureStaffNotifications(orgId: string) {

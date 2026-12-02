@@ -8,6 +8,32 @@ import { PrismaService } from '../../prisma/prisma.service';
  * → es wird automatisch wieder bearbeitbar.
  */
 export const CS_MAX_TICKET_AGE_DAYS = Math.max(1, parseInt(process.env.CS_MAX_TICKET_AGE_DAYS ?? '30', 10) || 30);
+
+/**
+ * TECHNISCHE/Benachrichtigungs-Absender, über die NICHT gruppiert werden darf (sonst würden
+ * UNTERSCHIEDLICHE Kunden/Vorgänge anhand einer gemeinsamen Maschinenadresse zusammengeführt —
+ * z. B. mailer@shopify.com, Facebook-/Alibaba-/Marktplatz-Benachrichtigungen). Betrifft die
+ * Zusammengehörigkeits-Abfrage (related), den Einzel-Flug je Kunde und die Mehrfachantwort-Gruppierung.
+ */
+const TECH_SENDER_DOMAINS = [
+  'shopify.com', 'alibaba.com', 'aliexpress.com', 'facebookmail.com', 'facebook.com', 'support.facebook.com',
+  'kaufland-marketplace.com', 'kaufland.de', 'stripe.com', 'amazon.com', 'amazon.de', 'ebay.com', 'ebay.de',
+  'paypal.com', 'paypal.de', 'google.com', 'klarna.com', 'otto.market', 'otto.de',
+];
+const TECH_LOCAL_PARTS = ['noreply', 'no-reply', 'donotreply', 'do-not-reply', 'notification', 'notifications', 'mailer', 'mailer-daemon', 'postmaster', 'bounce', 'bounces', 'maildaemon'];
+export function isTechnicalSender(email?: string | null): boolean {
+  if (!email) return true;
+  const e = email.toLowerCase().trim();
+  const at = e.indexOf('@');
+  if (at < 0) return true;
+  const local = e.slice(0, at);
+  const domain = e.slice(at + 1);
+  if (TECH_SENDER_DOMAINS.some((d) => domain === d || domain.endsWith('.' + d))) return true;
+  if (TECH_LOCAL_PARTS.some((p) => local === p || local.startsWith(p + '+') || local.startsWith(p + '-') || local.startsWith(p + '.'))) return true;
+  if (local.startsWith('case+') || local.startsWith('case++')) return true; // Facebook-Support-Cases
+  if (domain.includes('marketplace') || domain.startsWith('notice.') || domain.startsWith('service.') || domain.startsWith('mail.') || domain.startsWith('email.')) return true;
+  return false;
+}
 export function ticketAgeCutoff(): Date {
   return new Date(Date.now() - CS_MAX_TICKET_AGE_DAYS * 86400000);
 }

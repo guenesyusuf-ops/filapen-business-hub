@@ -1,9 +1,12 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuditService } from './cs-audit.service';
-import { ticketAgeCutoff } from './cs-wait.util';
+import { ticketAgeCutoff, isTechnicalSender } from './cs-wait.util';
 
-const LEASE_MS = 5 * 60 * 1000; // Bearbeitungs-Lease; danach wird der Auftrag wieder vergeben.
+// Bearbeitungs-Lease: externe Bot-Läufe (LLM) können länger dauern; 10 Min reduziert unnötige
+// Neueinreihungen durch Lease-Ablauf. Doppelverarbeitung ist ohnehin durch Idempotenz
+// (idempotencyKey) + atomaren Freigabe-Verbrauch ausgeschlossen. Per Env übersteuerbar.
+const LEASE_MS = Math.max(1, parseInt(process.env.CS_LEASE_MINUTES ?? '10', 10) || 10) * 60 * 1000;
 const BACKOFF_BASE_MS = 30 * 1000; // exponentielles Backoff bei Wiederholung.
 // Kapazitätssteuerung: höchstens so viele gleichzeitig in Bearbeitung befindliche Aufträge
 // je Rolle. Der Webhook ist nur ein inhaltsloser „Arbeit vorhanden"-Weckruf; der Bot zieht
@@ -122,8 +125,11 @@ export class CsOrchestratorService {
     // In-flight: Ticket mit laufendem Entwurf ODER durch einen laufenden gemeinsamen Entwurf abgedeckt.
     const inFlight = new Set<string>();
     for (const d of inflightDrafts) { inFlight.add(d.ticketId); for (const c of (d.coveredTicketIds ?? [])) inFlight.add(c); }
+    // Einzel-Flug je Kunde NUR über echte Kundenadressen. Technische/Benachrichtigungs-Absender
+    // (z. B. mailer@shopify.com, 217 Tickets) würden sonst 217 unabhängige Vorgänge zu EINEM Kunden
+    // serialisieren → je Ticket ein eigener Schlüssel.
     const custKey = (t: { mailbox: string | null; customerEmail: string | null; id: string }) =>
-      t.customerEmail ? `${(t.mailbox ?? '').toLowerCase()}|${t.customerEmail.toLowerCase()}` : `tid:${t.id}`;
+      t.customerEmail && !isTechnicalSender(t.customerEmail) ? `${(t.mailbox ?? '').toLowerCase()}|${t.customerEmail.toLowerCase()}` : `tid:${t.id}`;
     const seenCustomers = new Set<string>();
     let activated = 0;
     for (const t of tickets) {

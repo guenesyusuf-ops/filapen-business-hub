@@ -6,6 +6,8 @@ import { CsTicketService } from './cs-ticket.service';
 import { CsReportService } from './cs-report.service';
 import { CsService } from './cs.service';
 import { CsOrchestratorService } from './cs-orchestrator.service';
+import { CsStaffService } from './cs-staff.service';
+import { CsShopifyService } from './cs-shopify.service';
 
 /**
  * Grokbot (unabhängige Qualitätskontrolle + Berichte). Rolle "grokbot".
@@ -23,6 +25,8 @@ export class CsGrokbotController {
     private readonly reports: CsReportService,
     private readonly cs: CsService,
     private readonly orchestrator: CsOrchestratorService,
+    private readonly staff: CsStaffService,
+    private readonly shopify: CsShopifyService,
   ) {}
 
   private async ctx(authHeader: string) {
@@ -130,6 +134,37 @@ export class CsGrokbotController {
     const c = await this.ctx(a);
     this.botAuth.assertScope(c, 'approve');
     return this.approvals.submitDecision(c, body);
+  }
+
+  /** Freigabe zurückziehen (vor Versand) — Schutz vor (Doppel-)Versand. */
+  @Post('approvals/:id/revoke')
+  async revokeApproval(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: { reason?: string }) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'approve');
+    return this.approvals.revokeApproval(c, id, body?.reason);
+  }
+
+  /** Alle offenen Mitarbeiteranfragen paginiert (für die unabhängige QC). */
+  @Get('staff-requests')
+  async staffRequests(@Headers('authorization') a: string, @Query('assignee') assignee?: string, @Query('status') status?: string, @Query('limit') limit?: string, @Query('offset') offset?: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'draft:read');
+    return this.staff.listPaged(c.orgId, { assignee, status, limit: limit ? parseInt(limit, 10) : undefined, offset: offset ? parseInt(offset, 10) : undefined });
+  }
+
+  /** Shopify-Bestellungen (nur lesend) — damit Grokbot Bestellpositionen unabhängig verifizieren kann. */
+  @Get('shopify/orders')
+  async shopifyOrders(@Headers('authorization') a: string, @Query('orderNumber') orderNumber?: string, @Query('email') email?: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'draft:read');
+    return this.shopify.findOrders(c.orgId, { orderNumber, email });
+  }
+
+  @Get('shopify/order-status')
+  async shopifyOrderStatus(@Headers('authorization') a: string, @Query('orderExternalId') orderExternalId: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'draft:read');
+    return this.shopify.getOrderStatus(c.orgId, orderExternalId);
   }
 
   /** Unabhängige Entscheidung über einen Abschluss OHNE Antwortbedarf (kein Entwurf, kein Versand). */

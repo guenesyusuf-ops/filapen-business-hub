@@ -80,6 +80,19 @@ export class CsStaffService {
     return this.prisma.csStaffRequest.findMany({ where, orderBy: [{ urgency: 'desc' }, { createdAt: 'asc' }] });
   }
 
+  /** Paginierte Liste (für Grokbots vollständige QC über ALLE offenen Mitarbeiteranfragen). */
+  async listPaged(orgId: string, filter: { assignee?: string; status?: string; limit?: number; offset?: number } = {}) {
+    const where: any = { orgId, status: filter.status ?? 'open' };
+    if (filter.assignee) where.assignee = filter.assignee;
+    const take = Math.min(Math.max(filter.limit ?? 100, 1), 500);
+    const skip = Math.max(filter.offset ?? 0, 0);
+    const [items, total] = await Promise.all([
+      this.prisma.csStaffRequest.findMany({ where, orderBy: [{ urgency: 'desc' }, { createdAt: 'asc' }], take, skip }),
+      this.prisma.csStaffRequest.count({ where }),
+    ]);
+    return { items, total, limit: take, offset: skip, nextOffset: skip + items.length < total ? skip + items.length : null };
+  }
+
   /** Mitarbeiter (Hub) beantwortet. Antwort wird dem Ticket zugeordnet, Wiedervorlagen storniert. */
   async answer(ctx: CsAuthContext, id: string, answer: string) {
     const req = await this.prisma.csStaffRequest.findFirst({ where: { id, orgId: ctx.orgId } });

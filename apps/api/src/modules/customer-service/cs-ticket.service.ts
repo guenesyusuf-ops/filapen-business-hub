@@ -1,7 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuditService } from './cs-audit.service';
-import { ticketAgeCutoff } from './cs-wait.util';
+import { ticketAgeCutoff, isTechnicalSender } from './cs-wait.util';
 
 const STATUSES = [
   'new', 'in_progress', 'waiting_for_review', 'revision_required', 'approved',
@@ -194,9 +194,12 @@ export class CsTicketService {
   async relatedCases(orgId: string, ticketId: string) {
     const t = await this.prisma.csTicket.findFirst({ where: { id: ticketId, orgId }, select: { id: true, customerEmail: true, orderNumber: true, externalThreadId: true } });
     if (!t) throw new NotFoundException('Ticket nicht gefunden');
-    const email = t.customerEmail?.toLowerCase() ?? null;
+    const rawEmail = t.customerEmail?.toLowerCase() ?? null;
+    // Über eine TECHNISCHE/Benachrichtigungs-Absenderadresse (z. B. mailer@shopify.com) NICHT gruppieren —
+    // sonst würden unterschiedliche Kunden/Vorgänge fälschlich zusammengeführt. Dann nur über Bestellnummer.
+    const email = rawEmail && !isTechnicalSender(rawEmail) ? rawEmail : null;
     const order = t.orderNumber ?? null;
-    if (!email && !order) return { ticketId, customerEmail: email, orderNumber: order, siblings: [] as any[] };
+    if (!email && !order) return { ticketId, customerEmail: rawEmail, orderNumber: order, siblings: [] as any[] };
     const or: any[] = [];
     if (email) or.push({ customerEmail: { equals: email, mode: 'insensitive' } });
     if (order) or.push({ orderNumber: order });
@@ -223,7 +226,7 @@ export class CsTicketService {
       for (const m of mains) mainMap.set(m.id, { ticketNo: m.ticketNo, sentAt: sendAt.get(m.id) ?? null });
     }
     return {
-      ticketId, customerEmail: email, orderNumber: order,
+      ticketId, customerEmail: rawEmail, orderNumber: order,
       siblings: siblings.map((s) => {
         const a = sentByTicket.get(s.id);
         const coveredBy = s.resolvedByTicketId ? mainMap.get(s.resolvedByTicketId) ?? null : null;

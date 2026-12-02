@@ -9,7 +9,7 @@ import { CsOrchestratorService } from './cs-orchestrator.service';
 import { CsOutlookService } from './cs-outlook.service';
 import { CsShopifyService } from './cs-shopify.service';
 import { computeKcReleaseSignature } from '../knowledge-center/kc-release.util';
-import { waitAnchorsByTicket, ticketAgeCutoff } from './cs-wait.util';
+import { waitAnchorsByTicket, ticketAgeCutoff, isTechnicalSender } from './cs-wait.util';
 
 const DECISIONS = ['approved', 'revision_required', 'escalate_kris', 'escalate_yusuf', 'blocked'];
 const ACTION_INTEGRATION: Record<string, string> = {
@@ -483,7 +483,11 @@ export class CsApprovalService {
     // Die fachliche „gleiche Frage?"-Beurteilung treffen Lea/Grokbot über das Knowledge Center (KC-0182).
     const distinctConcern = conds.some((c: any) => c?.type === 'distinct_concern');
     let concernKey: string | null = null;
-    if (input.actionType === 'send_email' && ticket!.customerEmail && !distinctConcern) {
+    // Über eine TECHNISCHE Absenderadresse OHNE Bestellnummer NICHT gruppieren (sonst würden
+    // unterschiedliche Vorgänge, z. B. 217 Shopify-Benachrichtigungen, fälschlich als „bereits
+    // beantwortet" blockiert). Mit echter Bestellnummer bleibt die Gruppierung zulässig.
+    const concernGroupable = !isTechnicalSender(ticket!.customerEmail) || !!ticket!.orderNumber;
+    if (input.actionType === 'send_email' && ticket!.customerEmail && !distinctConcern && concernGroupable) {
       const email = ticket!.customerEmail.toLowerCase();
       const order = ticket!.orderNumber ?? '';
       const concernTickets = await this.prisma.csTicket.findMany({ where: { orgId: bot.orgId, customerEmail: { equals: email, mode: 'insensitive' }, orderNumber: ticket!.orderNumber ?? null }, select: { id: true } });
@@ -730,6 +734,23 @@ export class CsApprovalService {
       await this.audit.log(grokBot.orgId, { actorType: 'bot', actorId: grokBot.botId, actorName: grokBot.name, action: 'ticket.close_rejected', entityType: 'ticket', entityId: input.ticketId, ticketId: input.ticketId, summary: `${ticket.ticketNo}: Abschluss abgelehnt — reguläre Antwort nötig${input.notes ? ` (${input.notes})` : ''}` });
     }
     return { ok: true, decision: input.approve ? 'closed' : 'needs_answer' };
+  }
+
+  /**
+   * Freigabe ZURÜCKZIEHEN (Grokbot) — VOR dem Versand. Entwertet die Freigabe und stoppt laufende
+   * Ausführungsprüfungen, damit keine (auch keine gemeinsame) Antwort mehr versendet wird. Bereits
+   * VERWENDETE Freigaben (Versand erfolgt) können NICHT zurückgezogen werden — kein erneuter Versand.
+   */
+  async revokeApproval(grokBot: CsBotContext, approvalId: string, reason?: string) {
+    if (grokBot.role !== 'grokbot') throw new ForbiddenException('Nur Grokbot darf eine Freigabe zurückziehen');
+    const a = await this.prisma.csApproval.findFirst({ where: { id: approvalId, orgId: grokBot.orgId }, select: { id: true, ticketId: true, valid: true, usedAt: true, draftGroupId: true } });
+    if (!a) throw new NotFoundException('Freigabe nicht gefunden');
+    if (a.usedAt) return { ok: false, reason: 'already_used', message: 'Freigabe bereits verwendet (Antwort versendet) — kein Rückzug, kein erneuter Versand.' };
+    const upd = await this.prisma.csApproval.updateMany({ where: { id: approvalId, valid: true, usedAt: null }, data: { valid: false, invalidatedReason: reason ? `revoked:${reason}`.slice(0, 120) : 'revoked_by_grokbot' } });
+    // Laufende Ausführungsprüfungen und fällige Versandaufträge dieses Tickets stoppen (Doppelversandschutz).
+    await this.prisma.csBotTask.updateMany({ where: { orgId: grokBot.orgId, ticketId: a.ticketId, type: { in: ['execute_check', 'decision_ready'] }, status: { in: ['queued', 'claimed', 'processing'] } }, data: { status: 'cancelled', lastError: 'approval_revoked' } }).catch(() => undefined);
+    await this.audit.log(grokBot.orgId, { actorType: 'bot', actorId: grokBot.botId, actorName: grokBot.name, action: 'approval.revoked', entityType: 'approval', entityId: approvalId, ticketId: a.ticketId, summary: `Freigabe zurückgezogen${reason ? `: ${reason}` : ''}` });
+    return { ok: upd.count === 1, revoked: upd.count === 1, alreadyInvalid: upd.count === 0 };
   }
 
   /** Legt bei einer Eskalation ein nachvollziehbares Staff-Request an (idempotent je Ticket+Empfänger+offen). */
