@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Headers, Param, Post, Query, Res, StreamableFile, NotFoundException } from '@nestjs/common';
+import { Body, Controller, Get, Headers, Param, Post, Query, Res, StreamableFile, NotFoundException, BadRequestException } from '@nestjs/common';
 import type { Response } from 'express';
 import { AuthService } from '../auth/auth.service';
 import { CsAttachmentService } from './cs-attachment.service';
@@ -141,6 +141,31 @@ export class CustomerServiceController {
   async staffRequests(@Headers('authorization') a: string, @Query('assignee') assignee?: string, @Query('status') status?: string) {
     const { orgId } = extractAuthContext(a, this.auth);
     return this.staff.listOpen(orgId, { assignee, status });
+  }
+
+  /** Mitarbeiteranfrage weiterleiten / Zuständigkeit ändern (Priorität 5) — Owner/Admin. Keine E-Mail, keine Kundenantwort. */
+  @Post('staff-requests/:id/reassign')
+  async reassignStaffRequest(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: { assignee: string }) {
+    const ctx = extractAuthContext(a, this.auth);
+    assertOwnerOrAdmin(ctx.role);
+    return this.staff.reassign(ctx, id, body?.assignee);
+  }
+
+  /** Ticketzuständigkeit ändern (auch ohne offene Mitarbeiteranfrage) — Owner/Admin. Keine E-Mail, keine Kundenantwort. */
+  @Post('tickets/:id/assign')
+  async assignTicket(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: { assignee: string }) {
+    const ctx = extractAuthContext(a, this.auth);
+    assertOwnerOrAdmin(ctx.role);
+    const assignee = body?.assignee;
+    if (!['kris', 'yusuf', 'lager'].includes(assignee)) throw new BadRequestException('Ungültiger Empfänger (zulässig: kris, yusuf, lager)');
+    const t = await this.prisma.csTicket.findFirst({ where: { id, orgId: ctx.orgId }, select: { id: true, status: true, ticketNo: true, assignee: true } });
+    if (!t) throw new NotFoundException('Ticket nicht gefunden');
+    const newStatus = assignee === 'kris' ? 'waiting_for_kris' : assignee === 'yusuf' ? 'waiting_for_yusuf' : t.status;
+    await this.prisma.csTicket.update({ where: { id }, data: { assignee, status: newStatus } });
+    // Offene Mitarbeiteranfrage(n) des Tickets mitnehmen (Verlauf bleibt erhalten).
+    await this.prisma.csStaffRequest.updateMany({ where: { orgId: ctx.orgId, ticketId: id, status: 'open' }, data: { assignee } });
+    await this.audit.log(ctx.orgId, { actorType: 'user', actorId: ctx.userId, actorName: ctx.name, action: 'ticket.reassigned', entityType: 'ticket', entityId: id, ticketId: id, summary: `${t.ticketNo}: Zuständigkeit ${t.assignee ?? '—'} → ${assignee} (durch ${ctx.name ?? ctx.email})`, metadata: { from: t.assignee ?? null, to: assignee } });
+    return { ok: true, assignee };
   }
 
   @Post('staff-requests/:id/answer')

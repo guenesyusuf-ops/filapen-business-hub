@@ -7,7 +7,7 @@ import { CsReportService } from './cs-report.service';
 import { CsOutlookService } from './cs-outlook.service';
 import { CsAttachmentService } from './cs-attachment.service';
 import { CsAuditService } from './cs-audit.service';
-import { waitAnchorsByTicket, ticketAgeCutoff, CS_MAX_TICKET_AGE_DAYS, isRecheckableBlockReason } from './cs-wait.util';
+import { waitAnchorsByTicket, ticketAgeCutoff, CS_MAX_TICKET_AGE_DAYS, isRecheckableBlockReason, MARKETING_MAILBOX, extractCustomerEmailFromText } from './cs-wait.util';
 
 /**
  * Zeitgesteuerte Absicherung der Auftragssteuerung (Phase 1D, Punkt 6).
@@ -73,6 +73,7 @@ export class CsSchedulerService {
     const aged = await this.excludeAgedTickets(orgId).catch(() => ({ excluded: 0, cancelledTasks: 0, invalidatedApprovals: 0 }));
     // Überholte Mitarbeiteranfragen (Ticket >30 Tage/ausgeschlossen) aus der aktiven Aufgabenliste nehmen.
     const staffObsolete = await this.obsoleteStaleStaffRequests(orgId).catch(() => ({ obsoleted: 0 }));
+    const contactFix = await this.fixContactFormCustomers(orgId).catch(() => ({ checked: 0, fixed: 0 }));
     const dueExecutions = await this.enqueueDueExecutions(orgId);
     // Posteingang abrufen — intern streng gated (nur Produktiv + freigeschaltet).
     const inbox = await this.outlook.ingestInbox(orgId).catch(() => ({ ingested: 0, reason: 'error' }));
@@ -98,7 +99,7 @@ export class CsSchedulerService {
     const pumpLea = await this.orchestrator.pumpRole(orgId, 'lea').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const pumpGrok = await this.orchestrator.pumpRole(orgId, 'grokbot').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
+    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, contactFix, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
   }
 
   /**
@@ -170,6 +171,33 @@ export class CsSchedulerService {
     await this.prisma.csTicket.updateMany({ where: { id: { in: ids } }, data: { status: 'age_excluded' } });
     await this.audit.log(orgId, { actorType: 'system', action: 'ticket.age_excluded', entityType: 'ticket', summary: `${ids.length} Ticket(s) wegen Altersgrenze (>${CS_MAX_TICKET_AGE_DAYS} Tage) ausgeschlossen; ${canc.count} Auftrag/Aufträge storniert, ${inv.count} Freigabe(n) entwertet` });
     return { excluded: ids.length, cancelledTasks: canc.count, invalidatedApprovals: inv.count };
+  }
+
+  /**
+   * KONTAKTFORMULAR-KUNDENZUORDNUNG (Priorität 7): bereits importierte Tickets mit technischem
+   * Absender (z. B. mailer@shopify.com) auf die ECHTE Kundenadresse aus dem Formular-Body korrigieren.
+   * Verbessert Zuordnung, Zusammengehörigkeit und die exakte Kundenantwort-Erkennung. Verlauf bleibt.
+   */
+  async fixContactFormCustomers(orgId: string, max = 25) {
+    const cutoff = ticketAgeCutoff();
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; customer_email: string }>>`
+      SELECT t.id, t.customer_email FROM cs_tickets t
+      WHERE t.org_id = ${orgId}::uuid AND t.channel = 'email' AND t.customer_email IS NOT NULL
+        AND t.last_customer_message_at >= ${cutoff} AND t.status <> 'age_excluded'
+        AND (t.customer_email ILIKE '%@shopify.com' OR t.customer_email ILIKE 'mailer@%' OR t.customer_email ILIKE 'noreply@%' OR t.customer_email ILIKE 'no-reply@%')
+      ORDER BY t.updated_at DESC
+      LIMIT ${max}`;
+    let fixed = 0;
+    for (const r of rows) {
+      const msg = await this.prisma.csTicketMessage.findFirst({ where: { orgId, ticketId: r.id, direction: 'inbound' }, orderBy: { receivedAt: 'asc' }, select: { body: true } });
+      const real = extractCustomerEmailFromText(msg?.body);
+      if (real && real !== (r.customer_email ?? '').toLowerCase()) {
+        await this.prisma.csTicket.update({ where: { id: r.id }, data: { customerEmail: real } }).catch(() => undefined);
+        await this.audit.log(orgId, { actorType: 'system', action: 'ticket.contact_form_customer_fixed', entityType: 'ticket', entityId: r.id, ticketId: r.id, summary: `Kontaktformular: echte Kundenadresse zugeordnet (${real})` });
+        fixed++;
+      }
+    }
+    return { checked: rows.length, fixed };
   }
 
   /**
@@ -317,9 +345,10 @@ export class CsSchedulerService {
         orgId, decision: 'approved', valid: true, usedAt: null,
         ...(live ? {} : { ticket: { is: { simulated: true } } }),
       },
-      select: { id: true, ticketId: true, draftId: true, waitExemption: true, ticket: { select: { id: true, lastCustomerMessageAt: true, firstMessageAt: true, createdAt: true, resolvedAt: true } } },
+      select: { id: true, ticketId: true, draftId: true, waitExemption: true, ticket: { select: { id: true, mailbox: true, lastCustomerMessageAt: true, firstMessageAt: true, createdAt: true, resolvedAt: true } } },
       take: 200,
     });
+    const marketingPaused = !!s?.marketingPaused;
 
     // Wartezeit-Anker (erste noch unbeantwortete Kundennachricht) — DIESELBE Grundlage wie die
     // Freigabekontrolle (cs-approval.requestExecution über waitAnchorsByTicket).
@@ -334,6 +363,8 @@ export class CsSchedulerService {
       // führen zu KEINER Ausführung (werden separat ausgeschlossen).
       const lcmAge = a.ticket?.lastCustomerMessageAt ? new Date(a.ticket.lastCustomerMessageAt).getTime() : 0;
       if (lcmAge < ageCutMs) continue;
+      // Marketing-Postfach pausiert → keine Versandprüfung/kein Versand für marketing@-Tickets.
+      if (marketingPaused && (a.ticket?.mailbox ?? '').toLowerCase() === MARKETING_MAILBOX) continue;
       // Wartezeit ab der ERSTEN noch unbeantworteten Kundennachricht (nicht der letzten).
       // Folgefragen setzen die Frist nicht zurück. Wartezeit-Ausnahme → sofort fällig.
       const ref = a.ticket ? anchors.get(a.ticket.id) ?? null : null;

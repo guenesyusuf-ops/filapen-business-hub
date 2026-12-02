@@ -81,6 +81,28 @@ export class CsStaffService {
     return req;
   }
 
+  /**
+   * Zuständigkeit einer Mitarbeiteranfrage ändern / weiterleiten (Priorität 5). Owner/Admin.
+   * Verlauf bleibt vollständig erhalten (nur assignee wird geändert). Die Anfrage erscheint danach in der
+   * Aufgabenübersicht des neuen Zuständigen und verschwindet aus der bisherigen. Eine normale Weiterleitung
+   * löst KEINE interne E-Mail und KEINE Kundenantwort aus.
+   */
+  async reassign(ctx: CsAuthContext, staffRequestId: string, newAssignee: string) {
+    if (!['yusuf', 'kris', 'lager'].includes(newAssignee)) throw new BadRequestException('Ungültiger Empfänger (zulässig: kris, yusuf, lager)');
+    const sr = await this.prisma.csStaffRequest.findFirst({ where: { id: staffRequestId, orgId: ctx.orgId } });
+    if (!sr) throw new NotFoundException('Mitarbeiteranfrage nicht gefunden');
+    if (sr.assignee === newAssignee) return { ok: true, from: sr.assignee, to: newAssignee, unchanged: true };
+    const prev = sr.assignee;
+    await this.prisma.csStaffRequest.update({ where: { id: staffRequestId }, data: { assignee: newAssignee } });
+    // Ticketzuständigkeit nur mitziehen, wenn das Ticket aktuell auf den bisherigen Zuständigen wartet.
+    const ticket = await this.prisma.csTicket.findFirst({ where: { id: sr.ticketId, orgId: ctx.orgId }, select: { id: true, status: true } });
+    if (ticket && ['waiting_for_kris', 'waiting_for_yusuf', 'in_progress'].includes(ticket.status)) {
+      await this.prisma.csTicket.update({ where: { id: sr.ticketId }, data: { assignee: newAssignee, status: newAssignee === 'kris' ? 'waiting_for_kris' : newAssignee === 'yusuf' ? 'waiting_for_yusuf' : 'in_progress' } }).catch(() => undefined);
+    }
+    await this.audit.log(ctx.orgId, { actorType: 'user', actorId: ctx.userId, actorName: ctx.name, action: 'staff_request.reassigned', entityType: 'staff_request', entityId: staffRequestId, ticketId: sr.ticketId, summary: `Weitergeleitet: ${prev ?? '—'} → ${newAssignee} (durch ${ctx.name ?? ctx.email})`, metadata: { from: prev, to: newAssignee } });
+    return { ok: true, from: prev, to: newAssignee };
+  }
+
   async listOpen(orgId: string, filter: { assignee?: string; status?: string } = {}) {
     const where: any = { orgId };
     if (filter.assignee) where.assignee = filter.assignee;

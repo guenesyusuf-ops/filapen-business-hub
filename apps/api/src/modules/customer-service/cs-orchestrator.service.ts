@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuditService } from './cs-audit.service';
-import { ticketAgeCutoff, isTechnicalSender } from './cs-wait.util';
+import { ticketAgeCutoff, isTechnicalSender, MARKETING_MAILBOX } from './cs-wait.util';
 
 // Bearbeitungs-Lease: externe Bot-Läufe (LLM) können länger dauern; 10 Min reduziert unnötige
 // Neueinreihungen durch Lease-Ablauf. Doppelverarbeitung ist ohnehin durch Idempotenz
@@ -93,8 +93,9 @@ export class CsOrchestratorService {
    * importierte UND bereits vorhandene offene Tickets ab (z. B. beim Klick auf LIVE).
    */
   async activateNewTickets(orgId: string, limit = 50): Promise<{ activated: number; reason?: string }> {
-    const s = await this.prisma.csSettings.findUnique({ where: { orgId }, select: { autoOrchestration: true } });
+    const s = await this.prisma.csSettings.findUnique({ where: { orgId }, select: { autoOrchestration: true, marketingPaused: true } });
     if (!s?.autoOrchestration) return { activated: 0, reason: 'not_live' };
+    const marketingPaused = !!s.marketingPaused;
     // Kandidaten FIFO (älteste Anfrage zuerst). Auch bereits beantwortete/abgeschlossene Tickets,
     // damit FOLGEFRAGEN erfasst werden. „Zu bearbeiten" = letzte Kundennachricht ist neuer als die
     // letzte gesendete Antwort UND es existiert noch kein Entwurf FÜR DIESE RUNDE.
@@ -122,6 +123,7 @@ export class CsOrchestratorService {
           WHERE e.ticket_id = t.id AND e.action_type = 'send_email' AND e.status = 'succeeded'
             AND COALESCE(e.completed_at, e.created_at) >= t.last_customer_message_at )
         AND (t.resolved_at IS NULL OR t.resolved_at < t.last_customer_message_at)
+        AND ( ${!marketingPaused}::boolean OR lower(coalesce(t.mailbox,'')) <> ${MARKETING_MAILBOX} )
       ORDER BY t.first_message_at ASC NULLS LAST, t.created_at ASC
       LIMIT 400`;
     if (candidateRows.length === 0) return { activated: 0 };

@@ -5814,6 +5814,9 @@ model CsSettings {
   sandboxAutomation        Boolean  @default(false) @map("sandbox_automation")
   backlogEnabled           Boolean  @default(false) @map("backlog_enabled")
   shopifyWriteEnabled      Boolean  @default(false) @map("shopify_write_enabled")
+  // Marketing-Postfach separat pausieren: kein Import, keine Übergabe an Lea, kein Versand für
+  // marketing@-Tickets (auch bereits importierte). Daten/Verläufe bleiben vollständig erhalten.
+  marketingPaused          Boolean  @default(false) @map("marketing_paused")
   lastActivationGrokbotAt  DateTime? @map("last_activation_grokbot_at") @db.Timestamptz
   lastActivationLeaAt      DateTime? @map("last_activation_lea_at") @db.Timestamptz
   // Veraltet (Phase 1D): nicht mehr Konfigurationsquelle — Webhooks kommen aus der Serverumgebung.

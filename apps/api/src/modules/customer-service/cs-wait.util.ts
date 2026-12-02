@@ -61,6 +61,27 @@ export function isCompanyAddress(email?: string | null): boolean {
  */
 export const INTERNAL_EMAIL_ACTIONS = new Set(['send_internal_email', 'forward_email']);
 
+/** Marketing-Postfach (separat pausierbar). Per Env übersteuerbar. */
+export const MARKETING_MAILBOX = (process.env.CS_MARKETING_MAILBOX ?? 'marketing@filapen.de').toLowerCase();
+
+/**
+ * Tatsächliche Kundenadresse aus einem Nachrichtentext extrahieren (Priorität 7: Kontaktformular-
+ * Kundenzuordnung). Shopify-Kontaktformulare kommen vom technischen Absender (mailer@shopify.com),
+ * die echte Adresse steht im Body ("E-Mail:\n\n<adresse>"). Fallback: erste Nicht-Firmen-/Nicht-
+ * technische Adresse im Text. Liefert null, wenn keine plausible Kundenadresse gefunden wird.
+ */
+export function extractCustomerEmailFromText(text?: string | null): string | null {
+  if (!text) return null;
+  const labelled = text.match(/E-?Mail\s*:?\s*\r?\n+\s*([^\s<>@]+@[^\s<>]+\.[a-z]{2,})/i);
+  if (labelled && !isCompanyAddress(labelled[1]) && !isTechnicalSender(labelled[1])) return labelled[1].toLowerCase();
+  const all = text.match(/[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}/gi) ?? [];
+  for (const a of all) {
+    const low = a.toLowerCase();
+    if (!isCompanyAddress(low) && !isTechnicalSender(low)) return low;
+  }
+  return null;
+}
+
 /**
  * Darf eine zuvor BLOCKIERTE Ausführung erneut geprüft werden? true NUR, wenn die Sperre
  * vorübergehend war (Ursache kann entfallen). Dauerhafte/fachliche Sperren → false (keine

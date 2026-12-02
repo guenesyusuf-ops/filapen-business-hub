@@ -4,7 +4,7 @@ import { CsAuditService } from './cs-audit.service';
 import { CsTicketService } from './cs-ticket.service';
 import { CsAuthContext } from './cs-auth';
 import { renderCustomerEmailHtml } from './cs-email-format';
-import { ticketAgeCutoff, isCompanyAddress, isTechnicalSender } from './cs-wait.util';
+import { ticketAgeCutoff, isCompanyAddress, isTechnicalSender, extractCustomerEmailFromText, MARKETING_MAILBOX } from './cs-wait.util';
 
 /**
  * Zentrale Outlook-Anbindung über Microsoft Graph (App-only / Client-Credentials).
@@ -180,8 +180,12 @@ export class CsOutlookService {
 
     let total = 0;
     const perMailbox: Record<string, number> = {};
+    const marketingPaused = !!(settings as any)?.marketingPaused;
     for (const acct of accts) {
       perMailbox[acct.mailbox] = 0;
+      // Marketing-Postfach pausiert → nicht importieren (Wasserlinie bleibt stehen; bei Fortsetzung
+      // werden die zwischenzeitlichen Mails regulär nachgeholt, kein Datenverlust).
+      if (marketingPaused && acct.mailbox.toLowerCase() === MARKETING_MAILBOX) continue;
       try {
         const since = acct.lastMessageReceivedAt ?? new Date(Date.now() - 24 * 3600 * 1000);
         const filter = encodeURIComponent(`receivedDateTime gt ${since.toISOString()}`);
@@ -217,10 +221,15 @@ export class CsOutlookService {
             if (ts0 > maxTs) maxTs = ts0;
             continue;
           }
+          // KONTAKTFORMULAR-KUNDENZUORDNUNG: ist der Absender technisch (z. B. mailer@shopify.com),
+          // die ECHTE Kundenadresse aus dem Formular-Body extrahieren (für korrekte Zuordnung + exakte
+          // Kundenantwort-Erkennung). fromAddress bleibt der tatsächliche Umschlag-Absender.
+          const bodyText = (m.body?.content ?? m.bodyPreview) ?? '';
+          const realCustomerEmail = isTechnicalSender(from.address) ? extractCustomerEmailFromText(bodyText) : null;
           await this.tickets.createOrAppend(
             orgId,
             // mailbox = empfangendes Postfach → Reply geht später über dasselbe Postfach/denselben Thread.
-            { channel: 'email', mailbox: acct.mailbox, customerName: from.name ?? undefined, customerEmail: from.address ?? undefined, fromAddress: from.address ?? undefined, subject: m.subject ?? undefined, body: (m.body?.content ?? m.bodyPreview) ?? undefined, externalThreadId: m.conversationId ?? undefined, externalMessageId: m.id, receivedAt: m.receivedDateTime },
+            { channel: 'email', mailbox: acct.mailbox, customerName: from.name ?? undefined, customerEmail: (realCustomerEmail ?? from.address) ?? undefined, fromAddress: from.address ?? undefined, subject: m.subject ?? undefined, body: bodyText || undefined, externalThreadId: m.conversationId ?? undefined, externalMessageId: m.id, receivedAt: m.receivedDateTime },
             { name: 'Outlook' },
             false,
             { trusted: true },
