@@ -2364,12 +2364,29 @@ export class ShopifyService {
     const creds = await this.csCreds(orgId);
     if (!creds) return { connected: false, orders: [] };
     const limit = Math.min(Math.max(q.limit ?? 10, 1), 50);
-    const params = new URLSearchParams({ status: 'any', limit: String(limit) });
-    if (q.orderNumber) params.set('name', q.orderNumber.trim());
-    else if (q.email) params.set('email', q.email.trim().toLowerCase());
-    else return { connected: true, orders: [] };
-    const data = await this.shopifyApiGet<{ orders: any[] }>(creds.shopDomain, creds.accessToken, `/admin/api/2024-01/orders.json?${params.toString()}`);
-    return { connected: true, orders: (data.orders ?? []).map((o) => this.csMapOrder(o)) };
+    if (q.orderNumber) {
+      // Bestätigungs-/Bestellnummer robust suchen: der Shopify-`name`-Filter ist ein EXAKTER Treffer auf
+      // den Bestellnamen (meist "#111206"). Eine vom Kunden genannte Nummer ("111206", "Bestellung 111206")
+      // muss daher sowohl ohne als auch mit '#' probiert werden → einheitliche Treffer wie bei order-status.
+      const raw = q.orderNumber.trim().replace(/^bestellung\s*/i, '').trim();
+      const noHash = raw.replace(/^#/, '');
+      const candidates = raw.startsWith('#') ? [raw, noHash] : [raw, `#${noHash}`];
+      const seen = new Map<string, any>();
+      for (const name of candidates) {
+        if (!name) continue;
+        const p = new URLSearchParams({ status: 'any', limit: String(limit), name });
+        const data = await this.shopifyApiGet<{ orders: any[] }>(creds.shopDomain, creds.accessToken, `/admin/api/2024-01/orders.json?${p.toString()}`);
+        for (const o of data.orders ?? []) seen.set(String(o.id), o);
+        if (seen.size) break; // erster Kandidat mit Treffer gewinnt (kein überflüssiger zweiter Aufruf)
+      }
+      return { connected: true, orders: [...seen.values()].map((o) => this.csMapOrder(o)) };
+    }
+    if (q.email) {
+      const params = new URLSearchParams({ status: 'any', limit: String(limit), email: q.email.trim().toLowerCase() });
+      const data = await this.shopifyApiGet<{ orders: any[] }>(creds.shopDomain, creds.accessToken, `/admin/api/2024-01/orders.json?${params.toString()}`);
+      return { connected: true, orders: (data.orders ?? []).map((o) => this.csMapOrder(o)) };
+    }
+    return { connected: true, orders: [] };
   }
 
   /** CS: Einzelne Bestellung mit Status/Zahlung/Versand/Tracking/Lieferadresse (nur lesend). */

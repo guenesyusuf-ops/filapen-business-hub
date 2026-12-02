@@ -103,6 +103,27 @@ export class CsStaffService {
     return { ok: true, from: prev, to: newAssignee };
   }
 
+  /**
+   * Bestehende Mitarbeiteranfrage AKTUALISIEREN (Priorität 4). Geht eine neue Kundennachricht ein, soll
+   * Lea die OFFENE Anfrage ergänzen/aktualisieren (z. B. aus „Versandfrage" wird „Stornowunsch"), statt
+   * eine zweite Anfrage anzulegen. Nur offene Anfragen; Verlauf (answer/answeredBy) bleibt unberührt.
+   */
+  async updateRequest(bot: CsBotContext, id: string, input: { brief?: any; question?: string; summary?: string; reason?: string; urgency?: string; notifyByEmail?: boolean }) {
+    const sr = await this.prisma.csStaffRequest.findFirst({ where: { id, orgId: bot.orgId }, select: { id: true, ticketId: true, status: true } });
+    if (!sr) throw new NotFoundException('Mitarbeiteranfrage nicht gefunden');
+    if (sr.status !== 'open') throw new BadRequestException('Nur offene Mitarbeiteranfragen können aktualisiert werden');
+    const data: any = {};
+    if (input.brief !== undefined) data.brief = input.brief;
+    if (input.question !== undefined) data.question = input.question;
+    if (input.summary !== undefined) data.summary = input.summary;
+    if (input.reason !== undefined) data.reason = input.reason?.slice(0, 255);
+    if (input.urgency !== undefined) data.urgency = input.urgency;
+    if (input.notifyByEmail !== undefined) data.notifyByEmail = !!input.notifyByEmail;
+    await this.prisma.csStaffRequest.update({ where: { id }, data });
+    await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'staff_request.updated', entityType: 'staff_request', entityId: id, ticketId: sr.ticketId, summary: 'Mitarbeiteranfrage aktualisiert (neuer Kundenwunsch berücksichtigt)' });
+    return { ok: true };
+  }
+
   async listOpen(orgId: string, filter: { assignee?: string; status?: string } = {}) {
     const where: any = { orgId };
     if (filter.assignee) where.assignee = filter.assignee;

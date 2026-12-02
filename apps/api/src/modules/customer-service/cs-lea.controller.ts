@@ -214,6 +214,14 @@ export class CsLeaController {
     return this.staff.create(c, body);
   }
 
+  /** Bestehende (offene) Mitarbeiteranfrage aktualisieren — neuer Kundenwunsch ergänzt sie (Priorität 4). */
+  @Post('staff-requests/:id/update')
+  async updateStaffRequest(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: any) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'staff:prepare');
+    return this.staff.updateRequest(c, id, body ?? {});
+  }
+
   /** Freigegebene Aktion anfordern — läuft durch die serverseitige Freigabekontrolle (Gate). */
   @Post('execute')
   async execute(@Headers('authorization') a: string, @Body() body: { ticketId: string; draftId: string; approvalId?: string; actionType: string; idempotencyKey: string }) {
