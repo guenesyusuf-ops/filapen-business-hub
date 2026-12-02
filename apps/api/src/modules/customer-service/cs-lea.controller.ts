@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Headers, Param, Post, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Headers, Param, Post, Query } from '@nestjs/common';
 import { CsBotAuthService } from './cs-auth';
 import { CsTicketService } from './cs-ticket.service';
 import { CsDraftService } from './cs-draft.service';
@@ -153,9 +153,15 @@ export class CsLeaController {
   async requestReview(@Headers('authorization') a: string, @Body() body: { ticketId: string; draftId?: string }) {
     const c = await this.ctx(a);
     this.botAuth.assertScope(c, 'review:request');
+    // Ohne aktuell EINGEREICHTEN Entwurf KEIN Prüfauftrag und KEINE Statusänderung — verhindert
+    // „Prüfauftrag ohne Entwurf" (Grokbot weist zurück, Ticket bliebe fälschlich auf 'Wartet auf Grokbot').
+    const submitted = await this.drafts.currentSubmitted(c.orgId, body.ticketId);
+    if (!submitted) throw new BadRequestException('Kein einreichbarer Entwurf vorhanden — Prüfauftrag abgelehnt, Ticketstatus unverändert.');
+    const draftId = body.draftId ?? submitted.id;
     const res = await this.tickets.setStatus(c.orgId, body.ticketId, 'waiting_for_review', { name: c.name, type: 'bot' });
-    // Prüfauftrag für Grokbot einreihen (automatische Zusammenarbeit) + optional ausliefern.
-    const t = await this.orchestrator.enqueue(c.orgId, { type: 'review_request', targetRole: 'grokbot', ticketId: body.ticketId, draftId: body.draftId, dedupKey: `review:${body.ticketId}`, payload: { ticketId: body.ticketId, draftId: body.draftId ?? null } });
+    // Prüfauftrag für Grokbot einreihen (automatische Zusammenarbeit) + optional ausliefern. Grokbot prüft
+    // stets den aktuellen eingereichten Entwurf (ältere wurden beim Einreichen überholt).
+    const t = await this.orchestrator.enqueue(c.orgId, { type: 'review_request', targetRole: 'grokbot', ticketId: body.ticketId, draftId, dedupKey: `review:${body.ticketId}`, payload: { ticketId: body.ticketId, draftId } });
     await this.orchestrator.dispatchWebhook(c.orgId, 'grokbot', t.id); // Aktivierung nur
     return res;
   }

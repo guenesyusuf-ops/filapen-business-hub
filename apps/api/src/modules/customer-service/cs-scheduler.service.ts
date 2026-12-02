@@ -5,6 +5,7 @@ import { CsOrchestratorService } from './cs-orchestrator.service';
 import { CsStaffService } from './cs-staff.service';
 import { CsReportService } from './cs-report.service';
 import { CsOutlookService } from './cs-outlook.service';
+import { CsAuditService } from './cs-audit.service';
 
 /**
  * Zeitgesteuerte Absicherung der Auftragssteuerung (Phase 1D, Punkt 6).
@@ -32,6 +33,7 @@ export class CsSchedulerService {
     private readonly staff: CsStaffService,
     private readonly reports: CsReportService,
     private readonly outlook: CsOutlookService,
+    private readonly audit: CsAuditService,
   ) {}
 
   @Cron(CronExpression.EVERY_5_MINUTES, { name: 'cs-orchestration-tick' })
@@ -64,8 +66,35 @@ export class CsSchedulerService {
     const backlog = s?.backlogEnabled
       ? await this.outlook.ingestBacklog(orgId, { maxPerMailbox: 50 }).catch(() => ({ processed: 0, reason: 'error' }))
       : { processed: 0, reason: 'disabled' };
+    // Selbstheilung: Tickets, die ohne prüfbaren Entwurf in 'Wartet auf Grokbot/Versand' hängen,
+    // aber bereits erfolgreich beantwortet wurden → korrekten Status wiederherstellen.
+    const reconciled = await this.reconcileStuckTickets(orgId).catch(() => ({ reconciled: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, dueExecutions, inbox, activated, staffNotified, backlog, dailyReport };
+    return { reclaimed, dueExecutions, inbox, activated, staffNotified, reconciled, backlog, dailyReport };
+  }
+
+  /**
+   * Repariert Tickets, die fälschlich in 'waiting_for_review'/'waiting_for_send' feststecken, obwohl es
+   * KEINEN einreichbaren Entwurf mehr gibt und bereits eine Antwort erfolgreich versandt wurde (und keine
+   * neuere Kundennachricht vorliegt) → zurück auf 'waiting_for_customer'. Behebt die Status-Sackgasse nach
+   * einem Prüfauftrag ohne Entwurf, ohne den Doppelschutz zu berühren.
+   */
+  async reconcileStuckTickets(orgId: string) {
+    const stuck = await this.prisma.csTicket.findMany({ where: { orgId, status: { in: ['waiting_for_review', 'waiting_for_send'] } }, select: { id: true, ticketNo: true, lastCustomerMessageAt: true } });
+    let reconciled = 0;
+    for (const t of stuck) {
+      const submitted = await this.prisma.csDraft.findFirst({ where: { orgId, ticketId: t.id, status: 'submitted' }, select: { id: true } });
+      if (submitted) continue; // legitim in Prüfung
+      const lastSend = await this.prisma.csExecution.findFirst({ where: { orgId, ticketId: t.id, actionType: 'send_email', status: 'succeeded' }, orderBy: { completedAt: 'desc' }, select: { completedAt: true, createdAt: true } });
+      if (!lastSend) continue; // nie beantwortet → nicht automatisch umstellen
+      const sendMs = (lastSend.completedAt ?? lastSend.createdAt).getTime();
+      const lcm = t.lastCustomerMessageAt ? t.lastCustomerMessageAt.getTime() : 0;
+      if (lcm > sendMs) continue; // neue Kundennachricht → gehört in die normale Bearbeitung
+      await this.prisma.csTicket.update({ where: { id: t.id }, data: { status: 'waiting_for_customer' } }).catch(() => undefined);
+      await this.audit.log(orgId, { actorType: 'system', action: 'ticket.status_reconciled', entityType: 'ticket', entityId: t.id, ticketId: t.id, summary: `${t.ticketNo}: hängender Prüfstatus ohne Entwurf → waiting_for_customer (bereits beantwortet)` });
+      reconciled++;
+    }
+    return { reconciled };
   }
 
   /** Von-Postfach für interne Mitarbeiter-Benachrichtigungen (Eskalationen). */

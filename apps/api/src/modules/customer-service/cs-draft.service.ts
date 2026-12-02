@@ -93,6 +93,15 @@ export class CsDraftService {
     const draft = await this.prisma.$transaction(async (tx) => {
       // frühere Versionen als überholt markieren
       await tx.csDraft.updateMany({ where: { orgId: bot.orgId, draftGroupId: groupId, status: 'submitted' }, data: { status: 'superseded' } });
+      // KONKURRIERENDE Entwürfe desselben Tickets aus ANDEREN Gruppen ebenfalls überholen → es bleibt
+      // IMMER nur EIN eingereichter Entwurf je Ticket (Grokbot prüft stets den aktuellen). Schützt gegen
+      // Reste paralleler Läufe; die v-Sperre (nur 'submitted' prüfbar) bleibt dadurch eindeutig.
+      await tx.csDraft.updateMany({ where: { orgId: bot.orgId, ticketId: input.ticketId, status: 'submitted', draftGroupId: { not: groupId } }, data: { status: 'superseded' } });
+      // Durch diese gemeinsame Antwort abgedeckte Tickets: offene draft_request-Aufträge entwerten →
+      // kein paralleler Eigen-Entwurf der Geschwister-Tickets, bis gesendet (dann werden sie geschlossen).
+      if (coveredTicketIds.length) {
+        await tx.csBotTask.updateMany({ where: { orgId: bot.orgId, ticketId: { in: coveredTicketIds }, type: 'draft_request', status: { in: ['queued', 'claimed', 'processing'] } }, data: { status: 'cancelled', lastError: 'covered_by_pending_common_answer' } });
+      }
       const created = await tx.csDraft.create({
         data: {
           orgId: bot.orgId,
@@ -121,6 +130,11 @@ export class CsDraftService {
 
     await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'draft.submitted', entityType: 'draft', entityId: draft.id, ticketId: input.ticketId, summary: `${ticket.ticketNo} · Entwurf v${versionNum}${coveredTicketIds.length ? ` · deckt ${coveredTicketIds.length} weitere(s) Ticket(s)` : ''}`, metadata: { draftGroupId: groupId, versionNum, checksum, coveredTicketIds } });
     return { id: draft.id, draftGroupId: groupId, versionNum, checksum, status: draft.status, coveredTicketIds };
+  }
+
+  /** Aktuell einreichbarer (eingereichter) Entwurf eines Tickets — oder null. */
+  async currentSubmitted(orgId: string, ticketId: string) {
+    return this.prisma.csDraft.findFirst({ where: { orgId, ticketId, status: 'submitted' }, orderBy: { createdAt: 'desc' } });
   }
 
   async get(orgId: string, draftId: string) {

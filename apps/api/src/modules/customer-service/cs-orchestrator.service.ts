@@ -23,26 +23,35 @@ export class CsOrchestratorService {
   /** Auftrag einreihen (idempotent über dedupKey: nur EIN aktiver Auftrag je Schlüssel). */
   async enqueue(
     orgId: string,
-    input: { type: string; targetRole: string; ticketId?: string; draftId?: string; approvalId?: string; dedupKey?: string; payload?: any; availableAt?: Date; maxAttempts?: number; priority?: number },
+    input: { type: string; targetRole: string; ticketId?: string; draftId?: string; approvalId?: string; dedupKey?: string; customerKey?: string; payload?: any; availableAt?: Date; maxAttempts?: number; priority?: number },
   ) {
+    const ACTIVE = ['queued', 'claimed', 'processing'];
     if (input.dedupKey) {
-      const active = await this.prisma.csBotTask.findFirst({ where: { orgId, dedupKey: input.dedupKey, status: { in: ['queued', 'claimed', 'processing'] } } });
+      const active = await this.prisma.csBotTask.findFirst({ where: { orgId, dedupKey: input.dedupKey, status: { in: ACTIVE } } });
       if (active) return { id: active.id, deduplicated: true };
+    }
+    // Einzel-Flug je Kunde (nur draft_request): höchstens ein aktiver Auftrag pro customerKey →
+    // verhindert konkurrierende Lea-Läufe für zusammengehörige Anfragen desselben Kunden.
+    if (input.customerKey && input.type === 'draft_request') {
+      const activeCust = await this.prisma.csBotTask.findFirst({ where: { orgId, customerKey: input.customerKey, type: 'draft_request', status: { in: ACTIVE } } });
+      if (activeCust) return { id: activeCust.id, deduplicated: true };
     }
     try {
       const t = await this.prisma.csBotTask.create({
         data: {
           orgId, type: input.type, targetRole: input.targetRole,
           ticketId: input.ticketId ?? null, draftId: input.draftId ?? null, approvalId: input.approvalId ?? null,
-          dedupKey: input.dedupKey ?? null, payload: input.payload ?? undefined,
+          dedupKey: input.dedupKey ?? null, customerKey: input.customerKey ?? null, payload: input.payload ?? undefined,
           availableAt: input.availableAt ?? new Date(), maxAttempts: input.maxAttempts ?? 5, priority: input.priority ?? 0,
         },
       });
       await this.audit.log(orgId, { actorType: 'system', action: 'task.enqueued', entityType: 'task', entityId: t.id, ticketId: input.ticketId, summary: `${input.type} → ${input.targetRole}` });
       return { id: t.id, deduplicated: false };
     } catch (e: any) {
-      // Unique-Verletzung (paralleles Enqueue) → bestehenden aktiven Auftrag liefern.
-      const active = input.dedupKey ? await this.prisma.csBotTask.findFirst({ where: { orgId, dedupKey: input.dedupKey, status: { in: ['queued', 'claimed', 'processing'] } } }) : null;
+      // Unique-Verletzung (paralleles Enqueue) → bestehenden aktiven Auftrag liefern (dedupKey ODER customerKey).
+      const active =
+        (input.dedupKey ? await this.prisma.csBotTask.findFirst({ where: { orgId, dedupKey: input.dedupKey, status: { in: ACTIVE } } }) : null) ??
+        (input.customerKey && input.type === 'draft_request' ? await this.prisma.csBotTask.findFirst({ where: { orgId, customerKey: input.customerKey, type: 'draft_request', status: { in: ACTIVE } } }) : null);
       if (active) return { id: active.id, deduplicated: true };
       throw e;
     }
@@ -66,37 +75,50 @@ export class CsOrchestratorService {
       where: { orgId, lastCustomerMessageAt: { not: null } },
       orderBy: [{ firstMessageAt: 'asc' }, { createdAt: 'asc' }],
       take: 300,
-      select: { id: true, firstMessageAt: true, createdAt: true, lastCustomerMessageAt: true, resolvedAt: true },
+      select: { id: true, firstMessageAt: true, createdAt: true, lastCustomerMessageAt: true, resolvedAt: true, mailbox: true, customerEmail: true },
     });
     if (tickets.length === 0) return { activated: 0 };
     const ids = tickets.map((t) => t.id);
-    const [sends, draftReqs] = await Promise.all([
+    const [sends, draftReqs, inflightDrafts] = await Promise.all([
       this.prisma.csExecution.findMany({ where: { orgId, ticketId: { in: ids }, actionType: 'send_email', status: 'succeeded' }, select: { ticketId: true, completedAt: true, createdAt: true }, orderBy: { createdAt: 'desc' } }),
       // Letzte ÜBERGABE an Lea (draft_request) als „Runde bereits angestoßen"-Marker — UNABHÄNGIG davon,
       // ob daraus ein Entwurf wurde. Lea kann eine Anfrage bewusst ohne Entwurf abschließen (durch eine
       // gemeinsame Antwort abgedeckt); dann darf NICHT alle 5 Min erneut übergeben werden (Endlosschleife).
       this.prisma.csBotTask.findMany({ where: { orgId, ticketId: { in: ids }, type: 'draft_request' }, select: { ticketId: true, createdAt: true }, orderBy: { createdAt: 'desc' } }),
+      // Entwürfe mit einer laufenden Antwort (eingereicht/freigegeben, noch nicht versandt): weder das
+      // Hauptticket noch die davon ABGEDECKTEN Tickets dürfen in diesem Fenster neu an Lea übergeben werden.
+      this.prisma.csDraft.findMany({ where: { orgId, status: { in: ['submitted', 'approved'] } }, select: { ticketId: true, coveredTicketIds: true } }),
     ]);
     const lastAnswer = new Map<string, number>();
     for (const e of sends) if (e.ticketId && !lastAnswer.has(e.ticketId)) lastAnswer.set(e.ticketId, (e.completedAt ?? e.createdAt).getTime());
     const lastHandoff = new Map<string, number>();
     for (const b of draftReqs) if (b.ticketId && !lastHandoff.has(b.ticketId)) lastHandoff.set(b.ticketId, b.createdAt.getTime());
+    // In-flight: Ticket mit laufendem Entwurf ODER durch einen laufenden gemeinsamen Entwurf abgedeckt.
+    const inFlight = new Set<string>();
+    for (const d of inflightDrafts) { inFlight.add(d.ticketId); for (const c of (d.coveredTicketIds ?? [])) inFlight.add(c); }
+    const custKey = (t: { mailbox: string | null; customerEmail: string | null; id: string }) =>
+      t.customerEmail ? `${(t.mailbox ?? '').toLowerCase()}|${t.customerEmail.toLowerCase()}` : `tid:${t.id}`;
+    const seenCustomers = new Set<string>();
     let activated = 0;
     for (const t of tickets) {
       if (activated >= limit) break;
       const lcm = t.lastCustomerMessageAt!.getTime();
       // „Erledigt/angestoßen bis" = spätester Zeitpunkt aus: letzte Antwort, Abschluss (resolvedAt),
       // letzte Übergabe an Lea (draft_request). NUR eine Kundennachricht NACH dieser Grenze (echte neue
-      // Anfrage/Folgefrage) führt zu neuer Übergabe. Verhindert Reaktivierung abgeschlossener Tickets
-      // UND die 5-Minuten-Endlosschleife bei ohne Entwurf abgeschlossenen (abgedeckten) Anfragen.
+      // Anfrage/Folgefrage) führt zu neuer Übergabe.
       const handledUntil = Math.max(lastAnswer.get(t.id) ?? 0, t.resolvedAt ? t.resolvedAt.getTime() : 0, lastHandoff.get(t.id) ?? 0);
-      const needsWork = lcm > handledUntil;
-      if (!needsWork) continue;
-      // Stabiler dedupKey je Ticket: mehrere Nachrichten VOR der Antwort → nur EIN draft_request
-      // (eine zusammenfassende Antwort). Nach einer Antwort ist der alte Auftrag 'done' → neue Runde zulässig.
+      if (lcm <= handledUntil) continue;
+      // Läuft bereits eine Antwort für dieses Ticket (eigener Entwurf oder als abgedeckt)? → nicht neu übergeben.
+      if (inFlight.has(t.id)) continue;
+      // EINZEL-FLUG je Kunde: pro Durchlauf höchstens EIN draft_request je Kunde (FIFO: ältestes Ticket
+      // zuerst). Die DB-Unique-Sicherung (uq_cs_draftreq_per_customer) garantiert dies auch gegen
+      // parallele Durchläufe. Verhindert konkurrierende Lea-Läufe für zusammengehörige Anfragen.
+      const ck = custKey(t);
+      if (seenCustomers.has(ck)) continue;
+      seenCustomers.add(ck);
       const r = await this.enqueue(orgId, {
         type: 'draft_request', targetRole: 'lea', ticketId: t.id,
-        dedupKey: `draftreq:${t.id}`, availableAt: t.firstMessageAt ?? t.createdAt,
+        dedupKey: `draftreq:${t.id}`, customerKey: ck, availableAt: t.firstMessageAt ?? t.createdAt,
         payload: { trigger: (lastAnswer.get(t.id) ?? 0) > 0 ? 'followup' : 'new_ticket' },
       });
       if (!r.deduplicated) { activated++; await this.dispatchWebhook(orgId, 'lea', r.id); }

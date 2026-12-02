@@ -6123,6 +6123,7 @@ model CsBotTask {
   leaseExpiresAt DateTime? @map("lease_expires_at") @db.Timestamptz
   claimedBy      String?   @map("claimed_by") @db.VarChar(60)
   dedupKey       String?   @map("dedup_key") @db.VarChar(200)
+  customerKey    String?   @map("customer_key") @db.VarChar(400)
   idempotencyKey String?   @map("idempotency_key") @db.VarChar(200)
   payload        Json?     @db.JsonB
   lastError      String?   @map("last_error") @db.VarChar(500)
