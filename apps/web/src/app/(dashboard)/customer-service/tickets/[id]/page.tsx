@@ -5,6 +5,7 @@ import { useParams, useRouter } from 'next/navigation';
 import { ArrowLeft, FlaskConical, User, Bot, ShieldCheck, Zap, FileText } from 'lucide-react';
 import { PageHeader, Card, CardBody, CardHeader, StatusPill, buttonClass } from '@/components/ds';
 import { csApi, CsTicketDetail, CS_STATUS_LABELS, CsTicketStatus } from '@/lib/customer-service';
+import { renderCustomerEmailHtml } from '@/lib/email-format';
 
 const TONE: Record<CsTicketStatus, 'ok' | 'warn' | 'crit' | 'neutral' | 'info'> = {
   new: 'info', in_progress: 'info', waiting_for_review: 'warn', revision_required: 'warn', approved: 'ok',
@@ -95,7 +96,9 @@ export default function CsTicketDetailPage() {
                     <span className="font-mono text-[11px] text-[var(--text-tertiary)]">SHA256 {d.checksum.slice(0, 12)}…</span>
                   </div>
                   {d.subject && <div className="text-[13px] font-medium text-[var(--text-primary)] mt-1">{d.subject}</div>}
-                  <div className="text-[13px] text-[var(--text-primary)] whitespace-pre-wrap mt-1">{d.body}</div>
+                  {d.body
+                    ? <div className="rounded-lg border border-[var(--border-color)] bg-white p-3 mt-1" dangerouslySetInnerHTML={{ __html: renderCustomerEmailHtml(d.body) }} />
+                    : null}
                   {Array.isArray(d.plannedActions) && d.plannedActions.length > 0 && (
                     <div className="text-[12px] text-[var(--text-secondary)] mt-2">Geplante Aktionen: {d.plannedActions.map((a: any) => a.type).join(', ')}</div>
                   )}

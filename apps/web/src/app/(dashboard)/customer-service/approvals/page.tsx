@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { CheckCircle2, AlertTriangle, ShieldAlert } from 'lucide-react';
 import { PageHeader, Card, CardBody, StatusPill, EmptyState, buttonClass } from '@/components/ds';
 import { csApi, CsTicket, CsTicketDetail, CS_STATUS_LABELS, CsTicketStatus } from '@/lib/customer-service';
+import { renderCustomerEmailHtml } from '@/lib/email-format';
 
 const QUEUE: CsTicketStatus[] = ['waiting_for_review', 'revision_required', 'approved', 'waiting_for_send', 'blocked'];
 const DEC_TONE: Record<string, 'ok' | 'warn' | 'crit' | 'neutral'> = { approved: 'ok', revision_required: 'warn', escalate_kris: 'warn', escalate_yusuf: 'warn', blocked: 'crit' };
@@ -69,7 +70,10 @@ export default function CsApprovalsPage() {
                     <span>Antwortentwurf {latestDraft ? `v${latestDraft.versionNum}` : ''}</span>
                     {latestDraft && <span className="font-mono text-[10px] normal-case text-[var(--text-tertiary)]">SHA256 {latestDraft.checksum.slice(0, 12)}…</span>}
                   </div>
-                  <div className="text-[13px] text-[var(--text-primary)] whitespace-pre-wrap">{latestDraft?.body ?? '—'}</div>
+                  {latestDraft?.body
+                    ? <div className="rounded-lg border border-[var(--border-color)] bg-white p-3" dangerouslySetInnerHTML={{ __html: renderCustomerEmailHtml(latestDraft.body) }} />
+                    : <div className="text-[13px] text-[var(--text-tertiary)]">—</div>}
+                  <p className="text-[11px] text-[var(--text-tertiary)] mt-1">Vorschau entspricht der versendeten E-Mail (Helvetica 12 pt, 1,5, linksbündig).</p>
                 </CardBody></Card>
               </div>
 

@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuditService } from './cs-audit.service';
 import { CsTicketService } from './cs-ticket.service';
 import { CsAuthContext } from './cs-auth';
+import { renderCustomerEmailHtml } from './cs-email-format';
 
 /**
  * Zentrale Outlook-Anbindung über Microsoft Graph (App-only / Client-Credentials).
@@ -296,7 +297,10 @@ export class CsOutlookService {
     const acct = await this.getAccountByMailbox(orgId, mailbox);
     if (!acct) return { sent: false, unclear: false, error: 'unknown_mailbox' };
     try {
-      await this.graph('POST', `/users/${encodeURIComponent(acct.mailbox)}/messages/${graphMessageId}/reply`, { message: { body: { contentType: 'HTML', content: bodyHtml } } });
+      // Klartext-Entwurf → E-Mail-sicheres HTML (Absätze/Zeilenumbrüche/Fett/Emojis bleiben erhalten;
+      // sonst verschluckt HTML alle \n und der Text erscheint als ein Block).
+      const html = renderCustomerEmailHtml(bodyHtml);
+      await this.graph('POST', `/users/${encodeURIComponent(acct.mailbox)}/messages/${graphMessageId}/reply`, { message: { body: { contentType: 'HTML', content: html } } });
       await this.audit.log(orgId, { actorType: 'system', action: 'email.reply_sent', entityType: 'email', summary: `Antwort im Thread versendet (${acct.mailbox})` });
       return { sent: true };
     } catch (e: any) {
