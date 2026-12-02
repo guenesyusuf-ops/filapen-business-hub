@@ -547,6 +547,17 @@ export class CsOutlookService {
   }
 
   /**
+   * Anhänge einer Graph-Nachricht laden. fileAttachment enthält contentBytes (base64);
+   * inline-Bilder (CID) tragen isInline=true + contentId. itemAttachment/referenceAttachment
+   * sind nicht direkt als Datei herunterladbar (nur Metadaten).
+   */
+  async getMessageAttachments(mailbox: string, messageId: string): Promise<any[]> {
+    if (!this.appConfigured()) return [];
+    const d = await this.graph('GET', `/users/${encodeURIComponent(mailbox)}/messages/${encodeURIComponent(messageId)}/attachments`);
+    return Array.isArray(d?.value) ? d.value : [];
+  }
+
+  /**
    * Bestehende E-Mail VOLLSTÄNDIG weiterleiten (inkl. aller Originalanhänge). Nutzt die Graph-forward-
    * Aktion, die Betreff („FW: …") und sämtliche Anhänge automatisch übernimmt. Läuft ausschließlich über
    * die Freigabekontrolle (cs-approval), nie direkt durch Bots. Ziel ist eine INTERNE Adresse.

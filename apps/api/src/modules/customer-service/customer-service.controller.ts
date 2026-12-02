@@ -1,5 +1,7 @@
-import { Body, Controller, Get, Headers, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Headers, Param, Post, Query, Res, StreamableFile, NotFoundException } from '@nestjs/common';
+import type { Response } from 'express';
 import { AuthService } from '../auth/auth.service';
+import { CsAttachmentService } from './cs-attachment.service';
 import { extractAuthContext, assertOwnerOrAdmin } from './cs-auth';
 import { CsService } from './cs.service';
 import { CsTicketService } from './cs-ticket.service';
@@ -34,6 +36,7 @@ export class CustomerServiceController {
     private readonly scheduler: CsSchedulerService,
     private readonly outlook: CsOutlookService,
     private readonly shopify: CsShopifyService,
+    private readonly attachments: CsAttachmentService,
     private readonly prisma: PrismaService,
   ) {}
 
@@ -110,6 +113,28 @@ export class CustomerServiceController {
   async getTicket(@Headers('authorization') a: string, @Param('id') id: string) {
     const { orgId } = extractAuthContext(a, this.auth);
     return this.tickets.get(orgId, id);
+  }
+
+  /** Anhänge eines Tickets (Metadaten). Geschützt über die bestehende Hub-Authentifizierung. */
+  @Get('tickets/:id/attachments')
+  async ticketAttachments(@Headers('authorization') a: string, @Param('id') id: string) {
+    const { orgId } = extractAuthContext(a, this.auth);
+    return this.attachments.list(orgId, id);
+  }
+
+  /** Geschützter Anhang-Stream (Vorschau/Download) — NIE öffentlich, immer über diese Auth. */
+  @Get('attachments/:attId/content')
+  async attachmentContent(@Headers('authorization') a: string, @Param('attId') attId: string, @Query('download') download: string | undefined, @Res({ passthrough: true }) res: Response): Promise<StreamableFile> {
+    const { orgId } = extractAuthContext(a, this.auth);
+    const obj = await this.attachments.getStream(orgId, attId);
+    if (!obj) throw new NotFoundException('Anhang nicht verfügbar (an der Quelle nicht vorhanden oder noch nicht geladen)');
+    res.set({
+      'Content-Type': obj.contentType || 'application/octet-stream',
+      'Content-Disposition': `${download === '1' ? 'attachment' : 'inline'}; filename="${(obj.name || 'anhang').replace(/"/g, '')}"`,
+      ...(obj.contentLength ? { 'Content-Length': String(obj.contentLength) } : {}),
+      'Cache-Control': 'private, max-age=300',
+    });
+    return new StreamableFile(obj.body as any);
   }
 
   @Get('staff-requests')

@@ -9,7 +9,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
     openapi: '3.1.0',
     info: {
       title: 'Filapen KI-Kundenservice — Bot API (Lea + Grokbot)',
-      version: '1.28.0-internal-email-forward',
+      version: '1.29.0-attachments',
       description:
         'Getrennte Bot-Identitäten (csb_-Token, nur SHA-256-Hash gespeichert). Identität kommt ausschließlich aus dem Token. ' +
         'Lea (Rolle lea): operativer Service — Tickets, Entwürfe, Prüfanforderung, Mitarbeiteranfragen, Aktionsanforderung, automatische Auftragsannahme. ' +
@@ -32,6 +32,8 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
         'Deterministische SHA-256 über ALLE aktiven Wissenseinträge (je Eintrag knowledgeId + aktuelle Versionsnummer + Inhaltsprüfsumme, sortiert), ohne Mengenbegrenzung. Zusätzlich eine dauerhaft monoton steigende Revision (persistenter DB-Zähler), die nur bei tatsächlicher Inhaltsänderung steigt. Archivieren/Wiederherstellen/Zurücksetzen ändert die Signatur und entwertet damit alte Freigaben.\n\n' +
         '## Automatische Auftragssteuerung\n' +
         'Persistente Warteschlange mit Idempotenz (dedupKey → nur ein aktiver Auftrag), Wiederholungen mit Backoff, Bearbeitungs-Leases (Zeitüberschreitung → Rückrollen), Dead-Letter nach max. Versuchen und Endlosschleifen-Schutz. Bots nehmen Aufträge über /{rolle}/tasks/claim an und bestätigen mit ack/fail.\n\n' +
+        '## Kundenanhänge (ab 1.29.0)\n' +
+        'Kundenanhänge (gewöhnliche Dateianhänge, eingebettete CID-Bilder, Fotos/Videos/PDFs) werden aus Outlook importiert und PRIVAT in R2 gespeichert — niemals öffentlich zugänglich. Lesender Zugriff NUR über die authentifizierten Endpunkte: GET /{rolle}/tickets/{id}/attachments (Metadaten: name, contentType, size, isInline, status) und GET /{rolle}/attachments/{attId}/content (geschützter Stream; ?download=1 erzwingt Download). status="available" = abrufbar, "source_missing" = an der Quelle nicht (mehr) verfügbar (wird eindeutig angezeigt). Der Scheduler lädt fehlende Anhänge aktiver Tickets (≤30 Tage) automatisch nach. Lea und Grokbot haben denselben lesenden Zugriff über ihre jeweiligen /lea- bzw. /grokbot-Endpunkte. Weiterleitungen (forward_email) übernehmen die Original­anhänge automatisch.\n\n' +
         '## Interne E-Mails & Weiterleitungen (ab 1.28.0)\n' +
         'Zusätzlich zur Kundenantwort (send_email) gibt es zwei INTERNE Aktionstypen, die über denselben Ablauf laufen (Entwurf → Grokbot-Freigabe → Ausführungskontrolle), aber NIEMALS als Kundenantwort gelten:\n' +
         '- send_internal_email: gezielte interne E-Mail (z. B. an yusuf@/kris@/marketing@). Lea reicht einen Entwurf mit subject/body, recipients:[<interne Adresse>] und plannedActions:[{"type":"send_internal_email","params":{"to":"yusuf@filapen.de"}}] ein; Grokbot gibt approvedActions:[{"type":"send_internal_email","params":{"to":"yusuf@filapen.de"}}] frei; Lea ruft /lea/execute mit actionType="send_internal_email".\n' +

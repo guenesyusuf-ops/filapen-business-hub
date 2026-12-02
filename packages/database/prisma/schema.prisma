@@ -5909,6 +5909,7 @@ model CsTicket {
   approvals     CsApproval[]
   staffRequests CsStaffRequest[]
   followups     CsFollowup[]
+  attachmentsRel CsTicketAttachment[]
 
   @@unique([orgId, ticketNo], map: "uq_cs_ticket_no")
   @@index([orgId, status])
@@ -5926,6 +5927,7 @@ model CsTicketMessage {
   subject           String?   @db.VarChar(500)
   body              String?   @db.Text
   attachments       Json?     @db.JsonB
+  attachmentsChecked Boolean  @default(false) @map("attachments_checked")
   receivedAt        DateTime? @map("received_at") @db.Timestamptz
   receivedAtSource  String    @default("simulated") @map("received_at_source") @db.VarChar(20)
   createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
@@ -5934,6 +5936,30 @@ model CsTicketMessage {
 
   @@index([orgId, ticketId])
   @@map("cs_ticket_messages")
+}
+
+model CsTicketAttachment {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId             String   @map("org_id") @db.Uuid
+  ticketId          String   @map("ticket_id") @db.Uuid
+  messageId         String?  @map("message_id") @db.Uuid
+  externalMessageId String?  @map("external_message_id") @db.VarChar(255)
+  graphAttachmentId String?  @map("graph_attachment_id") @db.VarChar(512)
+  name              String?  @db.VarChar(500)
+  contentType       String?  @map("content_type") @db.VarChar(255)
+  size              Int?
+  isInline          Boolean  @default(false) @map("is_inline")
+  contentId         String?  @map("content_id") @db.VarChar(255)
+  storageKey        String?  @map("storage_key") @db.VarChar(1024)
+  sha256            String?  @db.VarChar(64)
+  // available = in R2 gespeichert; source_missing = an der Quelle nicht mehr verfügbar; failed = Importfehler.
+  status            String   @default("available") @db.VarChar(20)
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  ticket CsTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, ticketId])
+  @@map("cs_ticket_attachments")
 }
 
 model CsDraft {

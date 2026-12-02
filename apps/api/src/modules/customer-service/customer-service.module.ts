@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { IntegrationModule } from '../integration/integration.module';
+import { StorageModule } from '../../common/storage/storage.module';
+import { CsAttachmentService } from './cs-attachment.service';
 import { CsShopifyService } from './cs-shopify.service';
 import { CsBotAuthService } from './cs-auth';
 import { CsAuditService } from './cs-audit.service';
@@ -24,9 +26,10 @@ import { CsGrokbotController } from './cs-grokbot.controller';
  * keine externen Aktionen. Getrennte Bot-Identitäten (csb_) für Lea und Grokbot.
  */
 @Module({
-  imports: [AuthModule, IntegrationModule],
+  imports: [AuthModule, IntegrationModule, StorageModule],
   controllers: [CustomerServiceController, CsLeaController, CsGrokbotController],
   providers: [
+    CsAttachmentService,
     CsBotAuthService,
     CsAuditService,
     CsService,

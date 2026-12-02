@@ -1,5 +1,7 @@
-import { BadRequestException, Body, Controller, Get, Headers, Param, Post, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Headers, Param, Post, Query, Res, StreamableFile, NotFoundException } from '@nestjs/common';
+import type { Response } from 'express';
 import { CsBotAuthService } from './cs-auth';
+import { CsAttachmentService } from './cs-attachment.service';
 import { CsTicketService } from './cs-ticket.service';
 import { CsDraftService } from './cs-draft.service';
 import { CsApprovalService } from './cs-approval.service';
@@ -24,6 +26,7 @@ export class CsLeaController {
     private readonly cs: CsService,
     private readonly orchestrator: CsOrchestratorService,
     private readonly shopify: CsShopifyService,
+    private readonly attachments: CsAttachmentService,
   ) {}
 
   private async ctx(authHeader: string) {
@@ -133,6 +136,25 @@ export class CsLeaController {
     const c = await this.ctx(a);
     this.botAuth.assertScope(c, 'ticket:read');
     return this.tickets.relatedCases(c.orgId, id);
+  }
+
+  /** Anhänge eines Tickets (lesend, Metadaten) — für Lea zur Berücksichtigung von Kundenbildern/Dokumenten. */
+  @Get('tickets/:id/attachments')
+  async attachmentsList(@Headers('authorization') a: string, @Param('id') id: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'ticket:read');
+    return this.attachments.list(c.orgId, id);
+  }
+
+  /** Geschützter Anhang-Stream (lesend) — nie öffentlich; nur mit gültigem Lea-Token. */
+  @Get('attachments/:attId/content')
+  async attachmentContent(@Headers('authorization') a: string, @Param('attId') attId: string, @Query('download') download: string | undefined, @Res({ passthrough: true }) res: Response): Promise<StreamableFile> {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'ticket:read');
+    const obj = await this.attachments.getStream(c.orgId, attId);
+    if (!obj) throw new NotFoundException('Anhang nicht verfügbar');
+    res.set({ 'Content-Type': obj.contentType || 'application/octet-stream', 'Content-Disposition': `${download === '1' ? 'attachment' : 'inline'}; filename="${(obj.name || 'anhang').replace(/"/g, '')}"`, ...(obj.contentLength ? { 'Content-Length': String(obj.contentLength) } : {}), 'Cache-Control': 'private, max-age=300' });
+    return new StreamableFile(obj.body as any);
   }
 
   @Post('tickets/:id/messages')

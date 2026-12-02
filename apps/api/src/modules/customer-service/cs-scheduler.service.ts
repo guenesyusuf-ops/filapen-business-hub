@@ -5,6 +5,7 @@ import { CsOrchestratorService } from './cs-orchestrator.service';
 import { CsStaffService } from './cs-staff.service';
 import { CsReportService } from './cs-report.service';
 import { CsOutlookService } from './cs-outlook.service';
+import { CsAttachmentService } from './cs-attachment.service';
 import { CsAuditService } from './cs-audit.service';
 import { waitAnchorsByTicket, ticketAgeCutoff, CS_MAX_TICKET_AGE_DAYS, isRecheckableBlockReason } from './cs-wait.util';
 
@@ -34,6 +35,7 @@ export class CsSchedulerService {
     private readonly staff: CsStaffService,
     private readonly reports: CsReportService,
     private readonly outlook: CsOutlookService,
+    private readonly attachments: CsAttachmentService,
     private readonly audit: CsAuditService,
   ) {}
 
@@ -89,12 +91,14 @@ export class CsSchedulerService {
     // aber bereits erfolgreich beantwortet wurden → korrekten Status wiederherstellen.
     const reconciled = await this.reconcileStuckTickets(orgId).catch(() => ({ reconciled: 0 }));
     const outboundBackfill = await this.backfillOutboundMessages(orgId).catch(() => ({ created: 0, candidates: 0 }));
+    // Kundenanhänge aktiver Tickets aus Outlook nachladen (Bilder/Videos/PDFs/CID), privat in R2.
+    const attachments = await this.attachments.backfill(orgId, { max: 15 }).catch(() => ({ messagesChecked: 0, imported: 0 }));
     // PUMPE: beide Rollen bis zur freien Kapazität wecken, solange fällige Aufträge warten —
     // auch solche aus früheren Takten, die nie abgeholt wurden (behebt liegengebliebene Freigaben).
     const pumpLea = await this.orchestrator.pumpRole(orgId, 'lea').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const pumpGrok = await this.orchestrator.pumpRole(orgId, 'grokbot').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, outboundBackfill, pumpLea, pumpGrok, backlog, dailyReport };
+    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
   }
 
   /**
