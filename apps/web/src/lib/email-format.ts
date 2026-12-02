@@ -1,8 +1,10 @@
 // Spiegelt apps/api/.../cs-email-format.ts — die Hub-Vorschau einer Kundenantwort muss der
 // tatsächlich versendeten E-Mail entsprechen (Helvetica/Arial, 12 pt, Schwarz, 400, 1,5, links,
 // Absätze, **Fett**, Emojis). Nur für UNSERE Entwürfe/Antworten, nicht für Kundennachrichten.
+// Keine feste Farbe/kein Hintergrund → erbt die moduskorrekte Farbe des Containers (Hub-Theme) bzw.
+// des E-Mail-Clients. color-scheme:light dark für native Dark-Mode-Darstellung.
 const BODY_STYLE =
-  'font-family:Helvetica,Arial,sans-serif;font-size:12pt;font-weight:400;color:#000000;line-height:1.5;text-align:left;';
+  'font-family:Helvetica,Arial,sans-serif;font-size:12pt;font-weight:400;line-height:1.5;text-align:left;color-scheme:light dark;';
 const P_STYLE = 'margin:0 0 14px 0;';
 
 function escapeHtml(s: string): string {

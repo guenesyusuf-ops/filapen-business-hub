@@ -97,7 +97,7 @@ export default function CsTicketDetailPage() {
                   </div>
                   {d.subject && <div className="text-[13px] font-medium text-[var(--text-primary)] mt-1">{d.subject}</div>}
                   {d.body
-                    ? <div className="rounded-lg border border-[var(--border-color)] bg-white p-3 mt-1" dangerouslySetInnerHTML={{ __html: renderCustomerEmailHtml(d.body) }} />
+                    ? <div className="rounded-lg border border-[var(--border-color)] bg-[var(--card-bg)] text-[var(--text-primary)] p-3 mt-1" dangerouslySetInnerHTML={{ __html: renderCustomerEmailHtml(d.body) }} />
                     : null}
                   {Array.isArray(d.plannedActions) && d.plannedActions.length > 0 && (
                     <div className="text-[12px] text-[var(--text-secondary)] mt-2">Geplante Aktionen: {d.plannedActions.map((a: any) => a.type).join(', ')}</div>

@@ -71,7 +71,7 @@ export default function CsApprovalsPage() {
                     {latestDraft && <span className="font-mono text-[10px] normal-case text-[var(--text-tertiary)]">SHA256 {latestDraft.checksum.slice(0, 12)}…</span>}
                   </div>
                   {latestDraft?.body
-                    ? <div className="rounded-lg border border-[var(--border-color)] bg-white p-3" dangerouslySetInnerHTML={{ __html: renderCustomerEmailHtml(latestDraft.body) }} />
+                    ? <div className="rounded-lg border border-[var(--border-color)] bg-[var(--card-bg)] text-[var(--text-primary)] p-3" dangerouslySetInnerHTML={{ __html: renderCustomerEmailHtml(latestDraft.body) }} />
                     : <div className="text-[13px] text-[var(--text-tertiary)]">—</div>}
                   <p className="text-[11px] text-[var(--text-tertiary)] mt-1">Vorschau entspricht der versendeten E-Mail (Helvetica 12 pt, 1,5, linksbündig).</p>
                 </CardBody></Card>
