@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuditService } from './cs-audit.service';
+import { ticketAgeCutoff } from './cs-wait.util';
 
 const LEASE_MS = 5 * 60 * 1000; // Bearbeitungs-Lease; danach wird der Auftrag wieder vergeben.
 const BACKOFF_BASE_MS = 30 * 1000; // exponentielles Backoff bei Wiederholung.
@@ -93,8 +94,10 @@ export class CsOrchestratorService {
     // Kandidaten FIFO (älteste Anfrage zuerst). Auch bereits beantwortete/abgeschlossene Tickets,
     // damit FOLGEFRAGEN erfasst werden. „Zu bearbeiten" = letzte Kundennachricht ist neuer als die
     // letzte gesendete Antwort UND es existiert noch kein Entwurf FÜR DIESE RUNDE.
+    // Altersgrenze: nur Tickets, deren LETZTE Kundennachricht innerhalb der 30-Tage-Grenze liegt,
+    // an Lea übergeben (ältere werden separat ausgeschlossen, s. Scheduler.excludeAgedTickets).
     const tickets = await this.prisma.csTicket.findMany({
-      where: { orgId, lastCustomerMessageAt: { not: null } },
+      where: { orgId, lastCustomerMessageAt: { gte: ticketAgeCutoff() } },
       orderBy: [{ firstMessageAt: 'asc' }, { createdAt: 'asc' }],
       take: 300,
       select: { id: true, firstMessageAt: true, createdAt: true, lastCustomerMessageAt: true, resolvedAt: true, mailbox: true, customerEmail: true },

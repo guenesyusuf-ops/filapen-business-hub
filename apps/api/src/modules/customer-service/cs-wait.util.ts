@@ -1,6 +1,18 @@
 import { PrismaService } from '../../prisma/prisma.service';
 
 /**
+ * Altersgrenze: Kundenanfragen, deren LETZTE echte Kundennachricht älter als N Tage ist, werden
+ * nicht mehr bearbeitet/beantwortet. Dynamisch (rollierendes Fenster relativ zu jetzt), für beide
+ * Postfächer. Maßgeblich ist lastCustomerMessageAt (tatsächliches Eingangsdatum), NICHT Import-/
+ * Erstelldatum. Per Env übersteuerbar. Schreibt ein Ticket erneut, rückt lastCustomerMessageAt vor
+ * → es wird automatisch wieder bearbeitbar.
+ */
+export const CS_MAX_TICKET_AGE_DAYS = Math.max(1, parseInt(process.env.CS_MAX_TICKET_AGE_DAYS ?? '30', 10) || 30);
+export function ticketAgeCutoff(): Date {
+  return new Date(Date.now() - CS_MAX_TICKET_AGE_DAYS * 86400000);
+}
+
+/**
  * Wartezeit-Anker je Ticket = Zeitpunkt der ERSTEN noch unbeantworteten Kundennachricht.
  *
  * Verbindliche Regeln (Grokbot-Korrektur):

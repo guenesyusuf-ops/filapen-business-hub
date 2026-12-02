@@ -6,7 +6,7 @@ import { CsStaffService } from './cs-staff.service';
 import { CsReportService } from './cs-report.service';
 import { CsOutlookService } from './cs-outlook.service';
 import { CsAuditService } from './cs-audit.service';
-import { waitAnchorsByTicket } from './cs-wait.util';
+import { waitAnchorsByTicket, ticketAgeCutoff, CS_MAX_TICKET_AGE_DAYS } from './cs-wait.util';
 
 /**
  * Zeitgesteuerte Absicherung der Auftragssteuerung (Phase 1D, Punkt 6).
@@ -67,6 +67,8 @@ export class CsSchedulerService {
     const reclassRepair = reclass.affectedTicketIds.length
       ? await this.orchestrator.repairReactivatedByOwnMessage(orgId, reclass.affectedTicketIds).catch(() => ({ fixedStatus: 0, cancelled: 0, invalidated: 0 }))
       : { fixedStatus: 0, cancelled: 0, invalidated: 0 };
+    // Altersgrenze: zu alte Tickets (letzte Kundennachricht > 30 Tage) aus der aktiven Bearbeitung nehmen.
+    const aged = await this.excludeAgedTickets(orgId).catch(() => ({ excluded: 0, cancelledTasks: 0, invalidatedApprovals: 0 }));
     const dueExecutions = await this.enqueueDueExecutions(orgId);
     // Posteingang abrufen — intern streng gated (nur Produktiv + freigeschaltet).
     const inbox = await this.outlook.ingestInbox(orgId).catch(() => ({ ingested: 0, reason: 'error' }));
@@ -89,7 +91,7 @@ export class CsSchedulerService {
     const pumpLea = await this.orchestrator.pumpRole(orgId, 'lea').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const pumpGrok = await this.orchestrator.pumpRole(orgId, 'grokbot').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, pumpLea, pumpGrok, backlog, dailyReport };
+    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, aged, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, pumpLea, pumpGrok, backlog, dailyReport };
   }
 
   /**
@@ -133,6 +135,27 @@ export class CsSchedulerService {
    * escalation_notify-Auftrag. Behebt frühere von Lea vorbereitete Anfragen, die nie zugestellt wurden
    * (keine E-Mail an Kris/Yusuf → Kundenanliegen blieb liegen). Idempotent über dedupKey je Anfrage.
    */
+  /**
+   * ALTERSGRENZE: Tickets, deren letzte echte Kundennachricht älter als 30 Tage ist, aus der aktiven
+   * Bearbeitung nehmen. Status → 'age_excluded' (NICHT beantwortet/resolved), offene Aufträge storniert,
+   * offene Freigaben entwertet (kein Versand). KEIN Löschen von Tickets/Nachrichten/Entwürfen/Verläufen.
+   * Schreibt der Kunde erneut, wird das Ticket über createOrAppend wieder auf 'new' gesetzt.
+   */
+  async excludeAgedTickets(orgId: string) {
+    const cutoff = ticketAgeCutoff();
+    const aged = await this.prisma.csTicket.findMany({
+      where: { orgId, lastCustomerMessageAt: { lt: cutoff }, status: { notIn: ['resolved', 'age_excluded'] } },
+      select: { id: true }, take: 500,
+    });
+    if (!aged.length) return { excluded: 0, cancelledTasks: 0, invalidatedApprovals: 0 };
+    const ids = aged.map((t) => t.id);
+    const inv = await this.prisma.csApproval.updateMany({ where: { orgId, ticketId: { in: ids }, valid: true, usedAt: null }, data: { valid: false, invalidatedReason: 'age_exceeded' } });
+    const canc = await this.prisma.csBotTask.updateMany({ where: { orgId, ticketId: { in: ids }, status: { in: ['queued', 'claimed', 'processing'] } }, data: { status: 'cancelled', lastError: 'age_exceeded' } });
+    await this.prisma.csTicket.updateMany({ where: { id: { in: ids } }, data: { status: 'age_excluded' } });
+    await this.audit.log(orgId, { actorType: 'system', action: 'ticket.age_excluded', entityType: 'ticket', summary: `${ids.length} Ticket(s) wegen Altersgrenze (>${CS_MAX_TICKET_AGE_DAYS} Tage) ausgeschlossen; ${canc.count} Auftrag/Aufträge storniert, ${inv.count} Freigabe(n) entwertet` });
+    return { excluded: ids.length, cancelledTasks: canc.count, invalidatedApprovals: inv.count };
+  }
+
   async ensureStaffNotifications(orgId: string) {
     const open = await this.prisma.csStaffRequest.findMany({ where: { orgId, status: 'open', notifiedAt: null }, select: { id: true, ticketId: true, assignee: true }, take: 100 });
     let enqueued = 0;
@@ -243,9 +266,14 @@ export class CsSchedulerService {
     const anchorTickets = approvals.map((a) => a.ticket).filter((t): t is NonNullable<typeof t> => !!t);
     const anchors = await waitAnchorsByTicket(this.prisma, orgId, anchorTickets);
 
+    const ageCutMs = ticketAgeCutoff().getTime();
     let candidates = 0;
     let enqueued = 0;
     for (const a of approvals) {
+      // Altersgrenze: Freigaben zu Tickets, deren letzte Kundennachricht älter als 30 Tage ist,
+      // führen zu KEINER Ausführung (werden separat ausgeschlossen).
+      const lcmAge = a.ticket?.lastCustomerMessageAt ? new Date(a.ticket.lastCustomerMessageAt).getTime() : 0;
+      if (lcmAge < ageCutMs) continue;
       // Wartezeit ab der ERSTEN noch unbeantworteten Kundennachricht (nicht der letzten).
       // Folgefragen setzen die Frist nicht zurück. Wartezeit-Ausnahme → sofort fällig.
       const ref = a.ticket ? anchors.get(a.ticket.id) ?? null : null;

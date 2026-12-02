@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuditService } from './cs-audit.service';
+import { ticketAgeCutoff } from './cs-wait.util';
 
 const STATUSES = [
   'new', 'in_progress', 'waiting_for_review', 'revision_required', 'approved',
@@ -164,7 +165,10 @@ export class CsTicketService {
       },
     });
     // Letzte Kundennachricht als Wartezeit-Basis fortschreiben (gilt für create + append).
-    await this.prisma.csTicket.update({ where: { id: ticket.id }, data: { lastCustomerMessageAt: received.date } });
+    // War das Ticket wegen Altersgrenze ausgeschlossen, macht die neue Nachricht es wieder aktuell
+    // → zurück auf 'new', damit es regulär (wieder) bearbeitet wird.
+    const reactivateAged = ticket.status === 'age_excluded';
+    await this.prisma.csTicket.update({ where: { id: ticket.id }, data: { lastCustomerMessageAt: received.date, ...(reactivateAged ? { status: 'new' } : {}) } });
     // Neue Kundennachricht → bestehende offene Freigaben dieses Tickets ungültig machen.
     if (!created) {
       await this.prisma.csApproval.updateMany({
@@ -236,7 +240,8 @@ export class CsTicketService {
   async queue(orgId: string, opts: { limit?: number } = {}) {
     const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
     const tickets = await this.prisma.csTicket.findMany({
-      where: { orgId, lastCustomerMessageAt: { not: null } },
+      // Altersgrenze: nur Tickets mit letzter Kundennachricht innerhalb der 30-Tage-Grenze.
+      where: { orgId, lastCustomerMessageAt: { gte: ticketAgeCutoff() } },
       orderBy: [{ firstMessageAt: 'asc' }, { createdAt: 'asc' }], take: 300,
       select: { id: true, ticketNo: true, subject: true, status: true, mailbox: true, customerEmail: true, orderNumber: true, firstMessageAt: true, lastCustomerMessageAt: true, resolvedAt: true },
     });

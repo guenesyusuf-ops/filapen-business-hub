@@ -9,7 +9,7 @@ import { CsOrchestratorService } from './cs-orchestrator.service';
 import { CsOutlookService } from './cs-outlook.service';
 import { CsShopifyService } from './cs-shopify.service';
 import { computeKcReleaseSignature } from '../knowledge-center/kc-release.util';
-import { waitAnchorsByTicket } from './cs-wait.util';
+import { waitAnchorsByTicket, ticketAgeCutoff } from './cs-wait.util';
 
 const DECISIONS = ['approved', 'revision_required', 'escalate_kris', 'escalate_yusuf', 'blocked'];
 const ACTION_INTEGRATION: Record<string, string> = {
@@ -438,6 +438,13 @@ export class CsApprovalService {
         AND direction='inbound' AND length(body) = 255`;
     checks.messageComplete = Number(truncatedRows[0]?.n ?? 0) === 0;
     if (!checks.messageComplete) return block('nachricht_unvollstaendig', checks);
+
+    // 5c. ALTERSGRENZE (unmittelbar vor Versand): letzte Kundennachricht älter als 30 Tage → NICHT
+    // senden (Anfrage zu alt). Dauerhafte Sperre; bei erneutem Kundenschreiben rückt lastCustomerMessageAt
+    // vor und das Ticket wird regulär wieder bearbeitet.
+    const lcmTs = ticket!.lastCustomerMessageAt ? new Date(ticket!.lastCustomerMessageAt).getTime() : 0;
+    checks.withinMaxAge = lcmTs >= ticketAgeCutoff().getTime();
+    if (!checks.withinMaxAge) return block('anfrage_zu_alt', checks);
 
     // 6. Relevante Wissensversionen unverändert (feingranular)
     checks.knowledgeUnchanged = await this.knowledgeUnchanged(bot.orgId, approval!.reviewedKnowledge);
