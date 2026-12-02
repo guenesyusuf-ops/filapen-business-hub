@@ -236,7 +236,7 @@ export class CsTicketService {
     const tickets = await this.prisma.csTicket.findMany({
       where: { orgId, lastCustomerMessageAt: { not: null } },
       orderBy: [{ firstMessageAt: 'asc' }, { createdAt: 'asc' }], take: 300,
-      select: { id: true, ticketNo: true, subject: true, status: true, mailbox: true, customerEmail: true, orderNumber: true, firstMessageAt: true, lastCustomerMessageAt: true },
+      select: { id: true, ticketNo: true, subject: true, status: true, mailbox: true, customerEmail: true, orderNumber: true, firstMessageAt: true, lastCustomerMessageAt: true, resolvedAt: true },
     });
     const ids = tickets.map((t) => t.id);
     const [lastAnswer, drafts] = await Promise.all([
@@ -247,7 +247,8 @@ export class CsTicketService {
     for (const d of drafts) if (!lastDraft.has(d.ticketId)) lastDraft.set(d.ticketId, d.createdAt.getTime());
     return tickets.filter((t) => {
       const lcm = t.lastCustomerMessageAt!.getTime();
-      return lcm > (lastAnswer.get(t.id) ?? 0) && lcm > (lastDraft.get(t.id) ?? 0);
+      const handledUntil = Math.max(lastAnswer.get(t.id) ?? 0, t.resolvedAt ? t.resolvedAt.getTime() : 0);
+      return lcm > handledUntil && lcm > (lastDraft.get(t.id) ?? 0);
     }).slice(0, limit);
   }
 
@@ -255,11 +256,12 @@ export class CsTicketService {
   async backlogMetrics(orgId: string) {
     const tickets = await this.prisma.csTicket.findMany({
       where: { orgId, lastCustomerMessageAt: { not: null } },
-      select: { id: true, ticketNo: true, firstMessageAt: true, lastCustomerMessageAt: true, customerEmail: true, orderNumber: true },
+      select: { id: true, ticketNo: true, firstMessageAt: true, lastCustomerMessageAt: true, customerEmail: true, orderNumber: true, resolvedAt: true },
     });
     const lastAnswer = await this.lastAnswerByTicket(orgId, tickets.map((t) => t.id));
-    // offen/unbeantwortet = letzte Kundennachricht neuer als letzte Antwort (deckt Folgefragen ab)
-    const openTickets = tickets.filter((t) => t.lastCustomerMessageAt!.getTime() > (lastAnswer.get(t.id) ?? 0));
+    // offen/unbeantwortet = letzte Kundennachricht neuer als letzte Antwort ODER Abschluss (resolvedAt).
+    // Abgeschlossene Tickets ohne neuere Kundennachricht zählen NICHT als offen (keine Alt-Testtickets).
+    const openTickets = tickets.filter((t) => t.lastCustomerMessageAt!.getTime() > Math.max(lastAnswer.get(t.id) ?? 0, t.resolvedAt ? t.resolvedAt.getTime() : 0));
     const processed = tickets.length - openTickets.length;
     const oldest = openTickets.reduce<{ at: Date; no: string } | null>((acc, t) => {
       const at = t.firstMessageAt ?? t.lastCustomerMessageAt!;

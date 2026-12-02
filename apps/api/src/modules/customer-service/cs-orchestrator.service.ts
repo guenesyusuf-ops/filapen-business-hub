@@ -66,7 +66,7 @@ export class CsOrchestratorService {
       where: { orgId, lastCustomerMessageAt: { not: null } },
       orderBy: [{ firstMessageAt: 'asc' }, { createdAt: 'asc' }],
       take: 300,
-      select: { id: true, firstMessageAt: true, createdAt: true, lastCustomerMessageAt: true },
+      select: { id: true, firstMessageAt: true, createdAt: true, lastCustomerMessageAt: true, resolvedAt: true },
     });
     if (tickets.length === 0) return { activated: 0 };
     const ids = tickets.map((t) => t.id);
@@ -82,7 +82,11 @@ export class CsOrchestratorService {
     for (const t of tickets) {
       if (activated >= limit) break;
       const lcm = t.lastCustomerMessageAt!.getTime();
-      const needsWork = lcm > (lastAnswer.get(t.id) ?? 0) && lcm > (lastDraft.get(t.id) ?? 0);
+      // „Erledigt bis"-Grenze = letzte Antwort ODER Abschluss (resolvedAt). Ein abgeschlossenes Ticket
+      // OHNE neuere Kundennachricht wird NICHT reaktiviert (verhindert Wiederaktivierung alter Testtickets).
+      // Nur eine Kundennachricht NACH dieser Grenze (berechtigte Folgefrage) führt zu neuer Bearbeitung.
+      const handledUntil = Math.max(lastAnswer.get(t.id) ?? 0, t.resolvedAt ? t.resolvedAt.getTime() : 0);
+      const needsWork = lcm > handledUntil && lcm > (lastDraft.get(t.id) ?? 0);
       if (!needsWork) continue;
       // Stabiler dedupKey je Ticket: mehrere Nachrichten VOR der Antwort → nur EIN draft_request
       // (eine zusammenfassende Antwort). Nach einer Antwort ist der alte Auftrag 'done' → neue Runde zulässig.
