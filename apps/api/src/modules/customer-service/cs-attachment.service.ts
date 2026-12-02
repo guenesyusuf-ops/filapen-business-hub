@@ -71,7 +71,7 @@ export class CsAttachmentService {
    * Markiert jede geprüfte Nachricht (attachmentsChecked), damit nicht in jedem Takt erneut gegen Graph
    * geprüft wird. Graph-Fehler lassen die Markierung offen (Wiederholung im nächsten Takt).
    */
-  async backfill(orgId: string, opts: { max?: number } = {}): Promise<{ messagesChecked: number; imported: number }> {
+  async backfill(orgId: string, opts: { max?: number } = {}): Promise<{ messagesChecked: number; imported: number; errors?: number }> {
     const max = Math.max(1, Math.min(opts.max ?? 15, 50));
     const cutoff = ticketAgeCutoff();
     const msgs = await this.prisma.$queryRaw<Array<{ id: string; external_message_id: string; ticket_id: string; mailbox: string }>>`
