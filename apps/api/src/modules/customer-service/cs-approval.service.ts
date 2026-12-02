@@ -413,6 +413,17 @@ export class CsApprovalService {
     checks.noNewerCustomerMessage = !newerMsg;
     if (!checks.noNewerCustomerMessage) return block('neue_kundennachricht', checks);
 
+    // 5b. SICHERHEIT: NIE auf einer unvollständig importierten (auf 255 Zeichen abgeschnittenen)
+    // Kundennachricht ausführen — sonst droht eine falsche Antwort auf Basis des halben Anliegens.
+    // Der Vollinhalt wird per Backfill nachgeladen; bis dahin wird die Ausführung zurückgestellt
+    // (recheckbar: nach dem Nachladen greift ohnehin die Freigabe-Entwertung + Neuprüfung).
+    const truncatedRows = await this.prisma.$queryRaw<Array<{ n: bigint }>>`
+      SELECT count(*)::bigint AS n FROM cs_ticket_messages
+      WHERE org_id = ${bot.orgId}::uuid AND ticket_id = ${input.ticketId}::uuid
+        AND direction='inbound' AND length(body) = 255`;
+    checks.messageComplete = Number(truncatedRows[0]?.n ?? 0) === 0;
+    if (!checks.messageComplete) return block('nachricht_unvollstaendig', checks);
+
     // 6. Relevante Wissensversionen unverändert (feingranular)
     checks.knowledgeUnchanged = await this.knowledgeUnchanged(bot.orgId, approval!.reviewedKnowledge);
     if (!checks.knowledgeUnchanged) return block('wissen_geaendert', checks);
