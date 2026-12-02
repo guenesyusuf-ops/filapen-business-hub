@@ -6,6 +6,7 @@ import { CsStaffService } from './cs-staff.service';
 import { CsReportService } from './cs-report.service';
 import { CsOutlookService } from './cs-outlook.service';
 import { CsAuditService } from './cs-audit.service';
+import { waitAnchorsByTicket } from './cs-wait.util';
 
 /**
  * Zeitgesteuerte Absicherung der Auftragssteuerung (Phase 1D, Punkt 6).
@@ -197,17 +198,22 @@ export class CsSchedulerService {
         orgId, decision: 'approved', valid: true, usedAt: null,
         ...(live ? {} : { ticket: { is: { simulated: true } } }),
       },
-      select: { id: true, ticketId: true, draftId: true, waitExemption: true, ticket: { select: { lastCustomerMessageAt: true, firstMessageAt: true, createdAt: true } } },
+      select: { id: true, ticketId: true, draftId: true, waitExemption: true, ticket: { select: { id: true, lastCustomerMessageAt: true, firstMessageAt: true, createdAt: true, resolvedAt: true } } },
       take: 200,
     });
+
+    // Wartezeit-Anker (erste noch unbeantwortete Kundennachricht) — DIESELBE Grundlage wie die
+    // Freigabekontrolle (cs-approval.requestExecution über waitAnchorsByTicket).
+    const anchorTickets = approvals.map((a) => a.ticket).filter((t): t is NonNullable<typeof t> => !!t);
+    const anchors = await waitAnchorsByTicket(this.prisma, orgId, anchorTickets);
 
     let candidates = 0;
     let enqueued = 0;
     for (const a of approvals) {
-      // Wartezeit mit DERSELBEN Referenz wie die Freigabekontrolle: letzte Kundennachricht
-      // (sonst erste Nachricht / Erstellzeit). Wartezeit-Ausnahme → sofort fällig.
-      const ref = a.ticket?.lastCustomerMessageAt ?? a.ticket?.firstMessageAt ?? a.ticket?.createdAt;
-      const due = a.waitExemption || (ref != null && new Date(ref).getTime() <= cutoffMs);
+      // Wartezeit ab der ERSTEN noch unbeantworteten Kundennachricht (nicht der letzten).
+      // Folgefragen setzen die Frist nicht zurück. Wartezeit-Ausnahme → sofort fällig.
+      const ref = a.ticket ? anchors.get(a.ticket.id) ?? null : null;
+      const due = a.waitExemption || (ref != null && ref <= cutoffMs);
       if (!due) continue;
       candidates++;
 

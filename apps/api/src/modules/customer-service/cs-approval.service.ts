@@ -9,6 +9,7 @@ import { CsOrchestratorService } from './cs-orchestrator.service';
 import { CsOutlookService } from './cs-outlook.service';
 import { CsShopifyService } from './cs-shopify.service';
 import { computeKcReleaseSignature } from '../knowledge-center/kc-release.util';
+import { waitAnchorsByTicket } from './cs-wait.util';
 
 const DECISIONS = ['approved', 'revision_required', 'escalate_kris', 'escalate_yusuf', 'blocked'];
 const ACTION_INTEGRATION: Record<string, string> = {
@@ -458,10 +459,12 @@ export class CsApprovalService {
     // 60-Minuten-Sperre. Lea kann die Ausnahme NICHT selbst setzen — maßgeblich ist
     // ausschließlich die serverseitig gespeicherte Freigabe.
     const waitMin = settings?.waitMinutes ?? 60;
-    // Wartezeit ab der LETZTEN relevanten Kundennachricht (nicht der ersten) — gemeinsame
-    // Berechnungsgrundlage mit dem Scheduler (cs-scheduler.enqueueDueExecutions).
-    const refTime = ticket!.lastCustomerMessageAt ?? ticket!.firstMessageAt ?? ticket!.createdAt;
-    checks.waitElapsed = Date.now() - new Date(refTime).getTime() >= waitMin * 60 * 1000;
+    // Wartezeit ab der ERSTEN noch unbeantworteten Kundennachricht (nicht der letzten) — Folgefragen
+    // setzen die Frist NICHT zurück; nach einer Antwort beginnt eine neue Frist. GEMEINSAME
+    // Berechnungsgrundlage mit dem Scheduler über waitAnchorsByTicket (cs-wait.util).
+    const anchors = await waitAnchorsByTicket(this.prisma, bot.orgId, [ticket!]);
+    const refMs = anchors.get(ticket!.id) ?? new Date(ticket!.lastCustomerMessageAt ?? ticket!.firstMessageAt ?? ticket!.createdAt).getTime();
+    checks.waitElapsed = Date.now() - refMs >= waitMin * 60 * 1000;
     // Ausnahme gilt für die von Grokbot freigegebene (zeitkritische) Antwort selbst —
     // unabhängig vom Aktionstyp. So darf Lea z. B. auch bei fehlender Adresse, offener
     // Identitätsprüfung oder bereits versendeter Bestellung sofort antworten.

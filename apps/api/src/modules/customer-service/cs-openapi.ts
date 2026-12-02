@@ -9,7 +9,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
     openapi: '3.1.0',
     info: {
       title: 'Filapen KI-Kundenservice — Bot API (Lea + Grokbot)',
-      version: '1.14.0-concurrency-guard',
+      version: '1.15.0-wait-first-unanswered',
       description:
         'Getrennte Bot-Identitäten (csb_-Token, nur SHA-256-Hash gespeichert). Identität kommt ausschließlich aus dem Token. ' +
         'Lea (Rolle lea): operativer Service — Tickets, Entwürfe, Prüfanforderung, Mitarbeiteranfragen, Aktionsanforderung, automatische Auftragsannahme. ' +
@@ -35,7 +35,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
         '## Auftragsabsicherung\n' +
         'ack/fail werden nach Ablauf der Bearbeitungs-Lease abgelehnt (lease_expired) → kein verspätetes Bestätigen eines evtl. neu vergebenen Auftrags. Gleichzeitiger Webhook + Scheduler verarbeiten denselben Auftrag nicht doppelt (atomares FOR UPDATE SKIP LOCKED + dedupKey). Entscheidungen sind idempotent: eine identische Entscheidung für dieselbe Entwurfsversion erzeugt keine zweite Freigabe (idempotent:true). fail mit permanent=true legt den Auftrag SOFORT in Dead-Letter (keine automatischen Wiederholungen bei dauerhaft blockierten Ausführungen). Korrekturschleifen sind je Ticket begrenzt; danach automatische Eskalation an Kris. Wichtig: ein erfolgreich bearbeiteter AUFTRAG (task ack) ist NICHT dasselbe wie eine erfolgreich ausgeführte KUNDENAKTION (execute allowed & nicht simuliert).\n\n' +
         '## Wartezeit\n' +
-        'Die 60-Minuten-Wartezeit wird ab der LETZTEN relevanten Kundennachricht berechnet (ticket.lastCustomerMessageAt, sonst firstMessageAt) — Freigabekontrolle und Scheduler verwenden dieselbe Grundlage. Jede neue Kundennachricht entwertet offene Freigaben (new_customer_message). Die von Grokbot gesetzte Wartezeit-Ausnahme (waitExemption) hebt NUR die Wartezeit für die freigegebene Antwort auf — sie erlaubt NIEMALS automatisch eine Shopify-Adressänderung: die Adress-Aktion braucht weiterhin ihre eigene Freigabe (approvedActions) sowie Versandstatus-, Identitäts- und Adressprüfung.',
+        'Die 60-Minuten-Wartezeit läuft ab der ERSTEN noch unbeantworteten Kundennachricht (NICHT ab der letzten). Weitere Nachfragen zum selben offenen Anliegen setzen die Frist NICHT zurück; nach einer bereits gesendeten Antwort (oder Ticket-Abschluss) beginnt die nächste Kundennachricht eine NEUE Frist. Freigabekontrolle und Scheduler verwenden exakt dieselbe Grundlage (cs-wait.util/waitAnchorsByTicket). Historische Anfragen, die älter als 60 Minuten sind, sind unmittelbar nach Grokbots Freigabe fällig — KEINE zusätzliche Wartezeit nach der Freigabe. Jede neue Kundennachricht entwertet offene Freigaben (new_customer_message). Die von Grokbot gesetzte Wartezeit-Ausnahme (waitExemption) hebt NUR die Wartezeit für die freigegebene Antwort auf — sie erlaubt NIEMALS automatisch eine Shopify-Adressänderung: die Adress-Aktion braucht weiterhin ihre eigene Freigabe (approvedActions) sowie Versandstatus-, Identitäts- und Adressprüfung.',
     },
     servers: [{ url: base }],
     security: [{ CsBotToken: [] }],
