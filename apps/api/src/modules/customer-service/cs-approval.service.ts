@@ -80,6 +80,21 @@ export class CsApprovalService {
    *  - offene Aufträge dieses Tickets stornieren.
    * KEINE Kundenaktion, KEINE zusätzliche Freigabestufe.
    */
+  /**
+   * Freigabe wurde durch eine Wissensänderung (KC) unausführbar → NICHT dauerhaft „freigegeben"
+   * liegen lassen: Freigabe entwerten und den Entwurf über den bestehenden Lea-/Grokbot-Prozess
+   * erneut erstellen/prüfen lassen (keine zusätzliche Freigabestufe).
+   */
+  private async requeueForReview(bot: CsBotContext, ticketId: string, approvalId: string, reason: string) {
+    await this.prisma.csApproval.updateMany({ where: { id: approvalId, valid: true }, data: { valid: false, invalidatedReason: reason } }).catch(() => undefined);
+    const draft = await this.prisma.csDraft.findFirst({ where: { orgId: bot.orgId, ticketId, status: { in: ['submitted', 'approved', 'draft'] } }, orderBy: { createdAt: 'desc' }, select: { id: true } });
+    if (draft) {
+      await this.orchestrator.enqueue(bot.orgId, { type: 'revise', targetRole: 'lea', ticketId, draftId: draft.id, dedupKey: `revise:${draft.id}:${reason}`, payload: { correctionNotes: 'Der Wissensstand (Knowledge Center) hat sich seit der Freigabe geändert — bitte den Entwurf auf Basis des AKTUELLEN Wissens neu erstellen.' } }).catch(() => undefined);
+      await this.prisma.csTicket.update({ where: { id: ticketId }, data: { status: 'in_progress' } }).catch(() => undefined);
+    }
+    await this.audit.log(bot.orgId, { actorType: 'system', action: 'approval.requeued_kc_change', entityType: 'ticket', entityId: ticketId, ticketId, summary: `Freigabe entwertet (${reason}) → Neuprüfung angestoßen` });
+  }
+
   private async markAnsweredByStaff(bot: CsBotContext, ticketId: string, approvalId: string) {
     await this.prisma.csApproval.updateMany({ where: { orgId: bot.orgId, ticketId, valid: true, usedAt: null }, data: { valid: false, invalidatedReason: 'answered_by_staff' } }).catch(() => undefined);
     await this.prisma.csTicket.update({ where: { id: ticketId }, data: { status: 'resolved', resolvedAt: new Date(), resolvedReason: 'answered_by_staff', assignee: null } }).catch(() => undefined);
@@ -426,13 +441,13 @@ export class CsApprovalService {
 
     // 6. Relevante Wissensversionen unverändert (feingranular)
     checks.knowledgeUnchanged = await this.knowledgeUnchanged(bot.orgId, approval!.reviewedKnowledge);
-    if (!checks.knowledgeUnchanged) return block('wissen_geaendert', checks);
+    if (!checks.knowledgeUnchanged) { await this.requeueForReview(bot, input.ticketId, approval!.id, 'knowledge_changed'); return block('wissen_geaendert', checks); }
 
     // 6b. Zuverlässige Grobprüfung: KC-Release unverändert — JEDE Release-Änderung
     // seit der Freigabe erzwingt eine erneute Freigabe (Punkt 5).
     const curSig = await this.kcReleaseSig(bot.orgId);
     checks.kcReleaseUnchanged = !!approval!.kcReleaseSig && curSig === approval!.kcReleaseSig;
-    if (!checks.kcReleaseUnchanged) return block('wissen_release_geaendert', checks);
+    if (!checks.kcReleaseUnchanged) { await this.requeueForReview(bot, input.ticketId, approval!.id, 'kc_release_changed'); return block('wissen_release_geaendert', checks); }
 
     // 6c. Freigabe-Vorbedingungen erfüllt (z. B. vorgeschriebene interne Eskalation, Punkt 6).
     const conds = Array.isArray(approval!.requiredConditions) ? (approval!.requiredConditions as any[]) : [];
@@ -523,18 +538,22 @@ export class CsApprovalService {
         // Wenn ja → NICHT senden und Ticket als erledigt behandeln (keine weiteren Aufträge). Eine
         // weiterhin offene (neue) Kundenfrage ⇒ 'open' ⇒ regulärer Versand.
         if (ticket!.externalThreadId) {
-          const threadState = await this.outlook.threadAnsweredSince(ticket!.mailbox, ticket!.externalThreadId);
-          if (threadState === 'answered') {
-            checks.notAnsweredByStaff = false;
-            await this.markAnsweredByStaff(bot, input.ticketId, approval!.id);
-            return block('anliegen_durch_mitarbeiter_beantwortet', checks);
-          }
-          if (threadState === 'unknown') {
+          const info = await this.outlook.threadOutboundInfo(ticket!.mailbox, ticket!.externalThreadId);
+          if (info === 'unknown') {
             // Im Zweifel NICHT senden; vorübergehende Sperre → erneute Prüfung in der nächsten Runde.
             checks.threadStatusKnown = false;
             return block('thread_status_unklar', checks);
           }
-          checks.notAnsweredByStaff = true;
+          // Nur blockieren, wenn im Thread MEHR ausgehende Nachrichten liegen als WIR selbst gesendet
+          // haben → dann hat ein Mitarbeiter zusätzlich geantwortet. Eigene Zwischenbescheide (gleiche
+          // Anzahl) blockieren die finale Antwort NICHT (behebt hängende Mehrrunden-Vorgänge).
+          const ourSends = await this.prisma.csExecution.count({ where: { orgId: bot.orgId, ticketId: input.ticketId, actionType: 'send_email', status: { in: ['succeeded', 'sending'] }, simulated: false } });
+          const staffReplied = info.outboundCount > ourSends;
+          checks.notAnsweredByStaff = !staffReplied;
+          if (staffReplied) {
+            await this.markAnsweredByStaff(bot, input.ticketId, approval!.id);
+            return block('anliegen_durch_mitarbeiter_beantwortet', checks);
+          }
         }
         realPlan = { kind: 'email', mailbox: ticket!.mailbox, graphMessageId };
       } else if (integrationKey === 'shopify') {

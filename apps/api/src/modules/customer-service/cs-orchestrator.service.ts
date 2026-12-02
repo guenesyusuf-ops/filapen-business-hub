@@ -9,7 +9,7 @@ const BACKOFF_BASE_MS = 30 * 1000; // exponentielles Backoff bei Wiederholung.
 // die Aufträge selbst (claimNext, FIFO). Deshalb reicht EIN Weckruf je Rolle pro Durchlauf —
 // NICHT ein Weckruf je Auftrag (das stürmte die externen Bots in Drosselung/Abbrüche).
 // Per Env tunebar (CS_MAX_INFLIGHT_PER_ROLE), Default bewusst konservativ.
-const MAX_INFLIGHT_PER_ROLE = Math.max(1, parseInt(process.env.CS_MAX_INFLIGHT_PER_ROLE ?? '3', 10) || 3);
+const MAX_INFLIGHT_PER_ROLE = Math.max(1, parseInt(process.env.CS_MAX_INFLIGHT_PER_ROLE ?? '5', 10) || 5);
 
 /**
  * HUB-SEITE der automatischen Bot-Zusammenarbeit.
@@ -212,6 +212,31 @@ export class CsOrchestratorService {
       if (inflight >= MAX_INFLIGHT_PER_ROLE) return; // Bot ist ausgelastet — nicht nachstürmen.
       await this.dispatchWebhook(orgId, targetRole); // ohne taskId = reiner Weckruf
     } catch { /* Weckruf ist best-effort; der Scheduler weckt im nächsten Takt erneut. */ }
+  }
+
+  /**
+   * PUMPE: weckt eine Rolle je Takt bis zur freien Kapazität, SOLANGE fällige Aufträge in der
+   * Warteschlange liegen — unabhängig davon, ob in diesem Takt NEUE Arbeit entstand. Behebt das
+   * Verhungern bereits eingereihter, aber nie abgeholter Aufträge (execute_check/decision_ready/
+   * draft_request/revise), das sonst freigegebene Antworten dauerhaft liegen lässt. Jeder Weckruf
+   * ist inhaltslos; der Bot zieht die Aufträge selbst (claimNext, FIFO). Kapazitätsbasiert statt
+   * Sturm (CS_MAX_INFLIGHT_PER_ROLE), mit leichtem Jitter.
+   */
+  async pumpRole(orgId: string, targetRole: 'lea' | 'grokbot'): Promise<{ pinged: number; queuedDue: number; inflight: number }> {
+    try {
+      const inflight = await this.inflightCount(orgId, targetRole);
+      const queuedDue = await this.prisma.csBotTask.count({ where: { orgId, targetRole, status: 'queued', availableAt: { lte: new Date() } } });
+      const capacity = MAX_INFLIGHT_PER_ROLE - inflight;
+      if (capacity <= 0 || queuedDue <= 0) return { pinged: 0, queuedDue, inflight };
+      const toPing = Math.min(capacity, queuedDue);
+      let pinged = 0;
+      for (let i = 0; i < toPing; i++) {
+        const r = await this.dispatchWebhook(orgId, targetRole);
+        if (r.dispatched || r.simulated) pinged++;
+        if (i < toPing - 1) await new Promise((res) => setTimeout(res, 150));
+      }
+      return { pinged, queuedDue, inflight };
+    } catch { return { pinged: 0, queuedDue: 0, inflight: 0 }; }
   }
 
   /** Abgelaufene Leases zurückrollen (Zeitüberschreitung): wieder verfügbar machen oder Dead-Letter. */

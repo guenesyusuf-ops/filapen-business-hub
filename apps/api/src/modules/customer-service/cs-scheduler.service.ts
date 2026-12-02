@@ -83,8 +83,12 @@ export class CsSchedulerService {
     // Selbstheilung: Tickets, die ohne prüfbaren Entwurf in 'Wartet auf Grokbot/Versand' hängen,
     // aber bereits erfolgreich beantwortet wurden → korrekten Status wiederherstellen.
     const reconciled = await this.reconcileStuckTickets(orgId).catch(() => ({ reconciled: 0 }));
+    // PUMPE: beide Rollen bis zur freien Kapazität wecken, solange fällige Aufträge warten —
+    // auch solche aus früheren Takten, die nie abgeholt wurden (behebt liegengebliebene Freigaben).
+    const pumpLea = await this.orchestrator.pumpRole(orgId, 'lea').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
+    const pumpGrok = await this.orchestrator.pumpRole(orgId, 'grokbot').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, dueExecutions, inbox, activated, staffNotified, reconciled, backlog, dailyReport };
+    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, dueExecutions, inbox, activated, staffNotified, reconciled, pumpLea, pumpGrok, backlog, dailyReport };
   }
 
   /**

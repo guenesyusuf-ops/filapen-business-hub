@@ -237,17 +237,19 @@ export class CsOutlookService {
    * (auch durch einen Mitarbeiter in Outlook — nicht nur Gelesen/Ungelesen). Nachrichten NACH
    * der letzten gesendeten Antwort gelten als offen (neue Frage in beantwortetem Thread).
    */
-  private async analyzeConversation(mailbox: string, conversationId: string): Promise<{ answered: boolean; unanswered: Array<{ id: string; fromName?: string; fromAddr?: string; subject?: string; body?: string; receivedAt: string }> }> {
+  private async analyzeConversation(mailbox: string, conversationId: string): Promise<{ answered: boolean; outboundCount: number; unanswered: Array<{ id: string; fromName?: string; fromAddr?: string; subject?: string; body?: string; receivedAt: string }> }> {
     const filter = encodeURIComponent(`conversationId eq '${conversationId}'`);
     // VOLLSTÄNDIGER Body (body.content als Text) statt der 255-Zeichen-bodyPreview.
     const d = await this.graph('GET', `/users/${encodeURIComponent(mailbox)}/messages?$filter=${filter}&$top=50&$select=id,from,subject,body,bodyPreview,receivedDateTime`, undefined, { Prefer: 'outlook.body-content-type="text"' });
     const msgs: any[] = (d?.value ?? []).slice().sort((a, b) => new Date(a.receivedDateTime).getTime() - new Date(b.receivedDateTime).getTime());
     const mb = mailbox.toLowerCase();
     let lastSentIdx = -1;
-    msgs.forEach((m, i) => { if ((m.from?.emailAddress?.address ?? '').toLowerCase() === mb) lastSentIdx = i; });
+    let outboundCount = 0;
+    msgs.forEach((m, i) => { if ((m.from?.emailAddress?.address ?? '').toLowerCase() === mb) { lastSentIdx = i; outboundCount++; } });
     const after = msgs.slice(lastSentIdx + 1).filter((m) => (m.from?.emailAddress?.address ?? '').toLowerCase() !== mb);
     return {
       answered: after.length === 0,
+      outboundCount, // Anzahl vom Postfach ausgehender Nachrichten im Thread (eigene + evtl. Mitarbeiter)
       unanswered: after.map((m) => ({ id: m.id, fromName: m.from?.emailAddress?.name, fromAddr: m.from?.emailAddress?.address, subject: m.subject, body: (m.body?.content ?? m.bodyPreview), receivedAt: m.receivedDateTime })),
     };
   }
@@ -264,6 +266,22 @@ export class CsOutlookService {
     try {
       const a = await this.analyzeConversation(mailbox, conversationId);
       return a.answered ? 'answered' : 'open';
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  /**
+   * Thread-Antwortinfo für den Pre-Send-Schutz: Anzahl AUSGEHENDER Nachrichten im Thread und ob
+   * die letzte Nachricht vom Kunden stammt. Der Aufrufer vergleicht outboundCount mit den EIGENEN
+   * protokollierten Sendungen: liegt outboundCount darüber, hat ein MITARBEITER zusätzlich geantwortet
+   * (→ nicht erneut senden). Eigene Zwischenbescheide blockieren die finale Antwort dadurch NICHT.
+   */
+  async threadOutboundInfo(mailbox: string, conversationId: string): Promise<{ outboundCount: number; lastIsCustomer: boolean } | 'unknown'> {
+    if (!this.appConfigured()) return 'unknown';
+    try {
+      const a = await this.analyzeConversation(mailbox, conversationId);
+      return { outboundCount: a.outboundCount, lastIsCustomer: !a.answered };
     } catch {
       return 'unknown';
     }
