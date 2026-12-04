@@ -209,6 +209,26 @@ export default function CsTicketDetailPage() {
             <div><div className="text-[var(--text-tertiary)]">Kanal</div><div className="text-[var(--text-primary)]">{t.channel ?? '—'}</div></div>
             <div><div className="text-[var(--text-tertiary)]">Eingang</div><div className="text-[var(--text-primary)]">{dt(t.firstMessageAt)}</div></div>
           </div>
+          {/* AB14: verifizierte Shopify-Bestelldaten (nur lesend, gegen Kundenidentität bestätigt) */}
+          {t.orderNumberVerified === true && t.orderInfo && (
+            <div className="mt-3 rounded-lg p-3 text-[13px]" style={{ background: '#F0FDF4', border: '1px solid #15803D40' }}>
+              <div className="flex items-center gap-2 flex-wrap mb-1.5">
+                <span className="text-[12px] font-semibold uppercase tracking-wide" style={{ color: '#15803D' }}>Verifizierte Bestellung {t.orderInfo.name ?? ''}</span>
+                {t.orderInfo.financialStatus && <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--bg-secondary)] text-[var(--text-secondary)]">Zahlung: {t.orderInfo.financialStatus}</span>}
+                <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--bg-secondary)] text-[var(--text-secondary)]">Versand: {t.orderInfo.fulfillmentStatus ?? 'unversendet'}</span>
+                {t.orderInfo.cancelledAt && <span className="text-[11px] px-1.5 py-0.5 rounded" style={{ background: '#FEF2F2', color: '#DC2626' }}>storniert</span>}
+                {t.orderInfo.totalPrice && <span className="text-[11px] text-[var(--text-tertiary)]">{t.orderInfo.totalPrice} {t.orderInfo.currency}</span>}
+              </div>
+              {Array.isArray(t.orderInfo.lineItems) && t.orderInfo.lineItems.length > 0 && (
+                <ul className="list-disc pl-5 text-[var(--text-primary)] flex flex-col gap-0.5">
+                  {t.orderInfo.lineItems.map((li, i) => <li key={i}>{li.quantity ?? 1}× {li.title}{li.variant ? ` (${li.variant})` : ''}{li.sku ? ` · SKU ${li.sku}` : ''}{li.fulfillmentStatus ? ` — ${li.fulfillmentStatus}` : ''}</li>)}
+                </ul>
+              )}
+              {Array.isArray(t.orderInfo.fulfillments) && t.orderInfo.fulfillments.some((f) => f.trackingNumber) && (
+                <div className="mt-1 text-[12px] text-[var(--text-secondary)]">Sendung: {t.orderInfo.fulfillments.filter((f) => f.trackingNumber).map((f) => `${f.trackingCompany ?? ''} ${f.trackingNumber}`.trim()).join(', ')}</div>
+              )}
+            </div>
+          )}
         </CardBody>
       </Card>
 

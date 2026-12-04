@@ -59,6 +59,15 @@ export class CsSummaryService {
     // Kompakten, aber VOLLSTÄNDIGEN Verlauf als Fakten an das Modell geben (keine abgeschnittene Einzelnachricht).
     const facts: string[] = [];
     facts.push(`TICKET ${ticket.ticketNo} · Status: ${ticket.status} · Zuständig: ${ticket.assignee ?? '—'} · Bestellung: ${ticket.orderNumber ?? 'unbekannt'}${ticket.product ? ` · Produkt: ${ticket.product}` : ''}`);
+    // Verifizierte Shopify-Bestelldaten (nur wenn gegen Kundenidentität bestätigt) → exakter Zahl-/Versand-/
+    // Stornostatus, damit das Modell Rückerstattung NICHT mit Stornierung verwechselt und keine Fakten erfindet.
+    const oi: any = ticket.orderNumberVerified === true ? ticket.orderInfo : null;
+    if (oi) {
+      const items = Array.isArray(oi.lineItems) ? oi.lineItems.map((li: any) => `${li.quantity ?? 1}× ${li.title ?? ''}${li.variant ? ` (${li.variant})` : ''}`).join('; ') : '';
+      facts.push(`VERIFIZIERTE SHOPIFY-BESTELLUNG ${oi.name ?? ''}: Zahlstatus=${oi.financialStatus ?? '?'} · Versandstatus=${oi.fulfillmentStatus ?? 'unversendet'} · Storniert=${oi.cancelledAt ? `JA (${oi.cancelledAt})` : 'NEIN'} · Summe=${oi.totalPrice ?? '?'} ${oi.currency ?? ''}${items ? ` · Positionen: ${items}` : ''}. WICHTIG: „refunded" bedeutet zurückerstattet, NICHT automatisch storniert; Stornierung nur wenn Storniert=JA.`);
+    } else if (ticket.orderNumber) {
+      facts.push(`BESTELLNUMMER ${ticket.orderNumber} ist ERKANNT, aber NICHT gegen Shopify verifiziert — Bestelldetails/Storno-/Zahlstatus NICHT als gesichert darstellen.`);
+    }
     for (const m of messages) {
       const who = m.direction === 'inbound' ? 'KUNDE' : m.direction === 'outbound' ? (m.author === 'staff' ? 'MITARBEITER→KUNDE (versendet)' : 'BOT→KUNDE (versendet)') : `INTERN (${m.author})`;
       facts.push(`[${who} ${m.receivedAt ? new Date(m.receivedAt).toLocaleString('de-DE') : ''}] ${this.clean(m.subject, 120)} :: ${this.clean(m.body, 900)}`);
@@ -94,24 +103,37 @@ export class CsSummaryService {
     }
   }
 
-  /** Scheduler-Batch: aktive Tickets mit verändertem/fehlendem Stand neu zusammenfassen (ratenbegrenzt). */
-  async refreshBatch(orgId: string, max = 4): Promise<{ generated: number; checked: number }> {
-    if (!this.client) return { generated: 0, checked: 0 };
-    // Aktive Tickets zuerst; zuletzt aktualisierte zuerst. Gezielt die, deren Zusammenfassung fehlt oder
-    // deren Ticket sich seit der letzten Zusammenfassung verändert hat (updatedAt > aiSummaryAt).
-    // Fehlende Zusammenfassungen zuerst, dann die zuletzt veränderten. Unveränderte überspringt
-    // generateForTicket ohne KI-Aufruf (Signaturprüfung) → kostenschonend.
-    const rows = await this.prisma.csTicket.findMany({
-      where: { orgId, status: { notIn: ['age_excluded'] } },
-      orderBy: [{ aiSummaryAt: { sort: 'asc', nulls: 'first' } }, { updatedAt: 'desc' }], take: max * 4, select: { id: true },
-    }).catch(() => [] as Array<{ id: string }>);
+  /**
+   * Scheduler-Batch. WICHTIG (AB14): GEÄNDERTE Tickets haben VORRANG vor dem historischen Rückstand —
+   * neue Kundennachricht / Mitarbeiterentscheidung / versendete Antwort führt zeitnah zu einer
+   * aktualisierten Zusammenfassung und wartet NICHT hinter dem Altbestand. 2-Minuten-Marge schließt die
+   * gerade erst erzeugten Tickets aus (keine Selbst-Neuerzeugung). Danach füllt der Rückstand das Restbudget.
+   */
+  async refreshBatch(orgId: string, max = 4): Promise<{ generated: number; checked: number; changedQueued: number }> {
+    if (!this.client) return { generated: 0, checked: 0, changedQueued: 0 };
     let generated = 0; let checked = 0;
-    for (const r of rows) {
+    const changed = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
+      `SELECT id FROM cs_tickets WHERE org_id=$1 AND status <> 'age_excluded' AND ai_summary_at IS NOT NULL AND updated_at > ai_summary_at + interval '2 minutes' ORDER BY updated_at DESC LIMIT $2`,
+      orgId, max * 3,
+    ).catch(() => [] as Array<{ id: string }>);
+    for (const r of changed) {
       if (generated >= max) break;
       checked++;
       const res = await this.generateForTicket(orgId, r.id).catch(() => ({ generated: false }));
       if (res.generated) generated++;
     }
-    return { generated, checked };
+    if (generated < max) {
+      const missing = await this.prisma.csTicket.findMany({
+        where: { orgId, status: { notIn: ['age_excluded'] }, aiSummaryAt: null },
+        orderBy: { updatedAt: 'desc' }, take: (max - generated) * 3, select: { id: true },
+      }).catch(() => [] as Array<{ id: string }>);
+      for (const r of missing) {
+        if (generated >= max) break;
+        checked++;
+        const res = await this.generateForTicket(orgId, r.id).catch(() => ({ generated: false }));
+        if (res.generated) generated++;
+      }
+    }
+    return { generated, checked, changedQueued: changed.length };
   }
 }

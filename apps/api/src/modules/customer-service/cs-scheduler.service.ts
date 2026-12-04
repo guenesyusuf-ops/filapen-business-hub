@@ -9,6 +9,7 @@ import { CsAttachmentService } from './cs-attachment.service';
 import { CsAuditService } from './cs-audit.service';
 import { CsApprovalService } from './cs-approval.service';
 import { CsSummaryService } from './cs-summary.service';
+import { CsShopifyService } from './cs-shopify.service';
 import { waitAnchorsByTicket, ticketAgeCutoff, CS_MAX_TICKET_AGE_DAYS, isRecheckableBlockReason, MARKETING_MAILBOX, extractCustomerEmailFromText } from './cs-wait.util';
 
 /**
@@ -41,6 +42,7 @@ export class CsSchedulerService {
     private readonly audit: CsAuditService,
     private readonly approvals: CsApprovalService,
     private readonly summaries: CsSummaryService,
+    private readonly csShopify: CsShopifyService,
   ) {}
 
   /**
@@ -165,10 +167,12 @@ export class CsSchedulerService {
     // auch solche aus früheren Takten, die nie abgeholt wurden (behebt liegengebliebene Freigaben).
     const pumpLea = await this.orchestrator.pumpRole(orgId, 'lea').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const pumpGrok = await this.orchestrator.pumpRole(orgId, 'grokbot').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
+    // AB14: erkannte Bestellnummern gegen Shopify + Kundenidentität verifizieren (nur lesend, ratenbegrenzt).
+    const orderVerify = await this.csShopify.verifyBatch(orgId, 5).catch(() => ({ verified: 0, checked: 0 }));
     // AB14: inhaltliche KI-Zusammenfassungen aktuell halten (ratenbegrenzt, nur bei Verlaufsänderung).
     const summaries = await this.summaries.refreshBatch(orgId, 4).catch(() => ({ generated: 0, checked: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, summaries, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, contactFix, recoveredMsgs, autoClosed, reopened, dueExecutions, serverSideExec, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, stateReconciled, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
+    return { reclaimed, summaries, orderVerify, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, contactFix, recoveredMsgs, autoClosed, reopened, dueExecutions, serverSideExec, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, stateReconciled, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
   }
 
   /**

@@ -1,6 +1,7 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { ShopifyService } from '../integration/shopify/shopify.service';
 import { CsAuditService } from './cs-audit.service';
+import { PrismaService } from '../../prisma/prisma.service';
 
 /**
  * Kundenservice-Brücke zur BESTEHENDEN Shopify-Integration (keine Parallel-Integration).
@@ -14,10 +15,72 @@ import { CsAuditService } from './cs-audit.service';
  */
 @Injectable()
 export class CsShopifyService {
-  constructor(private readonly shopify: ShopifyService, private readonly audit: CsAuditService) {}
+  private readonly logger = new Logger('CsShopify');
+  constructor(private readonly shopify: ShopifyService, private readonly audit: CsAuditService, private readonly prisma: PrismaService) {}
 
   findOrders(orgId: string, q: { orderNumber?: string; email?: string; limit?: number }) {
     return this.shopify.csFindOrders(orgId, q);
+  }
+
+  /**
+   * AB14 — VERIFIZIERT eine erkannte Bestellnummer gegen die echten Shopify-Daten UND die Kundenidentität
+   * (E-Mail-Abgleich). NUR lesend, KEINE Schreibrechte. Ergebnis wird DAUERHAFT am Ticket gespeichert:
+   *  - Treffer mit passender Kunden-E-Mail → orderNumberVerified=true, orderInfo (Positionen/Status/Adresse),
+   *    product aus den Bestellpositionen übernommen.
+   *  - Bestellung existiert, aber E-Mail passt NICHT → bleibt unverifiziert (keine ungeprüfte Zuordnung).
+   *  - Keine Bestellung / Shopify nicht verbunden → bleibt unverifiziert.
+   * orderVerifyAttemptAt begrenzt Wiederholungen (kein Dauer-Polling bei Nicht-Treffern).
+   */
+  async verifyTicketOrder(orgId: string, ticketId: string, opts: { force?: boolean } = {}): Promise<{ verified: boolean; reason: string }> {
+    const t = await this.prisma.csTicket.findFirst({ where: { id: ticketId, orgId }, select: { id: true, ticketNo: true, orderNumber: true, customerEmail: true, orderNumberVerified: true, product: true } });
+    if (!t) return { verified: false, reason: 'not_found' };
+    if (!t.orderNumber) return { verified: false, reason: 'no_order_number' };
+    if (t.orderNumberVerified === true && !opts.force) return { verified: true, reason: 'already_verified' };
+    let res: { connected: boolean; orders: any[] };
+    try { res = await this.shopify.csFindOrders(orgId, { orderNumber: t.orderNumber, limit: 10 }); }
+    catch (e: any) { this.logger.warn(`verifyTicketOrder ${t.ticketNo}: ${String(e?.message ?? e).slice(0, 100)}`); await this.touchAttempt(ticketId); return { verified: false, reason: 'shopify_error' }; }
+    if (!res.connected) { await this.touchAttempt(ticketId); return { verified: false, reason: 'shopify_not_connected' }; }
+    const want = (t.orderNumber || '').replace(/^#/, '');
+    const candidates = res.orders.filter((o) => (o.name || '').replace(/^#/, '') === want || String(o.id) === want);
+    // Kundenidentität: E-Mail muss übereinstimmen (keine ungeprüfte Zuordnung allein über die Nummer).
+    const email = (t.customerEmail || '').toLowerCase().trim();
+    const match = candidates.find((o) => email && (o.email || '').toLowerCase().trim() === email) || null;
+    if (!match) {
+      await this.touchAttempt(ticketId);
+      // Bestellung existiert, aber Identität passt nicht → ausdrücklich NICHT verifizieren.
+      const reason = candidates.length ? 'identity_mismatch' : 'order_not_found';
+      await this.audit.log(orgId, { actorType: 'system', action: 'ticket.order_verify_failed', entityType: 'ticket', entityId: ticketId, ticketId, summary: `Bestellnummer ${t.orderNumber} nicht verifiziert (${reason})` }).catch(() => undefined);
+      return { verified: false, reason };
+    }
+    const orderInfo = {
+      externalId: match.id, name: match.name, email: match.email, customerName: match.customerName,
+      financialStatus: match.financialStatus, fulfillmentStatus: match.fulfillmentStatus, cancelledAt: match.cancelledAt ?? null,
+      totalPrice: match.totalPrice, currency: match.currency,
+      lineItems: (match.lineItems || []).map((li: any) => ({ title: li.title, variant: li.variant, sku: li.sku, quantity: li.quantity, fulfillmentStatus: li.fulfillmentStatus })),
+      fulfillments: (match.fulfillments || []).map((f: any) => ({ shipmentStatus: f.shipmentStatus, trackingNumber: f.trackingNumber, trackingCompany: f.trackingCompany })),
+      shippingAddress: match.shippingAddress ?? null,
+      verifiedAt: new Date().toISOString(),
+    };
+    const productSummary = (match.lineItems || []).map((li: any) => `${li.quantity ?? 1}× ${li.title ?? ''}${li.variant ? ` (${li.variant})` : ''}`.trim()).filter(Boolean).join(', ').slice(0, 255) || null;
+    await this.prisma.csTicket.update({ where: { id: ticketId }, data: { orderNumberVerified: true, orderInfo: orderInfo as any, orderVerifiedAt: new Date(), orderVerifyAttemptAt: new Date(), product: t.product || productSummary } });
+    await this.audit.log(orgId, { actorType: 'system', action: 'ticket.order_verified', entityType: 'ticket', entityId: ticketId, ticketId, summary: `Bestellung ${match.name} verifiziert (E-Mail-Abgleich) und dem Ticket zugeordnet` }).catch(() => undefined);
+    return { verified: true, reason: 'verified' };
+  }
+
+  private async touchAttempt(ticketId: string) {
+    await this.prisma.csTicket.update({ where: { id: ticketId }, data: { orderVerifyAttemptAt: new Date() } }).catch(() => undefined);
+  }
+
+  /** Scheduler-Batch: erkannte, noch nicht verifizierte Bestellnummern gegen Shopify prüfen (ratenbegrenzt). */
+  async verifyBatch(orgId: string, max = 5): Promise<{ verified: number; checked: number }> {
+    const cutoff = new Date(Date.now() - 6 * 3600 * 1000); // erneuter Versuch frühestens nach 6 h
+    const rows = await this.prisma.csTicket.findMany({
+      where: { orgId, orderNumber: { not: null }, orderNumberVerified: false, status: { notIn: ['age_excluded'] }, OR: [{ orderVerifyAttemptAt: null }, { orderVerifyAttemptAt: { lt: cutoff } }] },
+      orderBy: [{ orderVerifyAttemptAt: { sort: 'asc', nulls: 'first' } }, { updatedAt: 'desc' }], take: max, select: { id: true },
+    }).catch(() => [] as Array<{ id: string }>);
+    let verified = 0;
+    for (const r of rows) { const res = await this.verifyTicketOrder(orgId, r.id).catch(() => ({ verified: false })); if (res.verified) verified++; }
+    return { verified, checked: rows.length };
   }
 
   getOrderStatus(orgId: string, orderExternalId: string) {

@@ -5908,6 +5908,11 @@ model CsTicket {
   resolvedReason  String?   @map("resolved_reason") @db.VarChar(120)
   // AB14: Bestellnummer erkannt aber (noch) nicht gegen Shopify verifiziert vs. verifizierte Zuordnung.
   orderNumberVerified Boolean? @map("order_number_verified")
+  // AB14: verifizierte Bestell-Momentaufnahme (nur lesend aus Shopify: Positionen, Status, Adresse),
+  // dauerhaft am Ticket; über die Ticket-API für Lea/Grokbot verfügbar. orderVerifyAttemptAt begrenzt Wiederholungen.
+  orderInfo            Json?     @map("order_info")
+  orderVerifiedAt      DateTime? @map("order_verified_at") @db.Timestamptz
+  orderVerifyAttemptAt DateTime? @map("order_verify_attempt_at") @db.Timestamptz
   // AB14: inhaltliche KI-Zusammenfassung (gespeichert, beim Öffnen sofort verfügbar). aiSummarySig =
   // Signatur des zugrunde liegenden Verlaufs → Neuerzeugung nur bei tatsächlicher Änderung.
   aiSummary       Json?     @map("ai_summary")
