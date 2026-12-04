@@ -1120,11 +1120,22 @@ export class CsApprovalService {
   private async closeCoveredTickets(bot: { orgId: string; botId: string; name: string }, mainTicketId: string, coveredIds: string[], execId: string): Promise<number> {
     const ids = [...new Set(coveredIds.map((x) => String(x)))].filter((x) => x && x !== mainTicketId);
     if (!ids.length) return 0;
-    // Nur noch nicht abgeschlossene, zur selben Org gehörende Tickets.
+    // ABSCHLIESSEND statt Zwischenbescheid (AB10/Klarstellung 2): abgedeckte Tickets NUR schließen, wenn das
+    // Hauptticket KEINE offene operative Mitarbeiteranfrage mehr hat — sonst war die gemeinsame Antwort kein
+    // vollständiger Abschluss, und offene Verpflichtungen würden verloren gehen.
+    const mainOpenStaff = await this.prisma.csStaffRequest.count({ where: { orgId: bot.orgId, ticketId: mainTicketId, status: 'open' } });
+    if (mainOpenStaff > 0) {
+      await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'ticket.covered_close_deferred', entityType: 'ticket', entityId: mainTicketId, ticketId: mainTicketId, summary: `Gemeinsamer Abschluss zurückgestellt: Hauptticket hat noch eine offene Mitarbeiteranfrage (Zwischenbescheid ≠ Abschluss)` }).catch(() => undefined);
+      return 0;
+    }
+    // Nur noch nicht abgeschlossene Tickets der Org.
     const tickets = await this.prisma.csTicket.findMany({ where: { orgId: bot.orgId, id: { in: ids }, status: { not: 'resolved' } }, select: { id: true, ticketNo: true } });
     let closed = 0;
     for (const t of tickets) {
       try {
+        // Abgedeckte Tickets mit EIGENER offener Mitarbeiteranfrage NICHT mitschließen (eigene Verpflichtung bleibt).
+        const ownOpenStaff = await this.prisma.csStaffRequest.count({ where: { orgId: bot.orgId, ticketId: t.id, status: 'open' } });
+        if (ownOpenStaff > 0) continue;
         await this.prisma.$transaction([
           this.prisma.csTicket.update({ where: { id: t.id }, data: { status: 'resolved', resolvedAt: new Date(), resolvedByTicketId: mainTicketId, resolvedReason: 'covered_by_common_answer', assignee: null } }),
           // Offene Entwürfe/Freigaben dieses abgedeckten Tickets entwerten.
