@@ -127,7 +127,13 @@ export class CsSummaryService {
    * gerade erst erzeugten Tickets aus (keine Selbst-Neuerzeugung). Danach füllt der Rückstand das Restbudget.
    */
   async refreshBatch(orgId: string, max = 4): Promise<{ generated: number; checked: number; changedQueued: number }> {
-    if (!this.client) return { generated: 0, checked: 0, changedQueued: 0 };
+    if (!this.client) {
+      // §1 Diagnose: Der KI-Client ist NICHT initialisiert (ANTHROPIC_API_KEY fehlt/nicht geladen). Dann wird
+      // KEINE Zusammenfassung erzeugt (und kein Modellaufruf versucht). Einmal je ~30 Min protokollieren.
+      const recent = await this.prisma.csAuditLog.findFirst({ where: { orgId, action: 'summary.ai_unconfigured', createdAt: { gt: new Date(Date.now() - 30 * 60000) } }, select: { id: true } }).catch(() => null);
+      if (!recent) await this.audit.log(orgId, { actorType: 'system', action: 'summary.ai_unconfigured', entityType: 'ticket', summary: 'KI-Zusammenfassung inaktiv: ANTHROPIC_API_KEY ist im API-Dienst nicht gesetzt/geladen — es wird keine Zusammenfassung erzeugt (kein Modellaufruf). Bitte den Schlüssel im Dienst prüfen.' }).catch(() => undefined);
+      return { generated: 0, checked: 0, changedQueued: 0 };
+    }
     // §1 DURCHSATZ & FAIRNESS: höchstens die HÄLFTE des Budgets für bereits zusammengefasste, nur VERÄNDERTE
     // Tickets (zeitnahe Aktualisierung) — die andere Hälfte ist für FEHLENDE (neue) Zusammenfassungen
     // reserviert, damit der Rückstand an Erstzusammenfassungen nicht durch ständige Aktualisierungen
