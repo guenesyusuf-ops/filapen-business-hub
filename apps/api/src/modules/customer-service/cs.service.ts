@@ -69,6 +69,13 @@ export class CsService {
       emailSendConfigured: s.emailSendEnabled,
       emailSendActivated: emailActivated,
       simulationActive: !prod,
+      // §17: LESBARE Statusflags, damit Lea/Grokbot bewusst blockierte Funktionen erkennen (keine Rechte­
+      // erweiterung, kein Schalten — nur Anzeige). marketingPaused = Marketing-Postfach pausiert;
+      // shopifyWriteEnabled = produktiver Shopify-Schreibzugriff (Adressänderung); shopifyOrderNotesEnabled =
+      // separater Schalter für die Shopify-Bestellnotiz (shopify_add_order_note).
+      marketingPaused: s.marketingPaused,
+      shopifyWriteEnabled: s.shopifyWriteEnabled,
+      shopifyOrderNotesEnabled: s.shopifyOrderNotesEnabled,
       integrations, // status = TECHNISCHE Verbindung; zusätzlich je Eintrag connected + activated (produktiv)
       integrationsConnected: integrations.filter((i) => i.key !== 'knowledge-center' && i.connected).map((i) => i.key),
       productiveIntegrationsConnected: integrations.filter((i) => i.key !== 'knowledge-center' && i.activated).map((i) => i.key),

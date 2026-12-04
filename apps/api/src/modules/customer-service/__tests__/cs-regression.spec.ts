@@ -105,6 +105,9 @@ describe('Kundenadressermittlung (extractCustomerEmailFromText)', () => {
   it('ignoriert eine Firmenadresse (filapen.de)', () => {
     expect(extractCustomerEmailFromText('Schreiben Sie an support@filapen.de')).toBeNull();
   });
+  it('§15: erkennt eine echte @mail.de-Kundenadresse (kein technischer Absender)', () => {
+    expect(extractCustomerEmailFromText('Name:\n\nStella Izzo\n\nE-Mail:\n\nstellamilan2015@mail.de')).toBe('stellamilan2015@mail.de');
+  });
   it('liefert null, wenn gar keine Adresse enthalten ist', () => {
     expect(extractCustomerEmailFromText('Kein Kontakt angegeben')).toBeNull();
   });

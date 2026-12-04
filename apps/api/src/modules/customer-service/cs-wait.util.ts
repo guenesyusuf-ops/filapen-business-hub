@@ -31,7 +31,12 @@ export function isTechnicalSender(email?: string | null): boolean {
   if (TECH_SENDER_DOMAINS.some((d) => domain === d || domain.endsWith('.' + d))) return true;
   if (TECH_LOCAL_PARTS.some((p) => local === p || local.startsWith(p + '+') || local.startsWith(p + '-') || local.startsWith(p + '.'))) return true;
   if (local.startsWith('case+') || local.startsWith('case++')) return true; // Facebook-Support-Cases
-  if (domain.includes('marketplace') || domain.startsWith('notice.') || domain.startsWith('service.') || domain.startsWith('mail.') || domain.startsWith('email.')) return true;
+  // 'mail.'/'email.'/'notice.'/'service.' NUR als Benachrichtigungs-SUBDOMAIN behandeln (>= 3 Labels, z. B.
+  // email.marke.com) — NICHT bei echten 2-Label-Providern wie mail.de (häufiger deutscher E-Mail-Anbieter).
+  // §15: zuvor wurde jede @mail.de-Kundenadresse fälschlich als technisch eingestuft (keine Zuordnung/Bindung).
+  const labels = domain.split('.').length;
+  const isNoticeSubdomain = labels >= 3 && (domain.startsWith('notice.') || domain.startsWith('service.') || domain.startsWith('mail.') || domain.startsWith('email.'));
+  if (domain.includes('marketplace') || isNoticeSubdomain) return true;
   return false;
 }
 export function ticketAgeCutoff(): Date {
