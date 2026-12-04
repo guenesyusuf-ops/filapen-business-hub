@@ -172,16 +172,18 @@ export class CsSummaryService {
     // reserviert, damit der Rückstand an Erstzusammenfassungen nicht durch ständige Aktualisierungen
     // ausgehungert wird. Ungenutztes Budget fließt jeweils in die andere Gruppe. AKTIVE Tickets zuerst.
     const changedCap = Math.max(1, Math.floor(max / 2));
+    // WICHTIG: org_id ist eine uuid-Spalte. $queryRawUnsafe bindet $1 als TEXT → ohne ::uuid-Cast schlägt
+    // „uuid = text" fehl (Query wirft → leeres Ergebnis → kein Modellaufruf, keine Zusammenfassung). Daher $1::uuid.
     const changed = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
-      `SELECT id FROM cs_tickets WHERE org_id=$1 AND status <> 'age_excluded' AND ai_summary_at IS NOT NULL AND updated_at > ai_summary_at + interval '2 minutes'
+      `SELECT id FROM cs_tickets WHERE org_id=$1::uuid AND status <> 'age_excluded' AND ai_summary_at IS NOT NULL AND updated_at > ai_summary_at + interval '2 minutes'
        ORDER BY (status IN ('resolved','waiting_for_customer')) ASC, updated_at DESC LIMIT $2`,
       orgId, changedCap,
-    ).catch(() => [] as Array<{ id: string }>);
+    ).catch((e) => { this.logger.warn(`changed-Query: ${String((e as any)?.message ?? e).slice(0, 120)}`); return [] as Array<{ id: string }>; });
     const missing = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
-      `SELECT id FROM cs_tickets WHERE org_id=$1 AND status <> 'age_excluded' AND ai_summary_at IS NULL
+      `SELECT id FROM cs_tickets WHERE org_id=$1::uuid AND status <> 'age_excluded' AND ai_summary_at IS NULL
        ORDER BY (status = 'resolved') ASC, updated_at DESC LIMIT $2`,
       orgId, max,
-    ).catch(() => [] as Array<{ id: string }>);
+    ).catch((e) => { this.logger.warn(`missing-Query: ${String((e as any)?.message ?? e).slice(0, 120)}`); return [] as Array<{ id: string }>; });
     // changed (bis changedCap) + missing, auf max begrenzt → fehlende Tickets füllen das von changed
     // ungenutzte Budget auf und erhalten garantiert mindestens die Hälfte.
     const ids = [...changed.map((r) => r.id), ...missing.map((r) => r.id)].slice(0, max);
