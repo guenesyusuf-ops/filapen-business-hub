@@ -247,6 +247,37 @@ export class CsOrchestratorService {
   }
 
   /**
+   * SICHERHEITSNETZ (AB7/§3): Tickets, die in 'new'/'in_progress' hängen, OBWOHL Lea ihren draft_request
+   * bereits terminal (done/dead/cancelled) bearbeitet hat, KEIN Entwurf existiert, KEINE offene
+   * Mitarbeiteranfrage besteht und KEIN aktiver Auftrag läuft, werden NICHT pauschal geschlossen, sondern
+   * in den REGULÄREN No-Reply-/Spam-Prozess überführt: GENAU EIN close_review-Auftrag an Grokbot. Grokbot
+   * entscheidet je Ticket (kein Antwortbedarf → resolved no_reply_needed, ODER Antwort nötig → zurück an Lea).
+   * Behebt die Strandung, wenn der externe Lea-Lauf eine Nicht-Kundenmail zwar als „done" quittiert, aber
+   * KEINEN No-Reply-Vorschlag gestellt hat (oder ein früherer close_review „dead" lief). >48h, FIFO.
+   */
+  async reconcileStrandedNoReply(orgId: string, limit = 25): Promise<{ routed: number }> {
+    const rows = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
+      `SELECT t.id FROM cs_tickets t
+       WHERE t.org_id = $1 AND t.status IN ('new','in_progress') AND t.created_at < now() - interval '48 hours'
+         AND EXISTS (SELECT 1 FROM cs_ticket_messages m WHERE m.ticket_id=t.id AND m.direction='inbound')
+         AND NOT EXISTS (SELECT 1 FROM cs_drafts d WHERE d.ticket_id=t.id)
+         AND NOT EXISTS (SELECT 1 FROM cs_staff_requests s WHERE s.ticket_id=t.id AND s.status='open')
+         AND EXISTS (SELECT 1 FROM cs_bot_tasks b WHERE b.ticket_id=t.id AND b.type='draft_request' AND b.status IN ('done','dead','cancelled'))
+         AND NOT EXISTS (SELECT 1 FROM cs_bot_tasks b WHERE b.ticket_id=t.id AND b.status IN ('queued','claimed','processing'))
+       ORDER BY t.created_at ASC LIMIT $2`,
+      orgId, limit,
+    ).catch(() => [] as Array<{ id: string }>);
+    let routed = 0;
+    for (const r of rows) {
+      // Frischer dedupKey je Anlauf, damit ein zuvor „dead" gelaufener close_review den neuen nicht blockiert.
+      const res = await this.enqueue(orgId, { type: 'close_review', targetRole: 'grokbot', ticketId: r.id, dedupKey: `closereview:stranded:${r.id}:${Date.now()}`, payload: { source: 'stranded_safety_net', note: 'draft_request terminal ohne Entwurf — regulärer No-Reply-/Spam-Review durch Grokbot' } }).catch(() => null);
+      if (res) routed++;
+    }
+    if (routed > 0) await this.wakeRole(orgId, 'grokbot');
+    return { routed };
+  }
+
+  /**
    * Nach dem Nachladen vollständiger Nachrichtentexte: Entwürfe/Freigaben, die auf der
    * ABGESCHNITTENEN Nachricht beruhten, erneut prüfen lassen. Entwertet offene Freigaben
    * (kein Versand auf unvollständiger Basis), stoppt laufende Ausführungsprüfungen und stößt

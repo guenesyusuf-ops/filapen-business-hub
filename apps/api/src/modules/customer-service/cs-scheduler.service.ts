@@ -157,6 +157,8 @@ export class CsSchedulerService {
     // Selbstheilung: Tickets, die ohne prüfbaren Entwurf in 'Wartet auf Grokbot/Versand' hängen,
     // aber bereits erfolgreich beantwortet wurden → korrekten Status wiederherstellen.
     const reconciled = await this.reconcileStuckTickets(orgId).catch(() => ({ reconciled: 0 }));
+    // §3/AB7: gestrandete Tickets (Lea-draft_request terminal, kein Entwurf) in den regulären No-Reply-Review führen.
+    const strandedRouted = await this.orchestrator.reconcileStrandedNoReply(orgId).catch(() => ({ routed: 0 }));
     // Status & Zuständigkeit aktiver Tickets konsistent daraus ableiten, wer als Nächstes handeln muss
     // (behebt „Wartet auf Kunde trotz offener Mitarbeiteranfrage" und veraltete Grokbot-Zuständigkeit).
     const stateReconciled = await this.reconcileTicketStatesAndAssignees(orgId).catch(() => ({ statusFixed: 0, assigneeFixed: 0 }));
@@ -172,7 +174,7 @@ export class CsSchedulerService {
     // AB14: inhaltliche KI-Zusammenfassungen aktuell halten (ratenbegrenzt, nur bei Verlaufsänderung).
     const summaries = await this.summaries.refreshBatch(orgId, 4).catch(() => ({ generated: 0, checked: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, summaries, orderVerify, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, contactFix, recoveredMsgs, autoClosed, reopened, dueExecutions, serverSideExec, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, stateReconciled, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
+    return { reclaimed, summaries, orderVerify, strandedRouted, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, contactFix, recoveredMsgs, autoClosed, reopened, dueExecutions, serverSideExec, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, stateReconciled, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
   }
 
   /**
