@@ -49,6 +49,14 @@ export class CsLeaController {
     return this.cs.systemStatus(c.orgId);
   }
 
+  /** §7: serverseitig berechnete technische Kennzahlen (keine KI, kein Scannen tausender Tickets). */
+  @Get('metrics')
+  async metrics(@Headers('authorization') a: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'ticket:read');
+    return this.cs.csMetrics(c.orgId);
+  }
+
   /**
    * Leas lesende Routine: einmaliger Webhook-Verbindungstest gegen die in der
    * Serverumgebung hinterlegte Gegenstelle (LEA_WEBHOOK_URL/-SECRET). Genau ein

@@ -55,34 +55,50 @@ export class CsSchedulerService {
    * (z. B. FT-0136/FT-1185) und holt fehlende Einzelaktionen von Mehrfach-Freigaben nach (FT-1304/0886/1273).
    */
   async executeDueApprovalsServerSide(orgId: string): Promise<{ attempted: number; executed: number; blocked: number }> {
-    const s = await this.prisma.csSettings.findUnique({ where: { orgId }, select: { autoOrchestration: true } });
+    const s = await this.prisma.csSettings.findUnique({ where: { orgId }, select: { autoOrchestration: true, waitMinutes: true, marketingPaused: true } });
     if (!s?.autoOrchestration) return { attempted: 0, executed: 0, blocked: 0 };
     const leaCred = await this.prisma.csBotCredential.findFirst({ where: { orgId, botRole: 'lea', active: true, revokedAt: null }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true } }).catch(() => null);
-    const leaCtx = { orgId, botId: leaCred?.id ?? '00000000-0000-0000-0000-000000000000', name: leaCred?.name ?? 'Hub-Nachholung', role: 'lea', scopes: ['action:request'] };
-    const cutoffAge = new Date(Date.now() - 20 * 60000); // Lea bekommt zuerst ~20 Min Vorrang
+    const leaCtx = { orgId, botId: leaCred?.id ?? '00000000-0000-0000-0000-000000000000', name: leaCred?.name ?? 'Hub-Ausführung', role: 'lea', scopes: ['action:request'] };
+    // §4 KOSTEN: Die technische AUSFÜHRUNG freigegebener Aktionen erledigt der Hub SELBST (deterministisch,
+    // durch dieselbe Freigabekontrolle) — es wird KEIN execute_check/decision_ready mehr an die KI-Bots
+    // ausgegeben (das sind rein technische Schritte ohne fachliche KI-Arbeit). Grokbots fachliche Prüfung
+    // bleibt unberührt. KEINE Karenzzeit mehr (keine doppelte KI-Ausführung durch Lea).
     const rows = await this.prisma.csApproval.findMany({
-      where: { orgId, decision: 'approved', valid: true, usedAt: null, createdAt: { lt: cutoffAge } },
-      select: { id: true, ticketId: true, draftId: true, approvedActions: true, executedActions: true, createdAt: true },
-      orderBy: { createdAt: 'asc' }, take: 30,
+      where: { orgId, decision: 'approved', valid: true, usedAt: null },
+      select: { id: true, ticketId: true, draftId: true, approvedActions: true, executedActions: true, createdAt: true, waitExemption: true,
+        ticket: { select: { id: true, firstMessageAt: true, lastCustomerMessageAt: true, createdAt: true, resolvedAt: true, mailbox: true } } },
+      orderBy: { createdAt: 'asc' }, take: 80,
     });
-    let attempted = 0; let executed = 0; let blocked = 0; let skippedOverholt = 0;
+    const waitMin = s.waitMinutes ?? 60;
+    const cutoffMs = Date.now() - waitMin * 60000;
+    const anchorTickets = rows.map((r) => r.ticket).filter((t): t is NonNullable<typeof t> => !!t);
+    const anchors = await waitAnchorsByTicket(this.prisma, orgId, anchorTickets);
+    const marketingPaused = !!s.marketingPaused;
+    let attempted = 0; let executed = 0; let blocked = 0; let skippedOverholt = 0; let skippedNotDue = 0;
     for (const a of rows) {
-      if (executed >= 15) break;
+      if (executed >= 50) break;
       const actions = Array.isArray(a.approvedActions) ? (a.approvedActions as any[]) : [];
       const done: string[] = Array.isArray(a.executedActions) ? (a.executedActions as string[]) : [];
-      // FACHLICH ÜBERHOLT / ABHÄNGIG (FT-1185): eine KUNDENANTWORT NICHT serverseitig nachholen, wenn seit
-      // der Freigabe eine neue Kundennachricht ODER eine Mitarbeiterentscheidung eingegangen ist oder noch
-      // eine offene operative Mitarbeiteranfrage besteht (der Zwischenbescheid könnte überholt/abhängig sein).
-      // Interne Aktionen (Eskalation/Weiterleitung/Bestellnotiz) sind davon nicht betroffen.
+      // Marketing-Postfach pausiert → marketing@-Tickets nicht ausführen.
+      if (marketingPaused && (a.ticket?.mailbox ?? '').toLowerCase() === MARKETING_MAILBOX) continue;
+      // FACHLICH ÜBERHOLT / ABHÄNGIG: eine KUNDENANTWORT NICHT ausführen, wenn seit der Freigabe eine neue
+      // Kundennachricht/Mitarbeiterentscheidung eingegangen ist oder eine offene Mitarbeiteranfrage besteht.
       const newerMsg = await this.prisma.csTicketMessage.count({ where: { orgId, ticketId: a.ticketId!, createdAt: { gt: (a as any).createdAt ?? new Date(0) }, direction: { in: ['inbound', 'internal'] } } }).catch(() => 0);
       const openStaff = await this.prisma.csStaffRequest.count({ where: { orgId, ticketId: a.ticketId!, status: 'open' } }).catch(() => 0);
+      // Wartezeit-Fälligkeit (nur für Kundenantworten) — verhindert wiederholte „blocked"-Datensätze für
+      // noch nicht fällige Freigaben. Interne Aktionen/Bestellnotizen unterliegen der Wartezeit NICHT.
+      const ref = a.ticket ? anchors.get(a.ticket.id) ?? null : null;
+      const waitDue = a.waitExemption === true || (ref != null && ref <= cutoffMs);
       for (let idx = 0; idx < actions.length; idx++) {
         const act = actions[idx];
         if (!act?.type) continue;
         const disc = String(act?.params?.to ?? act?.params?.sourceMessageId ?? act?.params?.orderExternalId ?? act?.params?.orderNumber ?? '').toLowerCase();
         const key = `${idx}:${act.type}:${disc}`;
         if (done.includes(key)) continue; // bereits ausgeführt → überspringen (kein Doppelversand)
-        if (act.type === 'send_email' && (newerMsg > 0 || openStaff > 0)) { skippedOverholt++; continue; } // ggf. überholt/abhängig → nicht serverseitig nachholen
+        if (act.type === 'send_email') {
+          if (newerMsg > 0 || openStaff > 0) { skippedOverholt++; continue; } // ggf. überholt/abhängig
+          if (!waitDue) { skippedNotDue++; continue; } // Wartezeit noch nicht abgelaufen → kein Versuch (kein KI-Aufruf, kein Blocked-Datensatz)
+        }
         attempted++;
         try {
           const r: any = await this.approvals.requestExecution(leaCtx as any, { ticketId: a.ticketId!, draftId: a.draftId!, approvalId: a.id, actionType: act.type, idempotencyKey: `srv:${a.id}:${idx}`, actionIndex: idx });
@@ -90,6 +106,7 @@ export class CsSchedulerService {
         } catch { blocked++; }
       }
     }
+    void skippedNotDue;
     if (skippedOverholt) await this.audit.log(orgId, { actorType: 'system', action: 'execution.server_side_skipped_overholt', entityType: 'approval', summary: `${skippedOverholt} Kundenantwort(en) NICHT serverseitig nachgeholt (neue Nachricht/Mitarbeiterentscheidung/offene Anfrage → ggf. fachlich überholt; regulärer Prozess)` }).catch(() => undefined);
     if (executed || blocked) await this.audit.log(orgId, { actorType: 'system', action: 'execution.server_side_nachhol', entityType: 'approval', summary: `Serverseitige Ausführungs-Absicherung: ${executed} Aktion(en) ausgeführt/idempotent, ${blocked} (noch) blockiert (reguläre Pflichtprüfungen) von ${attempted} geprüft` });
     return { attempted, executed, blocked };
@@ -136,10 +153,11 @@ export class CsSchedulerService {
     // §7: verwaiste, überholte Ausführungen (pending/sending, Freigabe ungültig/verbraucht) bereinigen,
     // bevor die Fälligkeitsprüfung läuft (keine Dauer-Blockade eines Slots).
     const orphanExec = await this.reconcileOrphanedExecutions(orgId).catch(() => ({ cleaned: 0 }));
-    const dueExecutions = await this.enqueueDueExecutions(orgId);
-    // AB5/AB15: serverseitige Ausführungs-Absicherung — gültige, fällige, nicht ausgeführte Aktionen nach
-    // Karenzzeit selbst über den Gate ausführen (falls ein Bot nur bestätigt, ohne /execute aufzurufen).
+    // §4/KOSTEN: Die technische AUSFÜHRUNG fälliger, freigegebener Aktionen erledigt der Hub SELBST über die
+    // Freigabekontrolle — KEINE execute_check-/decision_ready-Aufträge mehr an die KI-Bots (rein technischer
+    // Schritt ohne fachliche KI-Arbeit). Grokbots fachliche Prüfung bleibt unberührt.
     const serverSideExec = await this.executeDueApprovalsServerSide(orgId).catch(() => ({ attempted: 0, executed: 0, blocked: 0 }));
+    const dueExecutions = { candidates: 0, enqueued: 0 }; // execute_check-Bot-Aufträge entfallen (Hub führt selbst aus)
     // Posteingang abrufen — intern streng gated (nur Produktiv + freigeschaltet).
     const inbox = await this.outlook.ingestInbox(orgId).catch(() => ({ ingested: 0, reason: 'error' }));
     // Importlücke heilen: aktive Tickets ohne importierte Kundennachricht aus dem bekannten Outlook-Thread

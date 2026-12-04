@@ -33,6 +33,39 @@ export class CsService {
     return data;
   }
 
+  /**
+   * §7/KOSTEN: SERVERSEITIG berechnete technische Kennzahlen — damit die Bots für einfache Zahlen NICHT
+   * tausende Datensätze lesen (und dafür KI-Tokens verbrauchen) müssen. Reine, indexgestützte Zählungen;
+   * keine KI. Ergänzt den Tagesbericht, ersetzt ihn nicht.
+   */
+  async csMetrics(orgId: string) {
+    const dayStart = new Date(); dayStart.setUTCHours(0, 0, 0, 0);
+    const hourAgo = new Date(Date.now() - 3600 * 1000);
+    const [
+      newToday, sentToday, openTasks, pendingApprovals, deadTasks, blockedRecent,
+      strandedActive, botCallsToday, botCallsHour, dispatchesToday,
+    ] = await Promise.all([
+      this.prisma.csTicket.count({ where: { orgId, firstMessageAt: { gte: dayStart } } }),
+      this.prisma.csExecution.count({ where: { orgId, actionType: 'send_email', status: 'succeeded', simulated: false, completedAt: { gte: dayStart } } }),
+      this.prisma.csBotTask.count({ where: { orgId, status: { in: ['queued', 'claimed', 'processing'] } } }),
+      this.prisma.csApproval.count({ where: { orgId, decision: 'approved', valid: true, usedAt: null } }),
+      this.prisma.csBotTask.count({ where: { orgId, status: 'dead' } }),
+      this.prisma.csExecution.count({ where: { orgId, status: 'blocked', completedAt: { gte: hourAgo } } }),
+      this.prisma.csTicket.count({ where: { orgId, status: { in: ['new', 'in_progress'] } } }),
+      this.prisma.csAuditLog.count({ where: { orgId, action: 'task.claimed', createdAt: { gte: dayStart } } }),
+      this.prisma.csAuditLog.count({ where: { orgId, action: 'task.claimed', createdAt: { gte: hourAgo } } }),
+      this.prisma.csAuditLog.count({ where: { orgId, action: 'task.dispatched', createdAt: { gte: dayStart } } }),
+    ]);
+    return {
+      serverTimeUtc: new Date().toISOString(),
+      tickets: { newToday, activeOpen: strandedActive },
+      answers: { sentToday },
+      queue: { openTasks, pendingApprovals, deadTasks, blockedActionsLastHour: blockedRecent },
+      // KI-Bot-Aktivität (im Hub messbar; die externen Token-/Credit-Kosten der Bot-Plattform sind hier NICHT einsehbar).
+      botActivity: { claimsToday: botCallsToday, claimsLastHour: botCallsHour, dispatchesToday },
+    };
+  }
+
   private async computeSystemStatus(orgId: string) {
     const s = await this.ensureSettings(orgId);
     const graphConfigured = !!(process.env.MS_GRAPH_TENANT_ID && process.env.MS_GRAPH_CLIENT_ID && process.env.MS_GRAPH_CLIENT_SECRET);

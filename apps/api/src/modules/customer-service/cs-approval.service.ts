@@ -191,13 +191,9 @@ export class CsApprovalService {
     });
     await this.audit.log(ctx.orgId, { actorType: 'user', actorId: ctx.userId, actorName: ctx.name, action: 'condition.confirmed', entityType: 'approval', entityId: approvalId, ticketId: approval.ticketId, summary: `Pflichtbedingung bestätigt: ${conditionKey}` });
 
-    // Gezielte erneute Ausführungsprüfung anstoßen (Lea), da eine Pflichtbedingung
-    // nun erfüllt ist. Die Ausführung läuft weiter durch die Freigabekontrolle.
-    try {
-      const t = await this.orchestrator.enqueue(ctx.orgId, { type: 'execute_check', targetRole: 'lea', ticketId: approval.ticketId, draftId: approval.draftId, approvalId, dedupKey: `execcheck:${approvalId}`, payload: { approvalId, trigger: 'condition_confirmed' } });
-      await this.orchestrator.dispatchWebhook(ctx.orgId, 'lea', t.id);
-    } catch { /* best-effort */ }
-
+    // §4/KOSTEN: KEIN execute_check-Bot-Auftrag mehr. Die Pflichtbedingung ist erfüllt; die Ausführung
+    // übernimmt der Hub selbst beim nächsten Takt über die Freigabekontrolle (executeDueApprovalsServerSide) —
+    // ohne zusätzlichen KI-Aufruf.
     return { id: conf.id, conditionKey, confirmedAt: conf.createdAt };
   }
 
@@ -364,8 +360,9 @@ export class CsApprovalService {
     // damit die Entscheidung ohne manuelle Chatnachricht weiterläuft.
     try {
       if (input.decision === 'approved') {
-        const t = await this.orchestrator.enqueue(bot.orgId, { type: 'decision_ready', targetRole: 'lea', ticketId: draft.ticketId, draftId: draft.id, approvalId: approval.id, dedupKey: `decision:${approval.id}`, payload: { decision: 'approved' } });
-        await this.orchestrator.dispatchWebhook(bot.orgId, 'lea', t.id); // Aktivierung nur (keine IDs/Daten im Payload)
+        // §4/KOSTEN: KEIN decision_ready-Bot-Auftrag mehr. Die Ausführung der freigegebenen Aktion(en) ist ein
+        // rein technischer Schritt und wird vom Hub SELBST über die Freigabekontrolle vorgenommen
+        // (executeDueApprovalsServerSide, nach Ablauf der Wartezeit) — ohne zusätzlichen KI-Aufruf bei Lea.
       } else if (input.decision === 'revision_required') {
         // Obergrenze für Korrekturschleifen: ab MAX_REVISION_CYCLES keine weitere Korrektur,
         // sondern Eskalation an Kris (verhindert Endlos-Korrekturschleifen je Ticket).

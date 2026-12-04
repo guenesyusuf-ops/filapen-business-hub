@@ -52,6 +52,14 @@ export class CsGrokbotController {
     return this.cs.systemStatus(c.orgId);
   }
 
+  /** §7: serverseitig berechnete technische Kennzahlen (keine KI, kein Scannen tausender Tickets). */
+  @Get('metrics')
+  async metrics(@Headers('authorization') a: string) {
+    const c = await this.ctx(a);
+    this.botAuth.assertScope(c, 'draft:read');
+    return this.cs.csMetrics(c.orgId);
+  }
+
   /** Prüfauftrag automatisch beanspruchen (statt manueller Chatnachricht). */
   @Post('tasks/claim')
   async claimTask(@Headers('authorization') a: string) {
