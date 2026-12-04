@@ -181,8 +181,16 @@ export class CsSchedulerService {
     const pumpGrok = await this.orchestrator.pumpRole(orgId, 'grokbot').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     // AB14: erkannte Bestellnummern gegen Shopify + Kundenidentität verifizieren (nur lesend, ratenbegrenzt).
     const orderVerify = await this.csShopify.verifyBatch(orgId, 10).catch(() => ({ verified: 0, checked: 0 }));
-    // AB14: inhaltliche KI-Zusammenfassungen aktuell halten (ratenbegrenzt, nur bei Verlaufsänderung).
-    const summaries = await this.summaries.refreshBatch(orgId, 24).catch(() => ({ generated: 0, checked: 0 }));
+    // AB14/§1: inhaltliche KI-Zusammenfassungen aktuell halten. In try/catch gekapselt, damit ein (auch
+    // SYNCHRONER) Fehler den Takt NICHT abbricht und der tatsächliche Fehlertext in den Audit-Logs sichtbar
+    // wird (keine unbemerkte Stillstandslage).
+    let summaries: any = { generated: 0, checked: 0 };
+    try {
+      summaries = await this.summaries.refreshBatch(orgId, 24);
+    } catch (e: any) {
+      summaries = { generated: 0, checked: 0, error: String(e?.message ?? e).slice(0, 200) };
+      await this.audit.log(orgId, { actorType: 'system', action: 'summary.tick_error', entityType: 'ticket', summary: `KI-Zusammenfassung — Fehler im Takt: ${String(e?.message ?? e).slice(0, 200)}` }).catch(() => undefined);
+    }
     const dailyReport = await this.reports.ensureDailyDue(orgId);
     return { reclaimed, summaries, orderVerify, strandedRouted, backfill, reReviewed, reclass, reclassRepair, lcmFixed, aged, staffObsolete, contactFix, recoveredMsgs, autoClosed, reopened, orphanExec, dueExecutions, serverSideExec, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, stateReconciled, answeredResolved, redriven, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
   }
