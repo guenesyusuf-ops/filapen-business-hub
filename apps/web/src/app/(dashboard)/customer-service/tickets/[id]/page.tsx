@@ -306,7 +306,18 @@ export default function CsTicketDetailPage() {
         <CardHeader title="Zusammenfassung des Tickets" meta={t.aiSummary?.text ? (t.aiSummaryAt ? `KI · ${dt(t.aiSummaryAt)}` : 'KI') : undefined} />
         <CardBody>
           {t.aiSummary?.text
-            ? <div className="rounded-lg border border-[#64748B]/25 bg-[#F1F5F9]/60 p-3 text-[14px] leading-relaxed text-[var(--text-primary)] whitespace-pre-line">{t.aiSummary.text}</div>
+            ? (() => {
+                // §1: vorhandene (ggf. ältere) Zusammenfassung bleibt sichtbar; wurde das Ticket seit der
+                // Erstellung verändert (>2 Min), wird sie im Hintergrund aktualisiert — mit Hinweis, OHNE sie
+                // auszublenden oder durch „wird erstellt" zu ersetzen.
+                const stale = !!t.aiSummaryAt && (+new Date(t.updatedAt) - +new Date(t.aiSummaryAt) > 2 * 60 * 1000);
+                return (
+                  <div className="flex flex-col gap-1.5">
+                    {stale && <div className="text-[12px] text-[var(--text-tertiary)] italic">Diese Zusammenfassung wird gerade aktualisiert … (aktueller Stand unten)</div>}
+                    <div className="rounded-lg border border-[#64748B]/25 bg-[#F1F5F9]/60 p-3 text-[14px] leading-relaxed text-[var(--text-primary)] whitespace-pre-line">{t.aiSummary.text}</div>
+                  </div>
+                );
+              })()
             : <div className="text-[13px] text-[var(--text-tertiary)] italic">Zusammenfassung wird erstellt …</div>}
         </CardBody>
       </Card>

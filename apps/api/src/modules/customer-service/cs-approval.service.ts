@@ -589,6 +589,32 @@ export class CsApprovalService {
     bot: CsBotContext,
     input: { ticketId: string; draftId: string; approvalId?: string; actionType: string; idempotencyKey: string; actionIndex?: number },
   ) {
+    // §7 THROW-SICHERHEIT: Ein unerwarteter Fehler (Netz/DB/Graph) darf NIEMALS eine Ausführung dauerhaft im
+    // Zustand 'pending'/'sending' hinterlassen (verwaiste Ausführung, die den Slot blockiert). Tritt ein
+    // Fehler auf, nachdem der Ausführungs-Datensatz angelegt/zurückgesetzt wurde, wird er in einen
+    // WIEDERHOLBAREN Blockzustand ('verarbeitungsfehler') überführt — der Scheduler bewertet ihn im nächsten
+    // Takt erneut (kein Doppelversand: die Freigabekontrolle prüft dann alle Bedingungen inkl. „bereits
+    // ausgeführt" erneut).
+    const ref: { execId: string | null } = { execId: null };
+    try {
+      return await this.requestExecutionInner(bot, input, ref);
+    } catch (e: any) {
+      if (ref.execId) {
+        await this.prisma.csExecution.update({
+          where: { id: ref.execId },
+          data: { status: 'blocked', simulated: true, completedAt: new Date(), concernKey: null, detail: { reason: 'verarbeitungsfehler', error: String(e?.message ?? e).slice(0, 200) } },
+        }).catch(() => undefined);
+        await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.processing_error', entityType: 'execution', entityId: ref.execId, ticketId: input.ticketId, summary: `Verarbeitungsfehler — Ausführung wiederholbar zurückgestellt: ${String(e?.message ?? e).slice(0, 160)}` }).catch(() => undefined);
+      }
+      throw e;
+    }
+  }
+
+  private async requestExecutionInner(
+    bot: CsBotContext,
+    input: { ticketId: string; draftId: string; approvalId?: string; actionType: string; idempotencyKey: string; actionIndex?: number },
+    ref: { execId: string | null },
+  ) {
     if (!input.idempotencyKey?.trim()) throw new BadRequestException('idempotencyKey erforderlich');
     if (!input.actionType?.trim()) throw new BadRequestException('actionType erforderlich');
 
@@ -618,13 +644,23 @@ export class CsApprovalService {
     // (wartezeit_nicht_abgelaufen, nachricht_unvollstaendig, thread_status_unklar, …) werden erneut
     // bewertet; endgültige/erfolgreiche NICHT wiederholt (kein Doppelversand).
     let execId: string;
+    const STALE_INFLIGHT_MS = 10 * 60 * 1000; // Karenz für einen legitim parallel laufenden Versand
     const prior = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, idempotencyKey: slotKey } });
     if (prior) {
       const priorReason = (prior.detail as any)?.reason as string | undefined;
-      const recheckable = prior.status === 'blocked' && isRecheckableBlockReason(priorReason, settings);
-      if (!recheckable) {
+      const ageMs = Date.now() - new Date(prior.createdAt).getTime();
+      const isTerminalFinal = prior.status === 'succeeded' || prior.status === 'failed' || prior.status === 'unknown';
+      const blockedRecheckable = prior.status === 'blocked' && isRecheckableBlockReason(priorReason, settings);
+      // §7: eine VERWAISTE nicht-terminale Ausführung (pending/sending), die nach einer Karenzzeit nie zu
+      // einem Endzustand kam, wird ERNEUT bewertet (statt dauerhaft als „in Bearbeitung" den Slot zu
+      // blockieren). Ein FRISCHER pending/sending-Zustand ist ein legitimer paralleler Lauf → idempotent
+      // zurückgeben (kein Doppelstart, race-sicher über den concernKey-Claim weiter unten).
+      const staleNonTerminal = (prior.status === 'pending' || prior.status === 'sending') && ageMs > STALE_INFLIGHT_MS;
+      const freshInflight = (prior.status === 'pending' || prior.status === 'sending') && !staleNonTerminal;
+      if (isTerminalFinal || (prior.status === 'blocked' && !blockedRecheckable) || freshInflight) {
         return { idempotent: true, status: prior.status, simulated: prior.simulated, detail: prior.detail, executionId: prior.id };
       }
+      // recheckbarer Block ODER verwaiste nicht-terminale Ausführung → Slot zurücksetzen und neu bewerten.
       execId = prior.id;
       await this.prisma.csExecution.update({ where: { id: prior.id }, data: { status: 'pending', completedAt: null, concernKey: null } }).catch(() => undefined);
     } else {
@@ -638,6 +674,7 @@ export class CsApprovalService {
         return { idempotent: true, status: now?.status ?? 'pending', simulated: now?.simulated ?? true, detail: now?.detail ?? null, executionId: now?.id };
       }
     }
+    ref.execId = execId; // für die Throw-Sicherheit im äußeren requestExecution-Wrapper
 
     const block = async (reason: string, checks: any) => {
       await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'blocked', simulated: true, detail: { reason, checks }, completedAt: new Date() } });
@@ -723,7 +760,7 @@ export class CsApprovalService {
     const truncatedRows = await this.prisma.$queryRaw<Array<{ n: bigint }>>`
       SELECT count(*)::bigint AS n FROM cs_ticket_messages
       WHERE org_id = ${bot.orgId}::uuid AND ticket_id = ${input.ticketId}::uuid
-        AND direction='inbound' AND length(body) = 255`;
+        AND direction='inbound' AND length(body) = 255 AND body_complete = false`;
     checks.messageComplete = Number(truncatedRows[0]?.n ?? 0) === 0;
     if (!checks.messageComplete) return block('nachricht_unvollstaendig', checks);
 

@@ -125,11 +125,17 @@ export class CsSchedulerService {
     const reclassRepair = reclass.affectedTicketIds.length
       ? await this.orchestrator.repairReactivatedByOwnMessage(orgId, reclass.affectedTicketIds).catch(() => ({ fixedStatus: 0, cancelled: 0, invalidated: 0 }))
       : { fixedStatus: 0, cancelled: 0, invalidated: 0 };
+    // §14: lastCustomerMessageAt auf die letzte ECHTE Kundennachricht korrigieren (NDR/interne Nachricht darf
+    // die Frist nicht vorrücken) — VOR der Altersprüfung, damit die 30-Tage-Grenze korrekt greift.
+    const lcmFixed = await this.reconcileLastCustomerMessageAt(orgId).catch(() => ({ fixed: 0 }));
     // Altersgrenze: zu alte Tickets (letzte Kundennachricht > 30 Tage) aus der aktiven Bearbeitung nehmen.
     const aged = await this.excludeAgedTickets(orgId).catch(() => ({ excluded: 0, cancelledTasks: 0, invalidatedApprovals: 0 }));
     // Überholte Mitarbeiteranfragen (Ticket >30 Tage/ausgeschlossen) aus der aktiven Aufgabenliste nehmen.
     const staffObsolete = await this.obsoleteStaleStaffRequests(orgId).catch(() => ({ obsoleted: 0 }));
     const contactFix = await this.fixContactFormCustomers(orgId).catch(() => ({ checked: 0, fixed: 0 }));
+    // §7: verwaiste, überholte Ausführungen (pending/sending, Freigabe ungültig/verbraucht) bereinigen,
+    // bevor die Fälligkeitsprüfung läuft (keine Dauer-Blockade eines Slots).
+    const orphanExec = await this.reconcileOrphanedExecutions(orgId).catch(() => ({ cleaned: 0 }));
     const dueExecutions = await this.enqueueDueExecutions(orgId);
     // AB5/AB15: serverseitige Ausführungs-Absicherung — gültige, fällige, nicht ausgeführte Aktionen nach
     // Karenzzeit selbst über den Gate ausführen (falls ein Bot nur bestätigt, ohne /execute aufzurufen).
@@ -162,6 +168,10 @@ export class CsSchedulerService {
     // Status & Zuständigkeit aktiver Tickets konsistent daraus ableiten, wer als Nächstes handeln muss
     // (behebt „Wartet auf Kunde trotz offener Mitarbeiteranfrage" und veraltete Grokbot-Zuständigkeit).
     const stateReconciled = await this.reconcileTicketStatesAndAssignees(orgId).catch(() => ({ statusFixed: 0, assigneeFixed: 0 }));
+    // §3/§4/§12: beantwortete Tickets ohne ausstehende Kundenhandlung korrekt auf 'resolved' setzen.
+    const answeredResolved = await this.resolveAnsweredNoActionTickets(orgId).catch(() => ({ resolved: 0 }));
+    // §8/§9: gestrandete aktive Tickets (reaktiviert/fälschlich geschlossen) ohne laufenden Auftrag erneut an Lea übergeben.
+    const redriven = await this.redriveStalledActiveTickets(orgId).catch(() => ({ redriven: 0 }));
     const outboundBackfill = await this.backfillOutboundMessages(orgId).catch(() => ({ created: 0, candidates: 0 }));
     // Kundenanhänge aktiver Tickets aus Outlook nachladen (Bilder/Videos/PDFs/CID), privat in R2.
     const attachments = await this.attachments.backfill(orgId, { max: 15 }).catch(() => ({ messagesChecked: 0, imported: 0 }));
@@ -172,9 +182,9 @@ export class CsSchedulerService {
     // AB14: erkannte Bestellnummern gegen Shopify + Kundenidentität verifizieren (nur lesend, ratenbegrenzt).
     const orderVerify = await this.csShopify.verifyBatch(orgId, 10).catch(() => ({ verified: 0, checked: 0 }));
     // AB14: inhaltliche KI-Zusammenfassungen aktuell halten (ratenbegrenzt, nur bei Verlaufsänderung).
-    const summaries = await this.summaries.refreshBatch(orgId, 4).catch(() => ({ generated: 0, checked: 0 }));
+    const summaries = await this.summaries.refreshBatch(orgId, 20).catch(() => ({ generated: 0, checked: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, summaries, orderVerify, strandedRouted, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, contactFix, recoveredMsgs, autoClosed, reopened, dueExecutions, serverSideExec, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, stateReconciled, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
+    return { reclaimed, summaries, orderVerify, strandedRouted, backfill, reReviewed, reclass, reclassRepair, lcmFixed, aged, staffObsolete, contactFix, recoveredMsgs, autoClosed, reopened, orphanExec, dueExecutions, serverSideExec, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, stateReconciled, answeredResolved, redriven, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
   }
 
   /**
@@ -486,6 +496,136 @@ export class CsSchedulerService {
     return { created, candidates: rows.length };
   }
 
+  /**
+   * §7: VERWAISTE, ÜBERHOLTE Ausführungen bereinigen. Nicht-terminale Ausführungen (pending/sending) älter als
+   * 15 Minuten, deren Freigabe inzwischen ungültig ODER verbraucht ist, werden in einen sichtbaren Endzustand
+   * ('ueberholt_bereinigt') überführt — KEIN Versand. Freigaben, die weiterhin gültig & unbenutzt sind, bleiben
+   * unberührt und laufen über die reguläre Fälligkeitsprüfung erneut durch die Freigabekontrolle.
+   */
+  async reconcileOrphanedExecutions(orgId: string): Promise<{ cleaned: number }> {
+    const rows = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT e.id FROM cs_executions e
+      LEFT JOIN cs_approvals a ON a.id = e.approval_id
+      WHERE e.org_id = ${orgId}::uuid
+        AND e.status IN ('pending','sending')
+        AND e.created_at < now() - interval '15 minutes'
+        AND (e.approval_id IS NULL OR a.valid = false OR a.used_at IS NOT NULL)
+      LIMIT 500`;
+    if (!rows.length) return { cleaned: 0 };
+    const ids = rows.map((r) => r.id);
+    await this.prisma.csExecution.updateMany({ where: { id: { in: ids } }, data: { status: 'blocked', simulated: true, completedAt: new Date(), concernKey: null, detail: { reason: 'ueberholt_bereinigt' } as any } });
+    await this.audit.log(orgId, { actorType: 'system', action: 'execution.orphan_cleaned', entityType: 'execution', summary: `${ids.length} verwaiste, überholte Ausführung(en) (Freigabe ungültig/verbraucht) in Endzustand überführt — KEIN Versand` });
+    return { cleaned: ids.length };
+  }
+
+  /**
+   * §14: lastCustomerMessageAt muss die letzte ECHTE Kundennachricht (direction='inbound') widerspiegeln.
+   * Eine Unzustellbarkeitsmeldung/interne Nachricht darf die Kundenfrist NICHT vorrücken. Historische
+   * Fehlzuordnungen korrigieren — ausschließlich, wenn der gespeicherte Wert SPÄTER liegt als die letzte echte
+   * Kundennachricht (also fälschlich durch NDR/interne Nachricht vorgerückt). Verlauf/Versandhistorie bleiben.
+   */
+  async reconcileLastCustomerMessageAt(orgId: string): Promise<{ fixed: number }> {
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; correct: Date }>>`
+      SELECT t.id, mi.max_in AS correct
+      FROM cs_tickets t
+      JOIN LATERAL (SELECT max(m.received_at) AS max_in FROM cs_ticket_messages m WHERE m.ticket_id = t.id AND m.direction='inbound') mi ON true
+      WHERE t.org_id = ${orgId}::uuid AND t.status <> 'age_excluded'
+        AND mi.max_in IS NOT NULL AND t.last_customer_message_at IS NOT NULL
+        AND t.last_customer_message_at > mi.max_in + interval '1 second'
+      LIMIT 500`;
+    let fixed = 0;
+    for (const r of rows) {
+      await this.prisma.csTicket.update({ where: { id: r.id }, data: { lastCustomerMessageAt: r.correct } }).catch(() => undefined);
+      fixed++;
+    }
+    if (fixed) await this.audit.log(orgId, { actorType: 'system', action: 'ticket.last_customer_message_recomputed', entityType: 'ticket', summary: `${fixed} Ticket(s): lastCustomerMessageAt auf die letzte ECHTE Kundennachricht korrigiert (Unzustellbarkeitsmeldung/interne Nachricht zählt nicht als Kundennachricht)` });
+    return { fixed };
+  }
+
+  /**
+   * §3/§4/§12: Ein Ticket steht fälschlich auf 'Wartet auf Kunde'/'In Bearbeitung', obwohl die Antwort bereits
+   * VERSENDET wurde und KEINE Kundenhandlung aussteht → auf 'resolved' korrigieren. KEINE pauschale Änderung:
+   * nur mit eindeutigem, serverseitig prüfbarem Signal und ohne offenen operativen Vorgang / neue Kundennachricht.
+   *  (a) letzte gültige Grokbot-Freigabe: awaitsCustomer=false (Antwort erforderte keine Rückmeldung), ODER
+   *  (b) letzte gültige Grokbot-Freigabe: closesTicket=true (abschließende Antwort), ODER
+   *  (c) HISTORISCH: 'Wartet auf Kunde' und letzte Kundennachricht älter als 30 Tage (Abschluss alter Vorgänge).
+   * KEINE Kundenantwort, KEIN Versand, Versandhistorie bleibt. resolved_reason dokumentiert die Ableitung.
+   */
+  async resolveAnsweredNoActionTickets(orgId: string): Promise<{ resolved: number }> {
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; ticket_no: string; kind: string }>>`
+      SELECT t.id, t.ticket_no,
+        CASE WHEN la.awaits_customer = false THEN 'awaits_false'
+             WHEN la.closes_ticket = true THEN 'closes_ticket'
+             ELSE 'historical' END AS kind
+      FROM cs_tickets t
+      JOIN LATERAL (
+        SELECT a.awaits_customer, a.closes_ticket FROM cs_approvals a
+        WHERE a.ticket_id = t.id AND a.decision='approved' ORDER BY a.created_at DESC LIMIT 1
+      ) la ON true
+      WHERE t.org_id = ${orgId}::uuid
+        AND t.status IN ('waiting_for_customer','in_progress')
+        AND EXISTS (SELECT 1 FROM cs_executions e WHERE e.ticket_id=t.id AND e.action_type='send_email' AND e.status='succeeded' AND e.simulated=false)
+        AND NOT EXISTS (SELECT 1 FROM cs_staff_requests s WHERE s.ticket_id=t.id AND s.status='open')
+        AND NOT EXISTS (
+          SELECT 1 FROM cs_ticket_messages m
+          WHERE m.ticket_id=t.id AND m.direction='inbound'
+            AND m.received_at > (SELECT max(COALESCE(e2.completed_at,e2.created_at)) FROM cs_executions e2 WHERE e2.ticket_id=t.id AND e2.action_type='send_email' AND e2.status='succeeded'))
+        AND (
+          la.awaits_customer = false
+          OR la.closes_ticket = true
+          OR (t.status='waiting_for_customer' AND t.last_customer_message_at < now() - interval '30 days')
+        )
+      LIMIT 300`;
+    let resolved = 0;
+    for (const r of rows) {
+      await this.prisma.csTicket.update({ where: { id: r.id }, data: { status: 'resolved', resolvedAt: new Date(), resolvedReason: r.kind === 'historical' ? 'answered_historical' : 'answered_no_customer_action', assignee: null } }).catch(() => undefined);
+      await this.prisma.csBotTask.updateMany({ where: { orgId, ticketId: r.id, status: { in: ['queued', 'claimed', 'processing'] } }, data: { status: 'cancelled', lastError: 'answered_no_customer_action' } }).catch(() => undefined);
+      resolved++;
+    }
+    if (resolved) await this.audit.log(orgId, { actorType: 'system', action: 'ticket.resolved_answered_no_action', entityType: 'ticket', summary: `${resolved} beantwortete(s) Ticket(s) ohne ausstehende Kundenhandlung auf 'resolved' korrigiert (awaitsCustomer=false/closesTicket=true/historisch) — keine Kundenantwort` });
+    return { resolved };
+  }
+
+  /**
+   * §8/§9: AKTIVE Tickets (z. B. reaktiviert oder fälschlich 'answered_by_staff' geschlossen und wieder
+   * geöffnet), die Lea zugewiesen sind, aber KEINEN laufenden Arbeitsauftrag mehr haben und für die AKTUELLE
+   * Runde weder einen prüfbaren Entwurf noch eine gültige Freigabe noch eine versendete Antwort besitzen →
+   * einen FRISCHEN draft_request einreihen. activateNewTickets überspringt solche Tickets, weil aus einer
+   * früheren Runde noch ein (erledigter) draft_request existiert. KEINE Doppelantwort: über den Versand
+   * entscheidet weiterhin ausschließlich die Freigabekontrolle (inkl. Pre-Send-Thread-Prüfung).
+   */
+  async redriveStalledActiveTickets(orgId: string): Promise<{ redriven: number }> {
+    const s = await this.prisma.csSettings.findUnique({ where: { orgId }, select: { autoOrchestration: true, marketingPaused: true } });
+    if (!s?.autoOrchestration) return { redriven: 0 };
+    const cutoff = ticketAgeCutoff();
+    const marketingPaused = !!s.marketingPaused;
+    const rows = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT t.id FROM cs_tickets t
+      WHERE t.org_id = ${orgId}::uuid
+        AND t.status IN ('new','in_progress')
+        AND (t.assignee IS NULL OR t.assignee = 'lea')
+        AND t.last_customer_message_at >= ${cutoff}
+        AND ( ${!marketingPaused}::boolean OR lower(coalesce(t.mailbox,'')) <> ${MARKETING_MAILBOX} )
+        AND EXISTS (SELECT 1 FROM cs_ticket_messages m WHERE m.ticket_id=t.id AND m.direction='inbound')
+        AND NOT EXISTS (SELECT 1 FROM cs_drafts d WHERE d.ticket_id=t.id AND d.status='submitted')
+        AND NOT EXISTS (SELECT 1 FROM cs_approvals a WHERE a.ticket_id=t.id AND a.valid=true AND a.used_at IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM cs_executions e WHERE e.ticket_id=t.id AND e.action_type='send_email' AND e.status='succeeded' AND e.simulated=false AND COALESCE(e.completed_at,e.created_at) >= t.last_customer_message_at)
+        AND NOT EXISTS (SELECT 1 FROM cs_bot_tasks b WHERE b.ticket_id=t.id AND b.status IN ('queued','claimed','processing'))
+        AND NOT EXISTS (SELECT 1 FROM cs_staff_requests sr WHERE sr.ticket_id=t.id AND sr.status='open')
+      ORDER BY t.first_message_at ASC NULLS LAST, t.created_at ASC
+      LIMIT 50`;
+    let redriven = 0;
+    for (const r of rows) {
+      const res = await this.orchestrator.enqueue(orgId, { type: 'draft_request', targetRole: 'lea', ticketId: r.id, dedupKey: `draftreq:${r.id}`, payload: { trigger: 'redrive_stalled' } }).catch(() => null);
+      if (res && !res.deduplicated) redriven++;
+    }
+    if (redriven) {
+      await this.orchestrator.wakeRole(orgId, 'lea').catch(() => undefined);
+      await this.audit.log(orgId, { actorType: 'system', action: 'ticket.redrive_stalled', entityType: 'ticket', summary: `${redriven} gestrandete aktive Ticket(s) ohne laufenden Auftrag erneut an Lea übergeben (regulärer draft_request)` });
+    }
+    return { redriven };
+  }
+
   async ensureStaffNotifications(orgId: string) {
     // NUR Arbeitsaufträge (notifyByEmail=true) erhalten eine interne E-Mail nachgezogen. Bewusst
     // unterdrückte Benachrichtigungen (normale Zuweisung/Rückfrage/Entscheidung/Weiterleitung) dürfen
@@ -630,12 +770,21 @@ export class CsSchedulerService {
       // bereits erfolgreich versandte ERSTANTWORT jede spätere FOLGEFREIGABE zum selben Ticket blockieren
       // (sie erhielte nie einen execute_check). Die Freigabe ist bereits auf valid+unbenutzt gefiltert —
       // ein erfolgreicher Versand DIESER Freigabe hätte usedAt gesetzt; sie wäre also gar kein Kandidat.
-      const lastExec = await this.prisma.csExecution.findFirst({ where: { orgId, approvalId: a.id }, orderBy: { createdAt: 'desc' }, select: { status: true, detail: true } });
+      const lastExec = await this.prisma.csExecution.findFirst({ where: { orgId, approvalId: a.id }, orderBy: { createdAt: 'desc' }, select: { status: true, detail: true, createdAt: true } });
       if (lastExec) {
         if (lastExec.status === 'succeeded') continue; // diese Freigabe wurde bereits ausgeführt
         const reason = (lastExec.detail as any)?.reason as string | undefined;
-        if (reason && !this.isRecheckable(reason, s)) continue; // dauerhaft blockiert oder Ursache besteht fort → keine Schleife
-        // sonst: vorübergehende Sperre entfallen → kontrollierte erneute Prüfung (Idempotenz-Recheck im Gate)
+        const nonTerminal = lastExec.status === 'pending' || lastExec.status === 'sending';
+        const ageMs = Date.now() - new Date(lastExec.createdAt).getTime();
+        if (nonTerminal) {
+          // §7: FRISCHER pending/sending-Zustand → legitimer paralleler Lauf, diesen Takt abwarten.
+          // VERWAISTE (>10 Min) nicht-terminale Ausführung → erneut bewerten (der Gate-Recheck ist
+          // idempotent und doppelversandsicher: bereits ausgeführte Aktionen werden übersprungen).
+          if (ageMs <= 10 * 60000) continue;
+        } else if (reason && !this.isRecheckable(reason, s)) {
+          continue; // dauerhaft blockiert oder Ursache besteht fort → keine Schleife
+        }
+        // sonst: vorübergehende Sperre entfallen / verwaist → kontrollierte erneute Prüfung (Idempotenz-Recheck im Gate)
       } else {
         // Noch keine Ausführung FÜR DIESE FREIGABE → erste Prüfung. Begrenzung gegen Dauerschleifen, falls
         // ein Bot execute_checks schließt, ohne eine Ausführung zu erzeugen (max. 8 Anläufe, dann Audit + Stopp).

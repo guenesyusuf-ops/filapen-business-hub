@@ -129,4 +129,23 @@ describe('Wiederholbarkeit blockierter Ausführungen (isRecheckableBlockReason)'
   it('unbekannter Grund ist nicht automatisch wiederholbar', () => {
     expect(isRecheckableBlockReason('irgendwas_dauerhaftes', { killSwitch: false, mode: 'live' })).toBe(false);
   });
+  // §13: Adressänderungs-Bestätigung darf bei DEAKTIVIERTEM Shopify-Schreibzugriff KEINE Dauerschleife
+  // (fortlaufende execute_check/Dead-Letter) erzeugen — erst mit aktivem Schreibzugriff wird sie wiederholbar.
+  it('adressaenderung_noch_nicht_erfolgt ist NICHT wiederholbar, solange Shopify-Schreibzugriff deaktiviert ist', () => {
+    expect(isRecheckableBlockReason('adressaenderung_noch_nicht_erfolgt', { killSwitch: false, mode: 'production', shopifyWriteEnabled: false })).toBe(false);
+  });
+  it('adressaenderung_noch_nicht_erfolgt ist wiederholbar, sobald Shopify-Schreibzugriff aktiv ist', () => {
+    expect(isRecheckableBlockReason('adressaenderung_noch_nicht_erfolgt', { killSwitch: false, mode: 'production', shopifyWriteEnabled: true })).toBe(true);
+  });
+  it('produktiv_shopify_schreibzugriff_nicht_aktiviert bleibt blockiert, solange der Schreibzugriff aus ist', () => {
+    expect(isRecheckableBlockReason('produktiv_shopify_schreibzugriff_nicht_aktiviert', { killSwitch: false, mode: 'production', shopifyWriteEnabled: false })).toBe(false);
+  });
+  it('bestellnotizen_deaktiviert ist nur bei aktivem Bestellnotizen-Schalter wiederholbar', () => {
+    expect(isRecheckableBlockReason('bestellnotizen_deaktiviert', { killSwitch: false, mode: 'production', shopifyOrderNotesEnabled: false })).toBe(false);
+    expect(isRecheckableBlockReason('bestellnotizen_deaktiviert', { killSwitch: false, mode: 'production', shopifyOrderNotesEnabled: true })).toBe(true);
+  });
+  // §7: ein vorübergehender Verarbeitungsfehler muss erneut bewertet werden (keine verwaiste Ausführung).
+  it('verarbeitungsfehler ist wiederholbar (vorübergehender technischer Fehler)', () => {
+    expect(isRecheckableBlockReason('verarbeitungsfehler', { killSwitch: false, mode: 'production' })).toBe(true);
+  });
 });

@@ -2379,6 +2379,25 @@ export class ShopifyService {
         for (const o of data.orders ?? []) seen.set(String(o.id), o);
         if (seen.size) break; // erster Kandidat mit Treffer gewinnt (kein überflüssiger zweiter Aufruf)
       }
+      // §16 FALLBACK: der REST-`name`-Filter findet ÄLTERE Bestellungen (z. B. aus Vorjahren) nicht zuverlässig.
+      // Bleibt die REST-Suche ohne Treffer, über die GraphQL-Admin-API nach dem exakten Bestellnamen suchen
+      // (findet auch historische Bestellungen) und die gefundene(n) Bestellung(en) anschließend per REST
+      // vollständig laden → einheitliche Abbildung über csMapOrder (nur lesend, keine zusätzlichen Rechte).
+      if (!seen.size) {
+        try {
+          const gql = `{ orders(first: ${limit}, query: ${JSON.stringify(`name:#${noHash}`)}) { edges { node { legacyResourceId } } } }`;
+          const resp = await this.shopifyApiPost<any>(creds.shopDomain, creds.accessToken, '/admin/api/2024-01/graphql.json', { query: gql });
+          const ids = ((resp?.data?.orders?.edges ?? []) as any[])
+            .map((e) => String(e?.node?.legacyResourceId ?? '').replace(/[^0-9]/g, ''))
+            .filter(Boolean);
+          for (const id of ids.slice(0, limit)) {
+            try {
+              const data = await this.shopifyApiGet<{ order: any }>(creds.shopDomain, creds.accessToken, `/admin/api/2024-01/orders/${id}.json`);
+              if (data?.order) seen.set(String(data.order.id), data.order);
+            } catch { /* einzelne Bestellung nicht ladbar → überspringen */ }
+          }
+        } catch { /* GraphQL-Fallback best-effort */ }
+      }
       return { connected: true, orders: [...seen.values()].map((o) => this.csMapOrder(o)) };
     }
     if (q.email) {

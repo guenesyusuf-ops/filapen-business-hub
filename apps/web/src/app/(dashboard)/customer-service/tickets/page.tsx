@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Search, Inbox, FlaskConical } from 'lucide-react';
 import { PageHeader, Input, Select, DataTable, StatusPill, EmptyState, type Column } from '@/components/ds';
@@ -25,12 +25,17 @@ export default function CsTicketsPage() {
   const [sort, setSort] = useState('updated');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // §2: Sequenznummer je Abruf → eine ÄLTERE (z. B. ungefilterte) Antwort darf eine NEUERE (gefilterte) NIE
+  // überschreiben. Verhindert „Filter zeigt GF, aber alle Tickets erscheinen" durch verspätete Antworten.
+  const reqSeq = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++reqSeq.current;
     setLoading(true);
     try {
       setError(null);
       const r = await csApi.listTickets({ status: status || undefined, q: query || undefined });
+      if (seq !== reqSeq.current) return; // eine neuere Anfrage läuft/ist eingetroffen → diese Antwort verwerfen
       const sorted = [...r.items].sort((a, b) =>
         sort === 'created' ? +new Date(b.createdAt) - +new Date(a.createdAt)
         : sort === 'ticket' ? a.ticketNo.localeCompare(b.ticketNo)
@@ -39,12 +44,12 @@ export default function CsTicketsPage() {
       setRows(sorted);
       setTotal(r.total);
     } catch (e: any) {
-      setError(e.message ?? 'Fehler beim Laden');
+      if (seq === reqSeq.current) setError(e.message ?? 'Fehler beim Laden');
     } finally {
-      setLoading(false);
+      if (seq === reqSeq.current) setLoading(false);
     }
   }, [status, query, sort]);
-  // Prio 6: Ausgangszustand aus der URL übernehmen (Filter/Suche/Sortierung bleiben beim Zurück erhalten).
+  // §2/Prio 6: Ausgangszustand aus der URL übernehmen (Filter/Suche/Sortierung bleiben beim Zurück erhalten).
   const [restored, setRestored] = useState(false);
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -55,7 +60,9 @@ export default function CsTicketsPage() {
     }
     setRestored(true);
   }, []);
-  useEffect(() => { load(); }, [load]);
+  // ERST laden, wenn der Filter aus der URL wiederhergestellt ist → kein ungefilterter Erst-Abruf, der die
+  // gefilterte Antwort überholen könnte (zusammen mit der Sequenznummer race-sicher).
+  useEffect(() => { if (restored) load(); }, [load, restored]);
   // Scrollposition beim Zurückkehren wiederherstellen (nach dem ersten Laden der Zeilen).
   useEffect(() => {
     if (!restored || loading || typeof window === 'undefined') return;

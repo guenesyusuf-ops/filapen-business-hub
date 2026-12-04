@@ -5950,6 +5950,11 @@ model CsTicketMessage {
   body              String?   @db.Text
   attachments       Json?     @db.JsonB
   attachmentsChecked Boolean  @default(false) @map("attachments_checked")
+  // true = der gespeicherte Body ist NACHWEISLICH vollständig (per Graph-Vollabruf bestätigt). Verhindert,
+  // dass eine Nachricht, die ZUFÄLLIG exakt 255 Zeichen lang ist, dauerhaft als „abgeschnitten" gilt und
+  // den Versand blockiert (nachricht_unvollstaendig). Nur die length=255-Heuristik mit body_complete=false
+  // gilt als wirklich abgeschnitten.
+  bodyComplete      Boolean   @default(false) @map("body_complete")
   receivedAt        DateTime? @map("received_at") @db.Timestamptz
   receivedAtSource  String    @default("simulated") @map("received_at_source") @db.VarChar(20)
   createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz

@@ -549,7 +549,7 @@ export class CsOutlookService {
       SELECT m.id, m.external_message_id AS emid, m.ticket_id AS "ticketId", t.mailbox
       FROM cs_ticket_messages m JOIN cs_tickets t ON t.id = m.ticket_id
       WHERE m.org_id = ${orgId}::uuid AND m.direction='inbound'
-        AND m.external_message_id IS NOT NULL AND length(m.body) = 255
+        AND m.external_message_id IS NOT NULL AND length(m.body) = 255 AND m.body_complete = false
       LIMIT ${max + 1}`;
     const batch = rows.slice(0, max);
     const morePending = rows.length > max;
@@ -561,10 +561,16 @@ export class CsOutlookService {
         const d = await this.graph('GET', `/users/${encodeURIComponent(r.mailbox)}/messages/${encodeURIComponent(r.emid)}?$select=body,bodyPreview`, undefined, { Prefer: 'outlook.body-content-type="text"' });
         const full: string | null = d?.body?.content ?? d?.bodyPreview ?? null;
         if (full && full.length > 255) {
-          await this.prisma.csTicketMessage.update({ where: { id: r.id }, data: { body: full } });
+          // Tatsächlich abgeschnitten → Vollinhalt speichern und als vollständig markieren.
+          await this.prisma.csTicketMessage.update({ where: { id: r.id }, data: { body: full, bodyComplete: true } });
           repaired++; affected.add(r.ticketId);
+        } else if (full != null) {
+          // §11/FT-1185 FALSE POSITIVE: der Vollabruf aus Graph ist NICHT länger als 255 → die Nachricht war
+          // nie abgeschnitten (sie ist zufällig exakt 255 Zeichen lang). Als vollständig markieren, damit sie
+          // NICHT dauerhaft als „nachricht_unvollstaendig" den Versand blockiert.
+          await this.prisma.csTicketMessage.update({ where: { id: r.id }, data: { bodyComplete: true } }).catch(() => undefined);
         } else {
-          failed++; // Vollinhalt nicht länger als 255 (selten) oder nicht lesbar — nicht erneut markieren
+          failed++; // Graph lieferte keinen Inhalt (vorübergehend nicht lesbar) — nicht markieren, erneut versuchen
         }
       } catch { failed++; }
     }

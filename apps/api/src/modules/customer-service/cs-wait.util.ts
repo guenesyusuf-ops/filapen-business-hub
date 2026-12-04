@@ -135,15 +135,22 @@ export function isNdrMail(fromAddress?: string | null, subject?: string | null):
  * Freigabekontrolle (requestExecution-Idempotenz) — sonst bliebe eine vorübergehende Sperre
  * (wartezeit/thread_status/unvollständig/Adressänderung) über die Idempotenz dauerhaft hängen.
  */
-export function isRecheckableBlockReason(reason: string | undefined | null, s: { killSwitch?: boolean | null; mode?: string | null } | null): boolean {
+export function isRecheckableBlockReason(reason: string | undefined | null, s: { killSwitch?: boolean | null; mode?: string | null; shopifyWriteEnabled?: boolean | null; shopifyOrderNotesEnabled?: boolean | null } | null): boolean {
   switch (reason) {
     case 'not_aus_aktiv': return !s?.killSwitch; // Not-Aus aufgehoben
     case 'einrichtungsmodus_kein_versand': return s?.mode !== 'setup'; // Einrichtungsmodus verlassen
     case 'wartezeit_nicht_abgelaufen': return true; // Frist läuft weiter → wird fällig
     case 'thread_status_unklar': return true; // vorübergehender Graph-Fehler
     case 'nachricht_unvollstaendig': return true; // Vollinhalt wird per Backfill nachgeladen
-    case 'adressaenderung_noch_nicht_erfolgt': return true; // Bestätigung erst nach erfolgter Adressänderung
-    case 'bestellnotizen_deaktiviert': return true; // sobald der Bestellnotizen-Schalter aktiviert wird
+    case 'verarbeitungsfehler': return true; // vorübergehender technischer Fehler (Netz/DB/Graph) → erneut versuchen
+    // Die Bestätigung einer Adressänderung kann NUR fällig werden, wenn der Shopify-Schreibzugriff aktiv ist
+    // (sonst kann die Adressänderung nicht erfolgen → die Bestätigung bleibt dauerhaft blockiert). Ist der
+    // Schreibzugriff deaktiviert, darf KEIN fortlaufender execute_check erzeugt werden (Dead-Letter-Schleife,
+    // §13). Sobald der Schalter aktiviert wird, wird die Bedingung wieder wiederholbar.
+    case 'adressaenderung_noch_nicht_erfolgt': return s?.shopifyWriteEnabled === true;
+    case 'produktiv_shopify_schreibzugriff_nicht_aktiviert': return s?.shopifyWriteEnabled === true;
+    case 'produktiv_shopify_nicht_bereit': return s?.shopifyWriteEnabled === true;
+    case 'bestellnotizen_deaktiviert': return s?.shopifyOrderNotesEnabled === true; // nur bei aktiviertem Bestellnotizen-Schalter
     case 'einrichtungsmodus_kein_schreibzugriff': return s?.mode !== 'setup'; // Produktiv-/Testmodus verlassen Setup
     case 'bedingung_nicht_erfuellt': return false; // nur via confirmCondition
     default: return false; // dauerhaft/unbekannt → keine automatische Wiederholung

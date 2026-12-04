@@ -138,10 +138,13 @@ export class CsSummaryService {
       if (res.generated) generated++;
     }
     if (generated < max) {
-      const missing = await this.prisma.csTicket.findMany({
-        where: { orgId, status: { notIn: ['age_excluded'] }, aiSummaryAt: null },
-        orderBy: { updatedAt: 'desc' }, take: (max - generated) * 3, select: { id: true },
-      }).catch(() => [] as Array<{ id: string }>);
+      // AKTIVE (nicht abgeschlossene) Tickets zuerst — das sind die, die Mitarbeiter tatsächlich öffnen.
+      // Abgeschlossene werden nachrangig aufgefüllt. So besitzen offene Vorgänge zeitnah eine Zusammenfassung.
+      const missing = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
+        `SELECT id FROM cs_tickets WHERE org_id=$1 AND status <> 'age_excluded' AND ai_summary_at IS NULL
+         ORDER BY (status = 'resolved') ASC, updated_at DESC LIMIT $2`,
+        orgId, (max - generated) * 3,
+      ).catch(() => [] as Array<{ id: string }>);
       for (const r of missing) {
         if (generated >= max) break;
         checked++;
