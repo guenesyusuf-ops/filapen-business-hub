@@ -75,9 +75,17 @@ export class CsSummaryService {
     for (const s of staff) facts.push(`MITARBEITERANFRAGE an ${s.assignee} (${s.status})${s.question ? `: ${this.clean(s.question, 300)}` : ''}${s.answer ? ` — ANTWORT (${s.answeredBy ?? ''}): ${this.clean(s.answer, 400)}` : ''}`);
     for (const a of apps) facts.push(`GROKBOT-ENTSCHEIDUNG: ${a.decision}${a.valid ? ' (gültig)' : ' (ungültig)'}${a.usedAt ? ' · ausgeführt' : ''}${a.closesTicket ? ' · schließt Ticket' : ''}${a.awaitsCustomer ? ' · erwartet Kundenhandlung' : ''}${a.correctionNotes ? ` · Hinweis: ${this.clean(a.correctionNotes, 200)}` : ''}`);
     for (const e of execs) facts.push(`AKTION: ${e.actionType} → ${e.status}${e.simulated ? ' (simuliert)' : ''}${(e.detail as any)?.reason ? ` (${(e.detail as any).reason})` : ''}`);
+    // Systemseitige Rahmenbedingung: Shopify-Schreibzugriff ist deaktiviert → Lea kann Adressänderungen/
+    // Shopify-Schreibaktionen NICHT selbst ausführen (sie bleiben blockiert; zuständig ist das Team im Shopify-Backend).
+    facts.push('RAHMEN: Shopify-Schreibzugriff ist derzeit DEAKTIVIERT. Lea kann KEINE Adressänderung/Shopify-Schreibaktion ausführen — solche Schritte sind blockiert und liegen beim menschlichen Team (Shopify-Backend), nicht bei Lea.');
 
     const system = 'Du bist Analyst im Kundenservice von Filapen (3D-Stifte, Filament, Lernprodukte). Fasse den VOLLSTÄNDIGEN Ticketverlauf in kurzen, sachlichen deutschen Stichpunkten so zusammen, dass eine fremde Person ohne Vorwissen den gesamten Sachverhalt sofort versteht. ' +
-      'STRIKTE REGELN: Nichts erfinden. Ein Entwurf ist KEINE versendete Antwort. Eine geplante Maßnahme ist NICHT durchgeführt. Eine interne Mitarbeiterantwort ist KEINE Kundenantwort. Eine Rückerstattung gilt nur als erfolgt, wenn sie ausdrücklich bestätigt/ausgeführt ist. Keine technischen IDs, Prüfsummen, UUIDs, KC-Verweise, Kontaktformular-Rohtexte oder Zeitstempel-Aufzählungen. ' +
+      'STRIKTE REGELN: Nichts erfinden. Gib ausschließlich den TATSÄCHLICHEN Sachstand und die BESTEHENDEN Zuständigkeiten wieder — erfinde KEINE neuen Geschäftsentscheidungen, Fristen, Mitarbeiteraufgaben oder Kundenpflichten. ' +
+      'Ein Entwurf ist KEINE versendete Antwort. Eine interne Mitarbeiterantwort ist KEINE Kundenantwort. Eine Rückerstattung gilt nur als erfolgt, wenn sie ausdrücklich bestätigt/ausgeführt ist; „refunded" ist NICHT „storniert" (Stornierung nur bei Storniert=JA). ' +
+      'Unterscheide eindeutig GEPLANT ≠ VERBINDLICH ZUGESAGT ≠ DURCHGEFÜHRT: Stelle einen geplanten Termin (z. B. „Versand für 04.12. geplant") NIEMALS als verbindliche Frist („bis spätestens 04.12.") dar, solange er nicht ausdrücklich zugesagt wurde. ' +
+      'Beim nächsten Schritt nenne den TATSÄCHLICH zuständigen Akteur. Ist eine Aktion systemseitig blockiert (z. B. Shopify-Schreibzugriff deaktiviert), kann Lea sie NICHT ausführen — nenne dann die reale Blockierung und den zuständigen menschlichen Akteur (Team/Shopify-Backend). ' +
+      'Muss der Kunde nichts tun (z. B. er wartet nur auf eine bereits veranlasste Gutschrift), erfinde KEINE Kundenpflicht und KEINE erwartete Rückmeldung — halte fest, dass keine weitere Kundenhandlung nötig ist. ' +
+      'Keine technischen IDs, Prüfsummen, UUIDs, KC-Verweise, Kontaktformular-Rohtexte oder Zeitstempel-Aufzählungen. ' +
       'Antworte AUSSCHLIESSLICH als JSON mit diesen optionalen Schlüsseln (nur relevante Abschnitte, je ein Array kurzer Stichpunkte): anliegen, geantwortet, passiert, intern_entschieden, aktueller_stand, naechster_schritt. naechster_schritt nennt konkret die nächste Handlung UND die zuständige Stelle.';
     const user = `Verlauf:\n${facts.join('\n')}\n\nGib die inhaltliche Zusammenfassung als JSON zurück.`;
 

@@ -99,6 +99,7 @@ export default function CsTicketDetailPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [atts, setAtts] = useState<CsAttachment[]>([]);
   const [instruction, setInstruction] = useState('');
+  const [tplEdit, setTplEdit] = useState<Record<string, string>>({});
 
   const load = useCallback(async () => {
     try {
@@ -131,6 +132,13 @@ export default function CsTicketDetailPage() {
     setBusy(`send-${draftId}`);
     try { await csApi.sendTemplateOrder(id, draftId); await load(); }
     catch (e: any) { setError(e.message ?? 'Versandauftrag fehlgeschlagen'); } finally { setBusy(null); }
+  };
+  const doSaveTemplate = async (draftId: string) => {
+    const body = (tplEdit[draftId] ?? '').trim();
+    if (!body) return;
+    setBusy(`edit-${draftId}`);
+    try { await csApi.editTemplate(id, draftId, body); setTplEdit((s) => { const n = { ...s }; delete n[draftId]; return n; }); await load(); }
+    catch (e: any) { setError(e.message ?? 'Bearbeiten fehlgeschlagen'); } finally { setBusy(null); }
   };
 
   const answerStaff = async (srId: string) => {
@@ -169,7 +177,42 @@ export default function CsTicketDetailPage() {
         </div>
       )}
 
-      {/* Abschluss & Zusammenhang (Nachvollziehbarkeit) */}
+      {/* Kundeninfo */}
+      <Card>
+        <CardHeader title="Kunde & Bestellung" />
+        <CardBody>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-[13px]">
+            <div><div className="text-[var(--text-tertiary)]">Name</div><div className="text-[var(--text-primary)]">{t.customerName ?? '—'}</div></div>
+            <div><div className="text-[var(--text-tertiary)]">E-Mail</div><div className="text-[var(--text-primary)] truncate">{t.customerEmail ?? '—'}</div></div>
+            <div><div className="text-[var(--text-tertiary)]">Bestellnummer</div><div className="text-[var(--text-primary)] flex items-center gap-1.5">{t.orderNumber ? `#${t.orderNumber.replace(/^#/, '')}` : '—'}{t.orderNumber && t.orderNumberVerified === false && <span className="text-[10px] px-1.5 py-0.5 rounded" style={{ background: '#FFFBEB', color: '#B45309' }} title="Aus dem Text erkannt, noch nicht gegen Shopify verifiziert">erkannt, nicht verifiziert</span>}{t.orderNumber && t.orderNumberVerified === true && <span className="text-[10px] px-1.5 py-0.5 rounded" style={{ background: '#F0FDF4', color: '#15803D' }}>verifiziert</span>}</div></div>
+            <div><div className="text-[var(--text-tertiary)]">Produkt</div><div className="text-[var(--text-primary)]">{t.product ?? '—'}</div></div>
+            <div><div className="text-[var(--text-tertiary)]">Kanal</div><div className="text-[var(--text-primary)]">{t.channel ?? '—'}</div></div>
+            <div><div className="text-[var(--text-tertiary)]">Eingang</div><div className="text-[var(--text-primary)]">{dt(t.firstMessageAt)}</div></div>
+          </div>
+          {/* AB14: verifizierte Shopify-Bestelldaten (nur lesend, gegen Kundenidentität bestätigt) */}
+          {t.orderNumberVerified === true && t.orderInfo && (
+            <div className="mt-3 rounded-lg p-3 text-[13px]" style={{ background: '#F0FDF4', border: '1px solid #15803D40' }}>
+              <div className="flex items-center gap-2 flex-wrap mb-1.5">
+                <span className="text-[12px] font-semibold uppercase tracking-wide" style={{ color: '#15803D' }}>Verifizierte Bestellung {t.orderInfo.name ?? ''}</span>
+                {t.orderInfo.financialStatus && <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--bg-secondary)] text-[var(--text-secondary)]">Zahlung: {t.orderInfo.financialStatus}</span>}
+                <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--bg-secondary)] text-[var(--text-secondary)]">Versand: {t.orderInfo.fulfillmentStatus ?? 'unversendet'}</span>
+                {t.orderInfo.cancelledAt && <span className="text-[11px] px-1.5 py-0.5 rounded" style={{ background: '#FEF2F2', color: '#DC2626' }}>storniert</span>}
+                {t.orderInfo.totalPrice && <span className="text-[11px] text-[var(--text-tertiary)]">{t.orderInfo.totalPrice} {t.orderInfo.currency}</span>}
+              </div>
+              {Array.isArray(t.orderInfo.lineItems) && t.orderInfo.lineItems.length > 0 && (
+                <ul className="list-disc pl-5 text-[var(--text-primary)] flex flex-col gap-0.5">
+                  {t.orderInfo.lineItems.map((li, i) => <li key={i}>{li.quantity ?? 1}× {li.title}{li.variant ? ` (${li.variant})` : ''}{li.sku ? ` · SKU ${li.sku}` : ''}{li.fulfillmentStatus ? ` — ${li.fulfillmentStatus}` : ''}</li>)}
+                </ul>
+              )}
+              {Array.isArray(t.orderInfo.fulfillments) && t.orderInfo.fulfillments.some((f) => f.trackingNumber) && (
+                <div className="mt-1 text-[12px] text-[var(--text-secondary)]">Sendung: {t.orderInfo.fulfillments.filter((f) => f.trackingNumber).map((f) => `${f.trackingCompany ?? ''} ${f.trackingNumber}`.trim()).join(', ')}</div>
+              )}
+            </div>
+          )}
+        </CardBody>
+      </Card>
+
+      {/* Abschluss & zusammengehörige Tickets (Abschnitt 3) */}
       {((t as any).resolvedReason || (t as any).resolvedByTicketNo || t.status === 'resolved' || t.status === 'age_excluded' || ((t as any).related?.length > 0)) && (
         <Card>
           <CardHeader title="Abschluss & zusammengehörige Tickets" />
@@ -208,41 +251,6 @@ export default function CsTicketDetailPage() {
           </CardBody>
         </Card>
       )}
-
-      {/* Kundeninfo */}
-      <Card>
-        <CardHeader title="Kunde & Bestellung" />
-        <CardBody>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-[13px]">
-            <div><div className="text-[var(--text-tertiary)]">Name</div><div className="text-[var(--text-primary)]">{t.customerName ?? '—'}</div></div>
-            <div><div className="text-[var(--text-tertiary)]">E-Mail</div><div className="text-[var(--text-primary)] truncate">{t.customerEmail ?? '—'}</div></div>
-            <div><div className="text-[var(--text-tertiary)]">Bestellnummer</div><div className="text-[var(--text-primary)] flex items-center gap-1.5">{t.orderNumber ? `#${t.orderNumber.replace(/^#/, '')}` : '—'}{t.orderNumber && t.orderNumberVerified === false && <span className="text-[10px] px-1.5 py-0.5 rounded" style={{ background: '#FFFBEB', color: '#B45309' }} title="Aus dem Text erkannt, noch nicht gegen Shopify verifiziert">erkannt, nicht verifiziert</span>}{t.orderNumber && t.orderNumberVerified === true && <span className="text-[10px] px-1.5 py-0.5 rounded" style={{ background: '#F0FDF4', color: '#15803D' }}>verifiziert</span>}</div></div>
-            <div><div className="text-[var(--text-tertiary)]">Produkt</div><div className="text-[var(--text-primary)]">{t.product ?? '—'}</div></div>
-            <div><div className="text-[var(--text-tertiary)]">Kanal</div><div className="text-[var(--text-primary)]">{t.channel ?? '—'}</div></div>
-            <div><div className="text-[var(--text-tertiary)]">Eingang</div><div className="text-[var(--text-primary)]">{dt(t.firstMessageAt)}</div></div>
-          </div>
-          {/* AB14: verifizierte Shopify-Bestelldaten (nur lesend, gegen Kundenidentität bestätigt) */}
-          {t.orderNumberVerified === true && t.orderInfo && (
-            <div className="mt-3 rounded-lg p-3 text-[13px]" style={{ background: '#F0FDF4', border: '1px solid #15803D40' }}>
-              <div className="flex items-center gap-2 flex-wrap mb-1.5">
-                <span className="text-[12px] font-semibold uppercase tracking-wide" style={{ color: '#15803D' }}>Verifizierte Bestellung {t.orderInfo.name ?? ''}</span>
-                {t.orderInfo.financialStatus && <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--bg-secondary)] text-[var(--text-secondary)]">Zahlung: {t.orderInfo.financialStatus}</span>}
-                <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--bg-secondary)] text-[var(--text-secondary)]">Versand: {t.orderInfo.fulfillmentStatus ?? 'unversendet'}</span>
-                {t.orderInfo.cancelledAt && <span className="text-[11px] px-1.5 py-0.5 rounded" style={{ background: '#FEF2F2', color: '#DC2626' }}>storniert</span>}
-                {t.orderInfo.totalPrice && <span className="text-[11px] text-[var(--text-tertiary)]">{t.orderInfo.totalPrice} {t.orderInfo.currency}</span>}
-              </div>
-              {Array.isArray(t.orderInfo.lineItems) && t.orderInfo.lineItems.length > 0 && (
-                <ul className="list-disc pl-5 text-[var(--text-primary)] flex flex-col gap-0.5">
-                  {t.orderInfo.lineItems.map((li, i) => <li key={i}>{li.quantity ?? 1}× {li.title}{li.variant ? ` (${li.variant})` : ''}{li.sku ? ` · SKU ${li.sku}` : ''}{li.fulfillmentStatus ? ` — ${li.fulfillmentStatus}` : ''}</li>)}
-                </ul>
-              )}
-              {Array.isArray(t.orderInfo.fulfillments) && t.orderInfo.fulfillments.some((f) => f.trackingNumber) && (
-                <div className="mt-1 text-[12px] text-[var(--text-secondary)]">Sendung: {t.orderInfo.fulfillments.filter((f) => f.trackingNumber).map((f) => `${f.trackingCompany ?? ''} ${f.trackingNumber}`.trim()).join(', ')}</div>
-              )}
-            </div>
-          )}
-        </CardBody>
-      </Card>
 
       {/* Kommunikationsverlauf */}
       <Card>
@@ -291,107 +299,6 @@ export default function CsTicketDetailPage() {
           </CardBody>
         </Card>
       )}
-
-      {/* Technische Details & Prüfprotokolle — standardmäßig eingeklappt (Punkt 4). Alle Informationen
-          bleiben vollständig erhalten und bei Bedarf aufklappbar. Aktuell relevante Blockierungsgründe und
-          offene Aufgaben stehen oben in der Zusammenfassung bzw. im Kommunikationsverlauf. */}
-      <details className="rounded-xl border border-[var(--border-color)] bg-[var(--card-bg)] group">
-        <summary className="cursor-pointer select-none px-4 py-3 text-[14px] font-medium text-[var(--text-secondary)] flex items-center gap-2">
-          <span className="text-[var(--text-tertiary)] group-open:rotate-90 transition-transform">▸</span>
-          Technische Details &amp; Prüfprotokolle
-          <span className="text-[12px] text-[var(--text-tertiary)] font-normal">({t.drafts.length} Entwürfe · {t.approvals.length} Prüfungen · {t.executions.length} Aktionen)</span>
-        </summary>
-        <div className="flex flex-col gap-5 px-1 pb-1 pt-1">
-
-      {/* Entwürfe + Versionen */}
-      <Card>
-        <CardHeader title="Antwortentwürfe & Versionen" meta={`${t.drafts.length} Versionen`} />
-        <CardBody>
-          {t.drafts.length === 0 ? <p className="text-[13px] text-[var(--text-tertiary)]">Noch keine Entwürfe.</p> : (
-            <div className="flex flex-col gap-2">
-              {t.drafts.map((d) => (
-                <div key={d.id} className="rounded-lg border border-[var(--border-color)] p-3">
-                  <div className="flex items-center gap-2 flex-wrap text-[12px] text-[var(--text-secondary)]">
-                    <span className="font-mono">v{d.versionNum}</span>
-                    <StatusPill tone={d.status === 'approved' ? 'ok' : d.status === 'sent' ? 'ok' : d.status === 'rejected' ? 'crit' : d.status === 'superseded' ? 'neutral' : 'warn'}>{d.status}</StatusPill>
-                    <span>· {dt(d.createdAt)}</span>
-                    <span className="font-mono text-[11px] text-[var(--text-tertiary)]">SHA256 {d.checksum.slice(0, 12)}…</span>
-                  </div>
-                  {d.subject && <div className="text-[13px] font-medium text-[var(--text-primary)] mt-1">{d.subject}</div>}
-                  {d.body
-                    ? <div className="rounded-lg border border-[var(--border-color)] bg-[var(--card-bg)] text-[var(--text-primary)] p-3 mt-1" dangerouslySetInnerHTML={{ __html: renderCustomerEmailHtml(d.body) }} />
-                    : null}
-                  {Array.isArray(d.plannedActions) && d.plannedActions.length > 0 && (
-                    <div className="text-[12px] text-[var(--text-secondary)] mt-2">Geplante Aktionen: {d.plannedActions.map((a: any) => a.type).join(', ')}</div>
-                  )}
-                  {Array.isArray(d.knowledgeRefs) && d.knowledgeRefs.length > 0 && (
-                    <div className="text-[12px] text-[var(--text-secondary)] mt-1 inline-flex items-center gap-1"><FileText size={12} />Wissen: {d.knowledgeRefs.map((k: any) => `${k.knowledgeId} v${k.versionNum}`).join(', ')}</div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </CardBody>
-      </Card>
-
-      {/* Grokbot-Prüfentscheidungen */}
-      <Card>
-        <CardHeader title="Grokbot-Prüfentscheidungen" meta={`${t.approvals.length}`} />
-        <CardBody>
-          {t.approvals.length === 0 ? <p className="text-[13px] text-[var(--text-tertiary)]">Noch keine Prüfungen.</p> : (
-            <div className="flex flex-col divide-y divide-[var(--border-color)]">
-              {t.approvals.map((a) => (
-                <div key={a.id} className="py-2 flex flex-col gap-1">
-                  <div className="flex items-center gap-2 flex-wrap text-[12px]">
-                    <StatusPill tone={DEC_TONE[a.decision] ?? 'neutral'}>{a.decision}</StatusPill>
-                    <span className="text-[var(--text-secondary)]">Entwurf v{a.draftVersionNum} · {dt(a.createdAt)}</span>
-                    {a.valid ? <StatusPill tone="ok">gültig</StatusPill> : <StatusPill tone="neutral">ungültig{a.invalidatedReason ? ` (${a.invalidatedReason})` : ''}</StatusPill>}
-                    {a.usedAt && <span className="text-[var(--text-tertiary)]">verwendet {dt(a.usedAt)}</span>}
-                  </div>
-                  {/* Vollständige Prüfbegründung von Grokbot (AB14 #6): tatsächlich gespeicherter Text; wenn
-                      keiner vorliegt, eindeutig als solcher kennzeichnen (keine erfundene Begründung). */}
-                  <div className="text-[13px] text-[var(--text-secondary)]"><span className="text-[var(--text-tertiary)]">Begründung: </span>{a.correctionNotes ? a.correctionNotes : <span className="italic text-[var(--text-tertiary)]">keine Begründung hinterlegt</span>}</div>
-                  {a.reviewedKnowledge && (Array.isArray(a.reviewedKnowledge) ? a.reviewedKnowledge.length > 0 : Object.keys(a.reviewedKnowledge).length > 0) && (
-                    <div className="text-[12px] text-[var(--text-tertiary)]">Geprüftes Wissen: {Array.isArray(a.reviewedKnowledge) ? a.reviewedKnowledge.map((k: any) => k.knowledgeId ?? k.id ?? JSON.stringify(k)).join(', ') : JSON.stringify(a.reviewedKnowledge).slice(0, 200)}</div>
-                  )}
-                  {Array.isArray(a.approvedActions) && a.approvedActions.length > 0 && <div className="text-[12px] text-[var(--text-tertiary)]">Freigegebene Aktionen: {a.approvedActions.map((x: any) => x.type + (x.params?.to ? ` → ${x.params.to}` : '')).join(', ')}</div>}
-                  {Array.isArray(a.requiredConditions) && a.requiredConditions.length > 0 && <div className="text-[12px] text-[var(--text-tertiary)]">Vorbedingungen: {a.requiredConditions.map((c: any) => c.type).join(', ')}</div>}
-                  {a.waitExemption && <div className="text-[12px] text-[rgb(var(--color-warning))]">⏱ Wartezeit-Ausnahme: {a.waitExemptionReason ?? 'falsche Lieferadresse'} (60-Min-Sperre entfällt)</div>}
-                </div>
-              ))}
-            </div>
-          )}
-        </CardBody>
-      </Card>
-
-      {/* Aktionen (geplant/ausgeführt/blockiert) */}
-      <Card>
-        <CardHeader title="Aktionen" meta={`${t.executions.length}`} />
-        <CardBody>
-          {t.executions.length === 0 ? <p className="text-[13px] text-[var(--text-tertiary)]">Noch keine Aktionsanforderungen.</p> : (
-            <div className="flex flex-col divide-y divide-[var(--border-color)]">
-              {t.executions.map((x) => (
-                <div key={x.id} className="py-2 flex items-start gap-2 text-[13px]">
-                  <Zap size={14} className="mt-0.5 text-[var(--text-tertiary)]" />
-                  <div className="flex flex-col">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-medium text-[var(--text-primary)]">{x.actionType}</span>
-                      <StatusPill tone={x.status === 'succeeded' ? 'ok' : x.status === 'blocked' ? 'crit' : x.status === 'failed' ? 'crit' : 'warn'}>{EXEC_STATUS_LABEL[x.status] ?? x.status}</StatusPill>
-                      {/* „simuliert" NUR bei tatsächlich simuliertem Erfolg — blockierte Produktivaktionen sind NICHT simuliert. */}
-                      {x.simulated && x.status === 'succeeded' && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-secondary)] text-[var(--text-tertiary)]">simuliert</span>}
-                      <span className="text-[12px] text-[var(--text-tertiary)]">{dt(x.createdAt)}</span>
-                    </div>
-                    {x.status === 'blocked' && x.detail?.reason && <div className="text-[12px] text-[rgb(var(--color-error))]">Grund: {x.detail.reason}</div>}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </CardBody>
-      </Card>
-
-        </div>
-      </details>
 
       {/* Zusammenfassung des Tickets — bevorzugt die inhaltliche KI-Zusammenfassung (AB14); ersatzweise die
           aus dem Verlauf abgeleitete. Neutraler Hintergrund (grau). Oberhalb der Mitarbeiteranfragen. */}
@@ -494,11 +401,24 @@ export default function CsTicketDetailPage() {
                 <span className="text-[var(--text-tertiary)]">{d.status === 'approved' ? 'freigegeben' : d.status === 'submitted' ? 'in Prüfung' : d.status}</span>
               </div>
               {d.subject && <div className="text-[13px] font-medium text-[var(--text-primary)]">{d.subject}</div>}
-              {d.body && <div className="rounded-lg border border-[var(--border-color)] bg-[var(--card-bg)] text-[var(--text-primary)] p-3" dangerouslySetInnerHTML={{ __html: renderCustomerEmailHtml(d.body) }} />}
+              {tplEdit[d.id] === undefined
+                ? (d.body && <div className="rounded-lg border border-[var(--border-color)] bg-[var(--card-bg)] text-[var(--text-primary)] p-3" dangerouslySetInnerHTML={{ __html: renderCustomerEmailHtml(d.body) }} />)
+                : <Textarea rows={8} value={tplEdit[d.id]} onChange={(e) => setTplEdit((s) => ({ ...s, [d.id]: e.target.value }))} placeholder="Vorlagentext bearbeiten …" />}
               {isAdmin && (
                 <div className="flex items-center gap-2 flex-wrap">
-                  <Button variant="primary" size="sm" loading={busy === `send-${d.id}`} onClick={() => doSendTemplate(d.id)}>Versenden (Versandauftrag an Lea)</Button>
-                  <span className="text-[11px] text-[var(--text-tertiary)]">Durchläuft Prüfung/Freigabe und serverseitigen Versand — keine Umgehung der Sicherheitsprüfungen.</span>
+                  {tplEdit[d.id] === undefined ? (
+                    <>
+                      <button className={buttonClass('ghost', 'sm')} onClick={() => setTplEdit((s) => ({ ...s, [d.id]: d.body ?? '' }))}>Bearbeiten</button>
+                      <Button variant="primary" size="sm" loading={busy === `send-${d.id}`} onClick={() => doSendTemplate(d.id)}>Versenden (Versandauftrag an Lea)</Button>
+                      <span className="text-[11px] text-[var(--text-tertiary)]">Durchläuft Prüfung/Freigabe und serverseitigen Versand — keine Umgehung der Sicherheitsprüfungen.</span>
+                    </>
+                  ) : (
+                    <>
+                      <Button variant="primary" size="sm" loading={busy === `edit-${d.id}`} onClick={() => doSaveTemplate(d.id)}>Speichern & erneut durch Grokbot prüfen</Button>
+                      <button className={buttonClass('ghost', 'sm')} onClick={() => setTplEdit((s) => { const n = { ...s }; delete n[d.id]; return n; })}>Abbrechen</button>
+                      <span className="text-[11px] text-[var(--text-tertiary)]">Die bearbeitete Vorlage wird erneut regulär durch Grokbot geprüft; Versand erst nach ausdrücklichem Versandauftrag.</span>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -576,6 +496,102 @@ export default function CsTicketDetailPage() {
           </CardBody>
         </Card>
       )}
+
+      {/* Abschnitt 9: Technische Details & Prüfprotokolle — ganz unten, standardmäßig eingeklappt. */}
+      <details className="rounded-xl border border-[var(--border-color)] bg-[var(--card-bg)] group">
+        <summary className="cursor-pointer select-none px-4 py-3 text-[14px] font-medium text-[var(--text-secondary)] flex items-center gap-2">
+          <span className="text-[var(--text-tertiary)] group-open:rotate-90 transition-transform">▸</span>
+          Technische Details &amp; Prüfprotokolle
+          <span className="text-[12px] text-[var(--text-tertiary)] font-normal">({t.drafts.length} Entwürfe · {t.approvals.length} Prüfungen · {t.executions.length} Aktionen)</span>
+        </summary>
+        <div className="flex flex-col gap-5 px-1 pb-1 pt-1">
+
+      {/* Entwürfe + Versionen (nur Metadaten/Versionen — Text steht oben, keine Dopplung) */}
+      <Card>
+        <CardHeader title="Antwortentwürfe & Versionen" meta={`${t.drafts.length} Versionen`} />
+        <CardBody>
+          {t.drafts.length === 0 ? <p className="text-[13px] text-[var(--text-tertiary)]">Noch keine Entwürfe.</p> : (
+            <div className="flex flex-col gap-2">
+              {t.drafts.map((d) => (
+                <div key={d.id} className="rounded-lg border border-[var(--border-color)] p-3">
+                  <div className="flex items-center gap-2 flex-wrap text-[12px] text-[var(--text-secondary)]">
+                    <span className="font-mono">v{d.versionNum}</span>
+                    <StatusPill tone={d.status === 'approved' ? 'ok' : d.status === 'sent' ? 'ok' : d.status === 'rejected' ? 'crit' : d.status === 'superseded' ? 'neutral' : 'warn'}>{d.status}</StatusPill>
+                    <span>· {dt(d.createdAt)}</span>
+                    <span className="font-mono text-[11px] text-[var(--text-tertiary)]">SHA256 {d.checksum.slice(0, 12)}…</span>
+                  </div>
+                  {d.subject && <div className="text-[13px] font-medium text-[var(--text-primary)] mt-1">{d.subject}</div>}
+                  {/* Kein erneutes Ausrendern des Entwurfstexts — der lesbare Text steht in „Aktuelle Kundenantwort"/„Vorlage" (keine Dopplung). */}
+                  {Array.isArray(d.plannedActions) && d.plannedActions.length > 0 && (
+                    <div className="text-[12px] text-[var(--text-secondary)] mt-2">Geplante Aktionen: {d.plannedActions.map((a: any) => a.type).join(', ')}</div>
+                  )}
+                  {Array.isArray(d.knowledgeRefs) && d.knowledgeRefs.length > 0 && (
+                    <div className="text-[12px] text-[var(--text-secondary)] mt-1 inline-flex items-center gap-1"><FileText size={12} />Wissen: {d.knowledgeRefs.map((k: any) => `${k.knowledgeId} v${k.versionNum}`).join(', ')}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </CardBody>
+      </Card>
+
+      {/* Grokbot-Prüfentscheidungen */}
+      <Card>
+        <CardHeader title="Grokbot-Prüfentscheidungen" meta={`${t.approvals.length}`} />
+        <CardBody>
+          {t.approvals.length === 0 ? <p className="text-[13px] text-[var(--text-tertiary)]">Noch keine Prüfungen.</p> : (
+            <div className="flex flex-col divide-y divide-[var(--border-color)]">
+              {t.approvals.map((a) => (
+                <div key={a.id} className="py-2 flex flex-col gap-1">
+                  <div className="flex items-center gap-2 flex-wrap text-[12px]">
+                    <StatusPill tone={DEC_TONE[a.decision] ?? 'neutral'}>{a.decision}</StatusPill>
+                    <span className="text-[var(--text-secondary)]">Entwurf v{a.draftVersionNum} · {dt(a.createdAt)}</span>
+                    {a.valid ? <StatusPill tone="ok">gültig</StatusPill> : <StatusPill tone="neutral">ungültig{a.invalidatedReason ? ` (${a.invalidatedReason})` : ''}</StatusPill>}
+                    {a.usedAt && <span className="text-[var(--text-tertiary)]">verwendet {dt(a.usedAt)}</span>}
+                  </div>
+                  {/* Vollständige Prüfbegründung von Grokbot: tatsächlich gespeicherter Text; sonst eindeutig kennzeichnen. */}
+                  <div className="text-[13px] text-[var(--text-secondary)]"><span className="text-[var(--text-tertiary)]">Begründung: </span>{a.correctionNotes ? a.correctionNotes : <span className="italic text-[var(--text-tertiary)]">keine Begründung hinterlegt</span>}</div>
+                  {a.reviewedKnowledge && (Array.isArray(a.reviewedKnowledge) ? a.reviewedKnowledge.length > 0 : Object.keys(a.reviewedKnowledge).length > 0) && (
+                    <div className="text-[12px] text-[var(--text-tertiary)]">Geprüftes Wissen: {Array.isArray(a.reviewedKnowledge) ? a.reviewedKnowledge.map((k: any) => k.knowledgeId ?? k.id ?? JSON.stringify(k)).join(', ') : JSON.stringify(a.reviewedKnowledge).slice(0, 200)}</div>
+                  )}
+                  {Array.isArray(a.approvedActions) && a.approvedActions.length > 0 && <div className="text-[12px] text-[var(--text-tertiary)]">Freigegebene Aktionen: {a.approvedActions.map((x: any) => x.type + (x.params?.to ? ` → ${x.params.to}` : '')).join(', ')}</div>}
+                  {Array.isArray(a.requiredConditions) && a.requiredConditions.length > 0 && <div className="text-[12px] text-[var(--text-tertiary)]">Vorbedingungen: {a.requiredConditions.map((c: any) => c.type).join(', ')}</div>}
+                  {a.waitExemption && <div className="text-[12px] text-[rgb(var(--color-warning))]">⏱ Wartezeit-Ausnahme: {a.waitExemptionReason ?? 'falsche Lieferadresse'} (60-Min-Sperre entfällt)</div>}
+                </div>
+              ))}
+            </div>
+          )}
+        </CardBody>
+      </Card>
+
+      {/* Aktionen (geplant/ausgeführt/blockiert) */}
+      <Card>
+        <CardHeader title="Aktionen" meta={`${t.executions.length}`} />
+        <CardBody>
+          {t.executions.length === 0 ? <p className="text-[13px] text-[var(--text-tertiary)]">Noch keine Aktionsanforderungen.</p> : (
+            <div className="flex flex-col divide-y divide-[var(--border-color)]">
+              {t.executions.map((x) => (
+                <div key={x.id} className="py-2 flex items-start gap-2 text-[13px]">
+                  <Zap size={14} className="mt-0.5 text-[var(--text-tertiary)]" />
+                  <div className="flex flex-col">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-medium text-[var(--text-primary)]">{x.actionType}</span>
+                      <StatusPill tone={x.status === 'succeeded' ? 'ok' : x.status === 'blocked' ? 'crit' : x.status === 'failed' ? 'crit' : 'warn'}>{EXEC_STATUS_LABEL[x.status] ?? x.status}</StatusPill>
+                      {x.simulated && x.status === 'succeeded' && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-secondary)] text-[var(--text-tertiary)]">simuliert</span>}
+                      <span className="text-[12px] text-[var(--text-tertiary)]">{dt(x.createdAt)}</span>
+                      {x.detail?.delivered === false && <span className="text-[10px] px-1.5 py-0.5 rounded" style={{ background: '#FEF2F2', color: '#DC2626' }}>nicht zugestellt</span>}
+                    </div>
+                    {x.status === 'blocked' && x.detail?.reason && <div className="text-[12px] text-[rgb(var(--color-error))]">Grund: {x.detail.reason}</div>}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardBody>
+      </Card>
+
+        </div>
+      </details>
     </div>
   );
 }

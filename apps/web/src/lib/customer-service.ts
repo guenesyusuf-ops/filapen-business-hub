@@ -155,6 +155,7 @@ export const csApi = {
   assignTicket: (id: string, assignee: string) => call(`/tickets/${id}/assign`, { method: 'POST', body: JSON.stringify({ assignee }) }),
   instructTicket: (id: string, text: string, mode: 'auto' | 'template' = 'auto') => call(`/tickets/${id}/instruct`, { method: 'POST', body: JSON.stringify({ text, mode }) }),
   sendTemplateOrder: (id: string, draftId: string) => call(`/tickets/${id}/drafts/${draftId}/send-order`, { method: 'POST' }),
+  editTemplate: (id: string, draftId: string, body: string, subject?: string) => call(`/tickets/${id}/drafts/${draftId}/edit-template`, { method: 'POST', body: JSON.stringify({ body, subject }) }),
   listTicketAttachments: (ticketId: string) => call<CsAttachment[]>(`/tickets/${ticketId}/attachments`),
   attachmentContentUrl: (attId: string, download = false) => `${API_URL}/api/customer-service/attachments/${attId}/content${download ? '?download=1' : ''}`,
   listFollowups: (status?: string) => call<CsFollowup[]>(`/followups${qs({ status })}`),

@@ -70,6 +70,12 @@ describe('AB6/#5 — NDR-/Bounce-Erkennung (isNdrMail)', () => {
   it('normale Kundenmail ist kein NDR', () => {
     expect(isNdrMail('kunde@gmail.com', 'Frage zur Lieferung')).toBe(false);
   });
+  it('erkennt den deutschen Exchange-Betreff "Unzustellbar:" als NDR (FT-1290)', () => {
+    expect(isNdrMail('kunde@hmx.net', 'Unzustellbar: RE: Neue Kundennachricht vom 4. Dezember 2026')).toBe(true);
+  });
+  it('„unzustellbar" MITTEN im Kundensatz ist KEIN NDR (kein Präfix)', () => {
+    expect(isNdrMail('kunde@web.de', 'Warum ist meine Bestellung unzustellbar?')).toBe(false);
+  });
 });
 
 describe('Kundenadressermittlung (extractCustomerEmailFromText)', () => {

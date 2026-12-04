@@ -115,6 +115,19 @@ export class CsOrchestratorService {
    * (Grokbot-Prüfung bzw. serverseitige Ausführung bei vorhandener Freigabe). UMGEHT KEINE
    * Sicherheitsprüfungen. Bereits versendete/ersetzte Vorlagen werden nicht erneut versendet.
    */
+  /**
+   * §2: Nach dem Bearbeiten einer Vorlage (neue, eingereichte Version) die ERNEUTE Grokbot-Prüfung
+   * anstoßen. Die Vorlage bleibt templateOnly (kein Auto-Versand); erst ein ausdrücklicher Versandauftrag
+   * (requestTemplateSend) überführt die geprüfte Fassung in den Versand.
+   */
+  async requestTemplateReview(orgId: string, ticketId: string, draftId: string, actor: { userId?: string; name?: string | null }) {
+    await this.enqueue(orgId, { type: 'review_request', targetRole: 'grokbot', ticketId, draftId, dedupKey: `review:${draftId}:tpledit`, payload: { trigger: 'template_edited' } });
+    await this.prisma.csTicket.update({ where: { id: ticketId }, data: { status: 'waiting_for_review', assignee: 'grokbot' } }).catch(() => undefined);
+    await this.wakeRole(orgId, 'grokbot').catch(() => undefined);
+    await this.audit.log(orgId, { actorType: 'user', actorId: actor.userId, actorName: actor.name ?? undefined, action: 'ticket.template_review_requested', entityType: 'draft', entityId: draftId, ticketId, summary: 'Bearbeitete Vorlage zur erneuten Grokbot-Prüfung eingereicht (bleibt Vorlage bis ausdrücklicher Versandauftrag)' });
+    return { ok: true, draftId };
+  }
+
   async requestTemplateSend(orgId: string, ticketId: string, draftId: string, actor: { userId?: string; name?: string | null }) {
     const draft = await this.prisma.csDraft.findFirst({ where: { id: draftId, orgId, ticketId }, select: { id: true, status: true } });
     if (!draft) throw new NotFoundException('Entwurf nicht gefunden');

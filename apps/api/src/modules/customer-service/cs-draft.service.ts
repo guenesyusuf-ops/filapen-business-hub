@@ -132,6 +132,44 @@ export class CsDraftService {
     return { id: draft.id, draftGroupId: groupId, versionNum, checksum, status: draft.status, coveredTicketIds };
   }
 
+  /**
+   * §2: Owner/Admin bearbeitet eine ausdrücklich angeforderte VORLAGE direkt im Hub. Erzeugt eine NEUE
+   * Version im selben Entwurfs-Group (Betreff/Text übersteuert, übrige Felder geerbt), setzt sie auf
+   * 'submitted' und bleibt templateOnly — damit die bearbeitete Vorlage ERNEUT regulär durch Grokbot
+   * geprüft wird, bevor ein Versand möglich ist. Frühere Freigaben werden ungültig (draft_changed).
+   * KEINE zusätzliche menschliche Pflichtfreigabe für reguläre Antworten — nur Bearbeiten + spätere
+   * ausdrückliche Versandbeauftragung.
+   */
+  async adminEditTemplate(orgId: string, ticketId: string, draftId: string, edit: { subject?: string | null; body: string }, actor: { userId?: string; name?: string | null }) {
+    const prev = await this.prisma.csDraft.findFirst({ where: { id: draftId, orgId, ticketId } });
+    if (!prev) throw new NotFoundException('Vorlage nicht gefunden');
+    if (prev.status === 'sent') throw new BadRequestException('Diese Vorlage wurde bereits versendet.');
+    if (!edit.body || !edit.body.trim()) throw new BadRequestException('Der Vorlagentext darf nicht leer sein.');
+    const groupId = prev.draftGroupId;
+    const max = await this.prisma.csDraft.aggregate({ where: { draftGroupId: groupId }, _max: { versionNum: true } });
+    const versionNum = (max._max.versionNum ?? 0) + 1;
+    const subject = edit.subject !== undefined ? edit.subject : prev.subject;
+    const checksum = this.computeChecksum({ subject, body: edit.body, recipients: prev.recipients, attachments: prev.attachments, plannedActions: prev.plannedActions, customerMessageId: prev.customerMessageId });
+    const draft = await this.prisma.$transaction(async (tx) => {
+      await tx.csDraft.updateMany({ where: { orgId, draftGroupId: groupId, status: 'submitted' }, data: { status: 'superseded' } });
+      await tx.csDraft.updateMany({ where: { orgId, ticketId, status: 'submitted', draftGroupId: { not: groupId } }, data: { status: 'superseded' } });
+      const created = await tx.csDraft.create({
+        data: {
+          orgId, ticketId, draftGroupId: groupId, versionNum,
+          customerMessageId: prev.customerMessageId ?? null,
+          subject: subject ?? null, body: edit.body,
+          recipients: (prev.recipients ?? undefined) as any, attachments: (prev.attachments ?? undefined) as any,
+          plannedActions: (prev.plannedActions ?? undefined) as any, knowledgeRefs: (prev.knowledgeRefs ?? undefined) as any,
+          checksum, status: 'submitted', templateOnly: true, createdByBotId: null,
+        },
+      });
+      await tx.csApproval.updateMany({ where: { orgId, draftGroupId: groupId, valid: true, usedAt: null }, data: { valid: false, invalidatedReason: 'template_edited_by_admin' } });
+      return created;
+    });
+    await this.audit.log(orgId, { actorType: 'user', actorId: actor.userId, actorName: actor.name ?? undefined, action: 'draft.template_edited', entityType: 'draft', entityId: draft.id, ticketId, summary: `Vorlage im Hub bearbeitet → neue Version v${versionNum}, erneute Grokbot-Prüfung erforderlich`, metadata: { draftGroupId: groupId, versionNum, checksum } });
+    return { id: draft.id, draftGroupId: groupId, versionNum, checksum, status: draft.status };
+  }
+
   /** Aktuell einreichbarer (eingereichter) Entwurf eines Tickets — oder null. */
   async currentSubmitted(orgId: string, ticketId: string) {
     return this.prisma.csDraft.findFirst({ where: { orgId, ticketId, status: 'submitted' }, orderBy: { createdAt: 'desc' } });

@@ -105,7 +105,9 @@ export function isNdrMail(fromAddress?: string | null, subject?: string | null):
   const sender = (fromAddress ?? '').toLowerCase();
   if (sender.startsWith('postmaster@') || sender.startsWith('mailer-daemon@') || sender.includes('microsoftexchange')) return true;
   const s = (subject ?? '').toLowerCase().trim();
-  if (/^(undeliverable:|delivery status notification|mail delivery (failed|subsystem)|returned mail|mail delivery failed|delivery has failed)/.test(s)) return true;
+  // Maschinelle NDR-Betreff-PRÄFIXE (Exchange DE/EN, Postfix, DSN). „unzustellbar:" NUR als Präfix mit
+  // Doppelpunkt — NICHT das Wort „unzustellbar" mitten im Kundensatz (z. B. FT-1211 „Nicht zugestellte Bestellung").
+  if (/^(undeliverable:|unzustellbar:|delivery status notification|mail delivery (failed|subsystem)|returned mail|mail delivery failed|delivery has failed)/.test(s)) return true;
   if (/delivery has failed to these recipients|die nachricht konnte nicht an .* zugestellt werden/.test(s)) return true;
   return false;
 }

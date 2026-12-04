@@ -14,6 +14,7 @@ import { CsOrchestratorService } from './cs-orchestrator.service';
 import { CsSchedulerService } from './cs-scheduler.service';
 import { CsOutlookService } from './cs-outlook.service';
 import { CsShopifyService } from './cs-shopify.service';
+import { CsDraftService } from './cs-draft.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { buildCsOpenApi } from './cs-openapi';
 
@@ -37,6 +38,7 @@ export class CustomerServiceController {
     private readonly outlook: CsOutlookService,
     private readonly shopify: CsShopifyService,
     private readonly attachments: CsAttachmentService,
+    private readonly drafts: CsDraftService,
     private readonly prisma: PrismaService,
   ) {}
 
@@ -186,6 +188,17 @@ export class CustomerServiceController {
     const ctx = extractAuthContext(a, this.auth);
     assertOwnerOrAdmin(ctx.role);
     return this.orchestrator.requestTemplateSend(ctx.orgId, id, draftId, { userId: ctx.userId, name: ctx.name });
+  }
+
+  /** §2: Vorlage direkt bearbeiten (Owner/Admin). Neue Version → ERNEUTE Grokbot-Prüfung; bleibt Vorlage
+   *  bis zum ausdrücklichen Versandauftrag. Keine Umgehung der Sicherheitsprüfungen. */
+  @Post('tickets/:id/drafts/:draftId/edit-template')
+  async editTemplate(@Headers('authorization') a: string, @Param('id') id: string, @Param('draftId') draftId: string, @Body() body: { subject?: string; body: string }) {
+    const ctx = extractAuthContext(a, this.auth);
+    assertOwnerOrAdmin(ctx.role);
+    const res = await this.drafts.adminEditTemplate(ctx.orgId, id, draftId, { subject: body?.subject, body: body?.body }, { userId: ctx.userId, name: ctx.name });
+    await this.orchestrator.requestTemplateReview(ctx.orgId, id, res.id, { userId: ctx.userId, name: ctx.name });
+    return res;
   }
 
   @Post('staff-requests/:id/answer')
