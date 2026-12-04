@@ -17,6 +17,7 @@ const PSEUDO_LABELS: Record<string, string> = { sent: 'Versendet', tech_error: '
 export default function CsTicketsPage() {
   const router = useRouter();
   const [rows, setRows] = useState<CsTicket[]>([]);
+  const [total, setTotal] = useState(0);
   const [status, setStatus] = useState('');
   const [q, setQ] = useState('');
   const [query, setQuery] = useState('');
@@ -29,12 +30,13 @@ export default function CsTicketsPage() {
     try {
       setError(null);
       const r = await csApi.listTickets({ status: status || undefined, q: query || undefined });
-      const sorted = [...r].sort((a, b) =>
+      const sorted = [...r.items].sort((a, b) =>
         sort === 'created' ? +new Date(b.createdAt) - +new Date(a.createdAt)
         : sort === 'ticket' ? a.ticketNo.localeCompare(b.ticketNo)
         : +new Date(b.updatedAt) - +new Date(a.updatedAt),
       );
       setRows(sorted);
+      setTotal(r.total);
     } catch (e: any) {
       setError(e.message ?? 'Fehler beim Laden');
     } finally {
@@ -92,7 +94,7 @@ export default function CsTicketsPage() {
         <form onSubmit={(e) => { e.preventDefault(); setQuery(q.trim()); }} className="flex items-center gap-2 flex-1 min-w-[220px]">
           <div className="relative flex-1">
             <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)] pointer-events-none" />
-            <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Ticket-Nr., Betreff, Kunde, Bestellnummer …" className="pl-9" />
+            <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="E-Mail, Name, Ticket-Nr., Betreff, Bestellnummer …" className="pl-9" />
           </div>
         </form>
         <Select value={status} onChange={(e) => setStatus(e.target.value)} className="w-52">
@@ -104,6 +106,15 @@ export default function CsTicketsPage() {
           <option value="ticket">Ticket-Nr.</option>
         </Select>
       </div>
+
+      {!loading && (
+        <div className="text-[13px] text-[var(--text-secondary)] -mt-1">
+          {query
+            ? <>{total} {total === 1 ? 'Treffer' : 'Treffer'} für „{query}"{status ? ' (gefiltert)' : ''}</>
+            : <>{total} {total === 1 ? 'Ticket' : 'Tickets'}{status ? ' (gefiltert)' : ''}</>}
+          {total > rows.length ? ` · ${rows.length} angezeigt` : ''}
+        </div>
+      )}
 
       <DataTable
         columns={columns}

@@ -139,7 +139,7 @@ export const csApi = {
   emailIngestBacklog: (body: { maxPerMailbox?: number; sinceDays?: number } = {}) => call<{ processed: number; reason?: string; perMailbox?: any }>('/email-account/ingest-backlog', { method: 'POST', body: JSON.stringify(body) }),
   listIntegrations: () => call<CsIntegration[]>('/integrations'),
   integrationTest: (key: string, mailbox?: string) => call<CsIntegrationTestResult>(`/integrations/${key}/test`, { method: 'POST', body: JSON.stringify(mailbox ? { mailbox } : {}) }),
-  listTickets: (filter: { status?: string; assignee?: string; q?: string } = {}) => call<CsTicket[]>(`/tickets${qs(filter)}`),
+  listTickets: (filter: { status?: string; assignee?: string; q?: string } = {}) => call<{ items: CsTicket[]; total: number; limit: number; offset: number; nextOffset: number | null }>(`/tickets${qs(filter)}`),
   getTicket: (id: string) => call<CsTicketDetail>(`/tickets/${id}`),
   listStaffRequests: (filter: { assignee?: string; status?: string } = {}) => call<CsStaffRequest[]>(`/staff-requests${qs(filter)}`),
   answerStaffRequest: (id: string, answer: string) => call(`/staff-requests/${id}/answer`, { method: 'POST', body: JSON.stringify({ answer }) }),

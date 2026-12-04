@@ -21,7 +21,7 @@ export default function CsApprovalsPage() {
     (async () => {
       try {
         const all = await Promise.all(QUEUE.map((s) => csApi.listTickets({ status: s })));
-        const merged = ([] as CsTicket[]).concat(...all).sort((a, b) => +new Date(b.updatedAt) - +new Date(a.updatedAt));
+        const merged = ([] as CsTicket[]).concat(...all.map((r) => r.items)).sort((a, b) => +new Date(b.updatedAt) - +new Date(a.updatedAt));
         setTickets(merged);
         if (merged[0]) setSel(merged[0].id);
       } catch (e: any) { setError(e.message ?? 'Fehler'); } finally { setLoading(false); }

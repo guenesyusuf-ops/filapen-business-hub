@@ -339,9 +339,12 @@ export class CsTicketService {
       where.id = { in: srRows.map((r) => r.ticket_id) };
     } else if (filter.status) {
       where.status = filter.status;
-    } else {
+    } else if (!filter.q?.trim()) {
       where.status = { not: 'age_excluded' };
     }
+    // Sonderfall: Volltextsuche OHNE expliziten Statusfilter → bewusst KEINE Status-Einschränkung,
+    // damit eine Suche (z. B. nach Kunden-E-Mail) SÄMTLICHE zugehörigen Tickets findet — unabhängig
+    // vom Bearbeitungsstatus und einschließlich altersausgeschlossener (>30 Tage) Vorgänge.
     if (filter.assignee) where.assignee = filter.assignee;
     if (filter.q?.trim()) {
       const q = filter.q.trim();

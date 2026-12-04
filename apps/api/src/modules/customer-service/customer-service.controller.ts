@@ -106,7 +106,9 @@ export class CustomerServiceController {
   @Get('tickets')
   async listTickets(@Headers('authorization') a: string, @Query('status') status?: string, @Query('assignee') assignee?: string, @Query('q') q?: string) {
     const { orgId } = extractAuthContext(a, this.auth);
-    return this.tickets.list(orgId, { status, assignee, q });
+    // Liefert { items, total } — die Übersicht zeigt die Gesamttrefferzahl (nicht nur die geladene Seite).
+    // Suche (q) wirkt serverseitig über den gesamten Ticketbestand; ohne Statusfilter inkl. aller Status.
+    return this.tickets.listPaged(orgId, { status, assignee, q, limit: 500 });
   }
 
   @Get('tickets/:id')
