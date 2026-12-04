@@ -82,6 +82,8 @@ export class CsSchedulerService {
     const recoveredMsgs = await this.outlook.recoverMissingInboundMessages(orgId, { max: 10 }).catch(() => ({ candidates: 0, recovered: 0, stillEmpty: 0 }));
     // Verifizierter Auto-Abschluss (Punkt 4): nur nachweisbar beantwortete / Grokbot-freigegebene No-Reply-Fälle.
     const autoClosed = await this.autoCloseVerified(orgId).catch(() => ({ closedCovered: 0, closedNoReply: 0 }));
+    // Separate Prüfung bereits geschlossener Tickets: mit Nachweis (offene Mitarbeiteranfrage) reaktivieren.
+    const reopened = await this.reactivateWrongfullyClosed(orgId).catch(() => ({ reactivated: 0 }));
     // Neue/offene Tickets an Lea übergeben (draft_request, FIFO, dedupliziert) — nur im Live-Betrieb.
     const activated = await this.orchestrator.activateNewTickets(orgId).catch(() => ({ activated: 0, reason: 'error' }));
     // Fehlende Mitarbeiterbenachrichtigungen nachziehen, dann real zustellen (Produktiv + Not-Aus aus).
@@ -107,7 +109,7 @@ export class CsSchedulerService {
     const pumpLea = await this.orchestrator.pumpRole(orgId, 'lea').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const pumpGrok = await this.orchestrator.pumpRole(orgId, 'grokbot').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, contactFix, recoveredMsgs, autoClosed, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, stateReconciled, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
+    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, contactFix, recoveredMsgs, autoClosed, reopened, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, stateReconciled, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
   }
 
   /**
@@ -271,6 +273,37 @@ export class CsSchedulerService {
   }
 
   /**
+   * FEHLERHAFT ABGESCHLOSSENE TICKETS MIT NACHWEIS korrigieren (separate Prüfung bereits geschlossener
+   * Tickets). Nachweis einer fehlerhaften Schließung: das Ticket ist 'resolved', es existiert aber noch
+   * eine OFFENE operative Mitarbeiteranfrage (notwendige Entscheidung/Aufgabe NICHT umgesetzt) — ein
+   * solches Kundenanliegen ist nicht vollständig erledigt. Nur diese eindeutig belegten Fälle werden
+   * reaktiviert (auf den zuständigen Wartestatus), innerhalb der 30-Tage-Grenze. KEINE pauschale
+   * Reaktivierung, KEIN Löschen, KEINE Kundenantwort.
+   */
+  async reactivateWrongfullyClosed(orgId: string): Promise<{ reactivated: number }> {
+    const cutoff = ticketAgeCutoff();
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; ticket_no: string; assignee: string | null }>>`
+      SELECT t.id, t.ticket_no,
+        (SELECT s.assignee FROM cs_staff_requests s WHERE s.ticket_id = t.id AND s.status = 'open' ORDER BY s.created_at ASC LIMIT 1) AS assignee
+      FROM cs_tickets t
+      WHERE t.org_id = ${orgId}::uuid AND t.status = 'resolved'
+        AND t.last_customer_message_at >= ${cutoff}
+        AND EXISTS (SELECT 1 FROM cs_staff_requests s WHERE s.ticket_id = t.id AND s.status = 'open')
+      LIMIT 200`;
+    let reactivated = 0;
+    for (const r of rows) {
+      const a = (r.assignee ?? '').toLowerCase();
+      const status = a === 'kris' ? 'waiting_for_kris' : a === 'yusuf' || a === 'gf' ? 'waiting_for_yusuf' : a === 'lager' ? 'waiting_for_lager' : 'in_progress';
+      const assignee = a === 'kris' || a === 'yusuf' || a === 'lager' ? a : 'lea';
+      await this.prisma.csTicket.update({ where: { id: r.id }, data: { status, assignee, resolvedAt: null, resolvedReason: null } }).catch(() => undefined);
+      await this.audit.log(orgId, { actorType: 'system', action: 'ticket.reopened_open_staff', entityType: 'ticket', entityId: r.id, ticketId: r.id, summary: `${r.ticket_no}: trotz offener Mitarbeiteranfrage abgeschlossen → reaktiviert als ${status} (Verlauf unverändert, keine Kundenantwort)` }).catch(() => undefined);
+      reactivated++;
+    }
+    if (reactivated) await this.audit.log(orgId, { actorType: 'system', action: 'ticket.reopened_batch', entityType: 'ticket', summary: `${reactivated} fälschlich abgeschlossene(s) Ticket(s) mit offener Mitarbeiteranfrage reaktiviert` });
+    return { reactivated };
+  }
+
+  /**
    * STATUS- & ZUSTÄNDIGKEITSLOGIK (Punkt 10/11/12/13): Status und Zuständigkeit AKTIVER Tickets
    * konsistent daraus ableiten, WER ALS NÄCHSTES handeln muss. Prioritätskette (operative Blocker zuerst):
    *   offene Mitarbeiteranfrage → wartet auf Kris/GF/Lager · eingereichter Entwurf in QC → wartet auf Grokbot ·
@@ -295,6 +328,8 @@ export class CsSchedulerService {
     for (const f of rows) {
       let tgtStatus: string | null = null; let tgtAssignee: string | null | undefined;
       if (f.open_staff) {
+        // Operativer Blocker: eine offene Mitarbeiteranfrage hat Vorrang — unabhängig von einem
+        // bereits versendeten Zwischenbescheid. Wir sind am Zug, nicht der Kunde.
         const a = f.open_staff.toLowerCase();
         if (a === 'kris') { tgtStatus = 'waiting_for_kris'; tgtAssignee = 'kris'; }
         else if (a === 'yusuf' || a === 'gf' || a === 'geschaeftsfuehrung' || a === 'geschäftsführung') { tgtStatus = 'waiting_for_yusuf'; tgtAssignee = 'yusuf'; }
@@ -302,10 +337,19 @@ export class CsSchedulerService {
         // unbekannter Zuständiger → Status nicht erzwingen (keine Änderung in dieser Runde)
       } else if (f.has_submitted) { tgtStatus = 'waiting_for_review'; tgtAssignee = 'grokbot'; }
       else if (f.has_valid_approval) { tgtStatus = 'waiting_for_send'; tgtAssignee = 'lea'; }
-      else if (f.has_send) { tgtStatus = 'waiting_for_customer'; tgtAssignee = null; }
-      else if (f.status !== 'blocked' && f.status !== 'revision_required') { tgtStatus = f.status === 'new' ? 'new' : 'in_progress'; tgtAssignee = 'lea'; }
-      if (!tgtStatus) continue;
-      const statusChanged = tgtStatus !== f.status;
+      else {
+        // KEIN operativer Blocker, keine laufende QC, keine offene Freigabe. Den Status NICHT aus einem
+        // bloßen Versand ableiten (ein Zwischenbescheid bedeutet NICHT „Wartet auf Kunde"). „Wartet auf
+        // Kunde"/„In Bearbeitung" werden beim Versand anhand des tatsächlich nötigen nächsten Schritts
+        // gesetzt (awaitsCustomer/closesTicket) und bleiben hier erhalten. Nur eindeutig VERALTETE
+        // QC-/Freigabe-Status korrigieren und eine veraltete Grokbot-Zuständigkeit bereinigen.
+        if (f.status === 'waiting_for_review' || f.status === 'approved' || f.status === 'waiting_for_send') {
+          tgtStatus = 'in_progress'; tgtAssignee = 'lea';
+        } else if ((f.assignee ?? '') === 'grokbot') {
+          tgtAssignee = f.status === 'waiting_for_customer' ? null : 'lea';
+        }
+      }
+      const statusChanged = tgtStatus !== null && tgtStatus !== f.status;
       const assigneeChanged = tgtAssignee !== undefined && (tgtAssignee ?? null) !== (f.assignee ?? null);
       if (!statusChanged && !assigneeChanged) continue;
       await this.prisma.csTicket.update({ where: { id: f.id }, data: { ...(statusChanged ? { status: tgtStatus } : {}), ...(assigneeChanged ? { assignee: tgtAssignee ?? null } : {}) } }).catch(() => undefined);

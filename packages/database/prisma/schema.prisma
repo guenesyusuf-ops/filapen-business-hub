@@ -6017,6 +6017,10 @@ model CsApproval {
   waitExemption     Boolean   @default(false) @map("wait_exemption")
   waitExemptionReason String? @map("wait_exemption_reason") @db.VarChar(120)
   closesTicket      Boolean?  @map("closes_ticket")
+  // true = die versendete Antwort erfordert ausdrücklich eine Handlung/Information des Kunden
+  // (→ Status „Wartet auf Kunde"). false/null = Zwischenbescheid/kein Kundenhandeln nötig → der nächste
+  // Schritt liegt bei uns (NICHT „Wartet auf Kunde"). Von Grokbot bei der Freigabe gesetzt.
+  awaitsCustomer    Boolean?  @map("awaits_customer")
   valid             Boolean   @default(true)
   invalidatedReason String?   @map("invalidated_reason") @db.VarChar(120)
   usedAt            DateTime? @map("used_at") @db.Timestamptz

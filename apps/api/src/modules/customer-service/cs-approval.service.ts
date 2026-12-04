@@ -203,7 +203,7 @@ export class CsApprovalService {
 
   async submitDecision(
     bot: CsBotContext,
-    input: { draftId: string; decision: string; correctionNotes?: string; approvedActions?: Array<{ type: string; params?: any }>; reviewedKnowledge?: any; requiredConditions?: any[]; waitExemption?: boolean; waitExemptionReason?: string; closesTicket?: boolean },
+    input: { draftId: string; decision: string; correctionNotes?: string; approvedActions?: Array<{ type: string; params?: any }>; reviewedKnowledge?: any; requiredConditions?: any[]; waitExemption?: boolean; waitExemptionReason?: string; closesTicket?: boolean; awaitsCustomer?: boolean },
   ) {
     if (bot.role !== 'grokbot') throw new ForbiddenException('Nur Grokbot darf Entwürfe prüfen/freigeben');
     if (!DECISIONS.includes(input.decision)) throw new BadRequestException('Ungültige Entscheidung');
@@ -297,6 +297,7 @@ export class CsApprovalService {
           // true → Ticket nach Versand automatisch 'resolved' (sofern keine Mitarbeiteranfrage offen);
           // false/null → 'Wartet auf Kunde' (bestehendes Verhalten, Rückmeldung erwartet).
           closesTicket: input.decision === 'approved' ? (input.closesTicket ?? null) : null,
+          awaitsCustomer: input.decision === 'approved' ? (input.awaitsCustomer ?? null) : null,
           reviewerBotId: bot.botId,
           reviewerBotRole: bot.role,
           correctionNotes: input.correctionNotes ?? null,
@@ -883,16 +884,31 @@ export class CsApprovalService {
     // AUTOMATISCHER ABSCHLUSS: Wenn Grokbot die Antwort als vollständig abschließend beurteilt
     // (approval.closesTicket===true) UND keine Mitarbeiteranfrage mehr offen ist → Ticket direkt
     // 'resolved'. Sonst 'Wartet auf Kunde' (Rückmeldung erwartet). Nur bei send_email.
-    let finalStatus = 'waiting_for_customer';
+    // NÄCHSTER ERFORDERLICHER SCHRITT bestimmt Status/Zuständigkeit — NICHT allein die Tatsache eines
+    // Versands. Reihenfolge: offene Mitarbeiteranfrage (operativer Blocker) → vollständige Antwort (resolved)
+    // → Antwort erfordert ausdrücklich Kundenhandeln (waiting_for_customer) → sonst Zwischenbescheid/kein
+    // Kundenhandeln nötig → der nächste Schritt liegt bei uns (in_progress, NICHT „Wartet auf Kunde").
+    let finalStatus: string | null = null;
     let finalResolvedReason: string | null = null;
-    if (input.actionType === 'send_email' && approval!.closesTicket === true) {
-      const openStaff = await this.prisma.csStaffRequest.findFirst({ where: { orgId: bot.orgId, ticketId: input.ticketId, status: 'open' }, select: { id: true } });
-      if (!openStaff) { finalStatus = 'resolved'; finalResolvedReason = 'answered_complete'; }
+    let finalAssignee: string | null | undefined;
+    if (input.actionType === 'send_email') {
+      const openStaff = await this.prisma.csStaffRequest.findFirst({ where: { orgId: bot.orgId, ticketId: input.ticketId, status: 'open' }, orderBy: { createdAt: 'asc' }, select: { assignee: true } });
+      const sa = (openStaff?.assignee ?? '').toLowerCase();
+      if (openStaff) {
+        finalStatus = sa === 'kris' ? 'waiting_for_kris' : sa === 'yusuf' || sa === 'gf' ? 'waiting_for_yusuf' : sa === 'lager' ? 'waiting_for_lager' : 'in_progress';
+        finalAssignee = sa === 'kris' || sa === 'yusuf' || sa === 'lager' ? sa : 'lea';
+      } else if (approval!.closesTicket === true) {
+        finalStatus = 'resolved'; finalResolvedReason = 'answered_complete'; finalAssignee = null;
+      } else if (approval!.awaitsCustomer === true) {
+        finalStatus = 'waiting_for_customer'; finalAssignee = null;
+      } else {
+        finalStatus = 'in_progress'; finalAssignee = 'lea';
+      }
     }
     await this.prisma.$transaction([
       this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated, approvalId: approval!.id, detail: { reason: effectReason, realEffect, result: actionResult, waitExemption: exemptionUsed, waitExemptionReason: exemptionUsed ? approval!.waitExemptionReason : null, checks }, completedAt: new Date() } }),
       this.prisma.csDraft.update({ where: { id: draft!.id }, data: { status: 'sent' } }),
-      this.prisma.csTicket.update({ where: { id: input.ticketId }, data: { status: finalStatus, ...(finalStatus === 'resolved' ? { resolvedAt: new Date(), resolvedReason: finalResolvedReason } : {}) } }),
+      ...(finalStatus ? [this.prisma.csTicket.update({ where: { id: input.ticketId }, data: { status: finalStatus, assignee: finalAssignee, ...(finalStatus === 'resolved' ? { resolvedAt: new Date(), resolvedReason: finalResolvedReason } : {}) } })] : []),
     ]);
 
     // Tatsächlich versendete E-Mail als AUSGEHENDE Nachricht im Kommunikationsverlauf festhalten
