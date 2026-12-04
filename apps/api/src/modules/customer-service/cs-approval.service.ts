@@ -117,6 +117,19 @@ export class CsApprovalService {
     return (await computeKcReleaseSignature(this.prisma, orgId)).signature;
   }
 
+  /**
+   * AB13: Referenzierte Knowledge-Center-Regeln, die zum AUSFÜHRUNGSZEITPUNKT ABGELAUFEN sind (validUntil
+   * in der Vergangenheit). Ein auf einer abgelaufenen zeitlich begrenzten Regel (z. B. Versandinfo)
+   * beruhender Entwurf darf nicht auf überholter Basis versendet werden.
+   */
+  private async kcExpiredRefs(orgId: string, knowledgeRefs: any): Promise<string[]> {
+    const refs = Array.isArray(knowledgeRefs) ? knowledgeRefs : [];
+    const ids = [...new Set(refs.map((r: any) => r?.knowledgeId).filter(Boolean))] as string[];
+    if (!ids.length) return [];
+    const rows = await this.prisma.kcArticle.findMany({ where: { orgId, knowledgeId: { in: ids }, validUntil: { not: null, lt: new Date() } }, select: { knowledgeId: true } }).catch(() => [] as Array<{ knowledgeId: string }>);
+    return rows.map((r) => r.knowledgeId);
+  }
+
   /** Eindeutiger Schlüssel einer freigegebenen EINZELaktion (für Pro-Aktion-Ausführung bei Mehrfach-Freigaben). */
   private actionKeyOf(idx: number, act: any): string {
     const disc = String(act?.params?.to ?? act?.params?.sourceMessageId ?? act?.params?.orderExternalId ?? act?.params?.orderNumber ?? '').toLowerCase();
@@ -664,6 +677,18 @@ export class CsApprovalService {
     const current = this.drafts.computeChecksum({ subject: draft!.subject, body: draft!.body, recipients: draft!.recipients, attachments: draft!.attachments, plannedActions: draft!.plannedActions, customerMessageId: draft!.customerMessageId });
     checks.checksumMatches = current === draft!.checksum && current === approval!.checksum;
     if (!checks.checksumMatches) return block('pruefsumme_abweichung', checks);
+
+    // AB13: Zeitlich begrenzte KC-Regeln AUCH zum AUSFÜHRUNGSZEITPUNKT prüfen (nicht nur bei Erstellung/
+    // Prüfung). Beruht der Entwurf auf einer inzwischen ABGELAUFENEN Regel → NICHT auf überholter Basis
+    // versenden: Freigabe entwerten + Neubearbeitung mit aktuellen Regeln anstoßen.
+    const expiredKc = await this.kcExpiredRefs(bot.orgId, draft!.knowledgeRefs);
+    checks.kcRulesCurrent = expiredKc.length === 0;
+    if (!checks.kcRulesCurrent) {
+      await this.prisma.csApproval.updateMany({ where: { id: approval!.id, valid: true }, data: { valid: false, invalidatedReason: `kc_abgelaufen:${expiredKc.join(',')}`.slice(0, 120) } }).catch(() => undefined);
+      await this.orchestrator.enqueue(bot.orgId, { type: 'draft_request', targetRole: 'lea', ticketId: input.ticketId, dedupKey: `kcexpired:${approval!.id}`, payload: { trigger: 'kc_expired', expiredKc } }).catch(() => undefined);
+      await this.prisma.csTicket.update({ where: { id: input.ticketId }, data: { status: 'in_progress', assignee: 'lea' } }).catch(() => undefined);
+      return block('kc_regel_abgelaufen', checks);
+    }
 
     // AUSDRÜCKLICH ANGEFORDERTE VORLAGE (templateOnly): NICHT automatisch versenden. Erst der ausdrückliche
     // Versandauftrag (Versenden-Button) hebt templateOnly auf und überführt den Entwurf in den regulären
