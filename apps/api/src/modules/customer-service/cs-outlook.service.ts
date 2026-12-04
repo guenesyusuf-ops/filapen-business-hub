@@ -241,6 +241,40 @@ export class CsOutlookService {
             if (ts0 > maxTs) maxTs = ts0;
             continue;
           }
+          // AB6/#5: UNZUSTELLBARKEITSMELDUNG (NDR/Bounce). Absender ist ein Mailserver (postmaster/
+          // mailer-daemon) bzw. der Betreff signalisiert eine fehlgeschlagene Zustellung. Solche Nachrichten
+          // sind KEINE Kundenanfrage und dürfen NICHT als neues Ticket angelegt werden. Der ursprüngliche
+          // Versand wird NICHT als erfolgreich zugestellt behandelt: wir ordnen die Meldung – soweit die
+          // fehlgeschlagene Adresse im Text erkennbar ist – dem betreffenden Ticket zu und setzen es wieder
+          // in Bearbeitung (Zustellung nicht bestätigt).
+          const subjLow = (m.subject ?? '').toLowerCase().trim();
+          // WICHTIG: nicht auf Kunden-Formulierungen hereinfallen. „Nicht zugestellte Bestellung",
+          // „meine Bestellung ist unzustellbar" o. Ä. sind KUNDENANFRAGEN, keine NDRs. Ein NDR wird nur
+          // am Mailserver-ABSENDER (postmaster/mailer-daemon) oder an maschinellen Betreff-FORMATEN
+          // erkannt, die Kunden nicht selbst schreiben (Exchange/Postfix/DSN).
+          const isNdr = sender.startsWith('postmaster@') || sender.startsWith('mailer-daemon@') || sender.includes('microsoftexchange') ||
+            /^(undeliverable:|delivery status notification|mail delivery (failed|subsystem)|returned mail|mail delivery failed|delivery has failed)/.test(subjLow) ||
+            /delivery has failed to these recipients|die nachricht konnte nicht an .* zugestellt werden/.test(subjLow);
+          if (isNdr) {
+            const ndrBody = (m.body?.content ?? m.bodyPreview) ?? '';
+            const failed = extractCustomerEmailFromText(ndrBody) ?? (ndrBody.match(/[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}/i)?.[0] ?? null);
+            if (failed) {
+              const target = await this.prisma.csTicket.findFirst({ where: { orgId, customerEmail: failed.toLowerCase(), status: { notIn: ['age_excluded'] } }, orderBy: { lastCustomerMessageAt: 'desc' }, select: { id: true, ticketNo: true } });
+              if (target) {
+                const lastSend = await this.prisma.csExecution.findFirst({ where: { orgId, ticketId: target.id, actionType: 'send_email', status: 'succeeded', simulated: false }, orderBy: { createdAt: 'desc' } });
+                if (lastSend) await this.prisma.csExecution.update({ where: { id: lastSend.id }, data: { detail: { ...(lastSend.detail as any), delivered: false, ndr: true, ndrAt: m.receivedDateTime, failedRecipient: failed } } }).catch(() => undefined);
+                await this.prisma.csTicketMessage.create({ data: { orgId, ticketId: target.id, direction: 'internal', author: 'system', fromAddress: from.address ?? undefined, externalMessageId: m.id, subject: `Unzustellbar: ${m.subject ?? ''}`.slice(0, 500), body: ndrBody.slice(0, 2000) || undefined, receivedAt: m.receivedDateTime } }).catch(() => undefined);
+                // Zustellung nicht bestätigt → Anliegen nicht als erledigt behandeln; zurück in Bearbeitung.
+                await this.prisma.csTicket.update({ where: { id: target.id }, data: { status: 'in_progress', assignee: 'lea', resolvedAt: null, resolvedReason: null } }).catch(() => undefined);
+                await this.audit.log(orgId, { actorType: 'system', action: 'email.ndr_linked', entityType: 'ticket', entityId: target.id, ticketId: target.id, summary: `Unzustellbarkeitsmeldung für ${failed} dem Ticket ${target.ticketNo} zugeordnet — Versand NICHT bestätigt, Ticket wieder in Bearbeitung` }).catch(() => undefined);
+              } else {
+                await this.audit.log(orgId, { actorType: 'system', action: 'email.ndr_unmatched', entityType: 'email', summary: `Unzustellbarkeitsmeldung (${failed}) — kein passendes Ticket gefunden` }).catch(() => undefined);
+              }
+            }
+            const ts0 = new Date(m.receivedDateTime);
+            if (ts0 > maxTs) maxTs = ts0;
+            continue; // NDR erzeugt nie ein Kundenticket
+          }
           // AB3: ANTWORT EINES MITARBEITERS auf eine interne E-Mail (Absender = Firmenadresse, z. B.
           // kris@/yusuf@filapen.de). Solche Nachrichten sind KEINE Kundenanfragen und dürfen NICHT als neues
           // Kundenticket angelegt werden. Passt die conversationId zu einer zuvor versendeten internen
