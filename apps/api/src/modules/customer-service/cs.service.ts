@@ -5,6 +5,7 @@ import { CsAuditService } from './cs-audit.service';
 import { CsOrchestratorService } from './cs-orchestrator.service';
 import { CsTicketService } from './cs-ticket.service';
 import { computeKcReleaseSignature } from '../knowledge-center/kc-release.util';
+import { CS_API_VERSION } from './cs-openapi';
 
 export type CsMode = 'setup' | 'test' | 'production';
 const MODES: CsMode[] = ['setup', 'test', 'production'];
@@ -92,6 +93,9 @@ export class CsService {
     });
     return {
       serverTimeUtc: new Date().toISOString(),
+      // Punkt 5: API-Version kostengünstig hier mitliefern — Bots müssen die vollständige openapi.json
+      // nicht laden, nur um Version/Signatur zu prüfen (KC-Signatur steht ohnehin in knowledgeRelease).
+      apiVersion: CS_API_VERSION,
       mode: s.mode,
       notAus: s.killSwitch,
       // „Echter E-Mail-Versand" nur dann, wenn Produktivbetrieb UND freigeschaltet UND technisch verbunden.

@@ -14,6 +14,13 @@ const BACKOFF_BASE_MS = 30 * 1000; // exponentielles Backoff bei Wiederholung.
 // NICHT ein Weckruf je Auftrag (das stürmte die externen Bots in Drosselung/Abbrüche).
 // Per Env tunebar (CS_MAX_INFLIGHT_PER_ROLE), Default bewusst konservativ.
 const MAX_INFLIGHT_PER_ROLE = Math.max(1, parseInt(process.env.CS_MAX_INFLIGHT_PER_ROLE ?? '5', 10) || 5);
+// KOSTEN/Weckruf-Entprellung (Punkt 1-3): Ein ausgelöster, aber noch nicht beanspruchter Weckruf
+// gilt für dieses Fenster als bereits laufende Aktivierung und zählt gegen die Kapazität. So wird
+// NICHT in jedem 5-Minuten-Takt erneut die volle Kapazität an Weckrufen für dieselben, bereits
+// geweckten Aufträge abgefeuert (gemessen: 33 Weckrufe / 0 Claims bei 9 fälligen Aufträgen). Nach
+// EINEM Weckruf zieht der Bot selbst alle fälligen Aufträge (claimNext, FIFO) bis MAX_INFLIGHT —
+// die parallele Bearbeitung echter Anfragen bleibt also unverändert erhalten.
+const WAKE_COOLDOWN_MS = Math.max(0, parseInt(process.env.CS_WAKE_COOLDOWN_MS ?? '120000', 10) || 120000);
 
 // Auftragspriorität je Typ. claimNext sortiert ORDER BY priority DESC, available_at ASC. Ohne
 // Priorität würden VERSANDaufträge (execute_check/decision_ready, availableAt=Freigabezeitpunkt)
@@ -358,6 +365,19 @@ export class CsOrchestratorService {
   }
 
   /**
+   * Punkt 2: Berücksichtigt bereits AUSGELÖSTE, aber noch nicht beanspruchte Weckrufe in der
+   * Kapazitätsrechnung. true = innerhalb des Entprell-Fensters wurde bereits geweckt (ein Lauf ist
+   * also unterwegs); dann wird NICHT erneut geweckt, bis der Bot beansprucht (inflight steigt) oder
+   * das Fenster abläuft. Quelle: der vorhandene lastActivation-Zeitstempel (kein neues Schema).
+   */
+  private async recentlyWoken(orgId: string, targetRole: 'lea' | 'grokbot'): Promise<boolean> {
+    if (WAKE_COOLDOWN_MS <= 0) return false;
+    const s = await this.prisma.csSettings.findUnique({ where: { orgId }, select: { lastActivationLeaAt: true, lastActivationGrokbotAt: true } });
+    const ts = targetRole === 'lea' ? s?.lastActivationLeaAt : s?.lastActivationGrokbotAt;
+    return !!ts && (Date.now() - ts.getTime()) < WAKE_COOLDOWN_MS;
+  }
+
+  /**
    * EIN gebündelter „Arbeit vorhanden"-Weckruf je Rolle — nur wenn Kapazität frei ist.
    * Ersetzt das frühere Weckruf-pro-Auftrag (Sturm → Rate-Limits/Abbrüche). Der Bot zieht
    * danach selbst so viele Aufträge, wie seine Routine erlaubt (claimNext, FIFO).
@@ -366,6 +386,7 @@ export class CsOrchestratorService {
     try {
       const inflight = await this.inflightCount(orgId, targetRole);
       if (inflight >= MAX_INFLIGHT_PER_ROLE) return; // Bot ist ausgelastet — nicht nachstürmen.
+      if (await this.recentlyWoken(orgId, targetRole)) return; // Punkt 1/2: Weckruf bereits unterwegs — nicht erneut feuern.
       await this.dispatchWebhook(orgId, targetRole); // ohne taskId = reiner Weckruf
     } catch { /* Weckruf ist best-effort; der Scheduler weckt im nächsten Takt erneut. */ }
   }
@@ -384,13 +405,13 @@ export class CsOrchestratorService {
       const queuedDue = await this.prisma.csBotTask.count({ where: { orgId, targetRole, status: 'queued', availableAt: { lte: new Date() } } });
       const capacity = MAX_INFLIGHT_PER_ROLE - inflight;
       if (capacity <= 0 || queuedDue <= 0) return { pinged: 0, queuedDue, inflight };
-      const toPing = Math.min(capacity, queuedDue);
-      let pinged = 0;
-      for (let i = 0; i < toPing; i++) {
-        const r = await this.dispatchWebhook(orgId, targetRole);
-        if (r.dispatched || r.simulated) pinged++;
-        if (i < toPing - 1) await new Promise((res) => setTimeout(res, 150));
-      }
+      // Punkt 2/3: Ein bereits ausgelöster, noch nicht beanspruchter Weckruf zählt als laufende
+      // Aktivierung → dann NICHT erneut wecken (verhindert den Weckruf-Sturm für dieselben Aufträge).
+      if (await this.recentlyWoken(orgId, targetRole)) return { pinged: 0, queuedDue, inflight };
+      // EIN gebündelter Weckruf genügt: der Bot zieht danach selbst alle fälligen Aufträge (claimNext,
+      // FIFO) bis zur freien Kapazität. Kein Weckruf je Auftrag mehr (früher: Sturm → Leerläufe/Rate-Limits).
+      const r = await this.dispatchWebhook(orgId, targetRole);
+      const pinged = (r.dispatched || r.simulated) ? 1 : 0;
       return { pinged, queuedDue, inflight };
     } catch { return { pinged: 0, queuedDue: 0, inflight: 0 }; }
   }
