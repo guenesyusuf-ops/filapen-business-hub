@@ -440,7 +440,11 @@ export class CsSchedulerService {
         // ein Bot execute_checks schließt, ohne eine Ausführung zu erzeugen (max. 8 Anläufe, dann Audit + Stopp).
         const priorChecks = await this.prisma.csBotTask.count({ where: { orgId, type: 'execute_check', approvalId: a.id } });
         if (priorChecks >= 8) {
-          await this.audit.log(orgId, { actorType: 'system', action: 'execution.stalled', entityType: 'approval', entityId: a.id, ticketId: a.ticketId ?? undefined, summary: `Freigabe ${a.id}: ${priorChecks} Versandprüfungen ohne Ausführung — automatische Wiederholung gestoppt (manuelle Prüfung nötig)` }).catch(() => undefined);
+          // Nur EINMAL je Freigabe protokollieren (nicht in jedem Takt) — sonst wächst das Audit-Log
+          // unbegrenzt, solange die Freigabe ungesendet bleibt. Ursache ist eine Bot-Routine, die den
+          // execute_check abschließt, ohne POST /lea/execute aufzurufen.
+          const already = await this.prisma.csAuditLog.findFirst({ where: { orgId, action: 'execution.stalled', entityId: a.id }, select: { id: true } });
+          if (!already) await this.audit.log(orgId, { actorType: 'system', action: 'execution.stalled', entityType: 'approval', entityId: a.id, ticketId: a.ticketId ?? undefined, summary: `Freigabe ${a.id}: ${priorChecks} Versandprüfungen ohne Ausführung — automatische Wiederholung gestoppt (Lea muss POST /lea/execute aufrufen, nicht nur den Auftrag abschließen)` }).catch(() => undefined);
           continue;
         }
       }
