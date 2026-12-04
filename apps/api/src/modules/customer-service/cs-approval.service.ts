@@ -438,6 +438,8 @@ export class CsApprovalService {
     const bodyText = draft.body ?? '';
     let actionResult: any = null;
     let simulated = true;
+    let internalConvId: string | null = null; // conversationId der internen E-Mail → für Zuordnung späterer Mitarbeiterantworten (AB3)
+    let internalMsgId: string | null = null;
 
     if (canReal) {
       try {
@@ -447,7 +449,8 @@ export class CsApprovalService {
             if (r.unclear) { await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'unknown', simulated: false, approvalId: approval.id, detail: { reason: 'versandergebnis_unklar', error: r.error, internal: true, checks }, completedAt: new Date() } }); return { allowed: false, unclear: true, reason: 'versandergebnis_unklar', executionId: execId, checks }; }
             throw new Error(r.error || 'internal_send_failed');
           }
-          actionResult = { internal: true, to, subject };
+          internalConvId = r.conversationId ?? null; internalMsgId = r.sentMessageId ?? null;
+          actionResult = { internal: true, to, subject, conversationId: internalConvId };
         } else {
           const sourceMessageId = String(act?.params?.sourceMessageId ?? act?.params?.messageId ?? '').trim();
           if (!sourceMessageId) return block('weiterleitung_quelle_fehlt');
@@ -474,8 +477,11 @@ export class CsApprovalService {
     const fullyDone = await this.markActionExecuted(bot.orgId, approval.id, actionKey ?? `0:${input.actionType}:`, totalActions ?? 1);
     await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated, approvalId: approval.id, detail: { reason: simulated ? 'intern_simuliert' : 'intern_ausgefuehrt', internal: true, actionType: input.actionType, to, actionKey, result: actionResult, checks }, completedAt: new Date() } });
     if (fullyDone) await this.prisma.csDraft.update({ where: { id: draft.id }, data: { status: 'sent' } }).catch(() => undefined);
-    await this.prisma.csTicketMessage.create({ data: { orgId: bot.orgId, ticketId: input.ticketId, direction: 'internal', author: 'bot', fromAddress: fromMailbox, subject: `${input.actionType === 'forward_email' ? 'Weiterleitung' : 'Interne E-Mail'} an ${to}: ${subject}`.slice(0, 500), body: bodyText, receivedAt: new Date() } }).catch(() => undefined);
-    await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: simulated ? 'execution.internal_simulated' : 'execution.internal_sent', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: `${input.actionType} → ${to} ${simulated ? '(simuliert)' : '(versendet)'}`, metadata: { internal: true, to, actionType: input.actionType } });
+    // Interne Nachricht MIT conversationId/messageId der internen E-Mail protokollieren → eine spätere
+    // Mitarbeiter-ANTWORT (gleiche conversationId) wird so dem URSPRUNGSticket zugeordnet (AB3), statt als
+    // neues Kundenticket importiert zu werden. externalThreadId trägt die interne conversationId.
+    await this.prisma.csTicketMessage.create({ data: { orgId: bot.orgId, ticketId: input.ticketId, direction: 'internal', author: 'bot', fromAddress: fromMailbox, externalThreadId: internalConvId ?? undefined, externalMessageId: internalMsgId ?? undefined, subject: `${input.actionType === 'forward_email' ? 'Weiterleitung' : 'Interne E-Mail'} an ${to}: ${subject}`.slice(0, 500), body: bodyText, receivedAt: new Date() } }).catch(() => undefined);
+    await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: simulated ? 'execution.internal_simulated' : 'execution.internal_sent', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: `${input.actionType} → ${to} ${simulated ? '(simuliert)' : '(versendet)'}`, metadata: { internal: true, to, actionType: input.actionType, conversationId: internalConvId } });
     return { allowed: true, simulated, internal: true, executionId: execId, checks };
   }
 
@@ -802,7 +808,7 @@ export class CsApprovalService {
     // NIEMALS als „simuliert erfolgreich" gewertet. Im Testmodus bleibt alles simuliert.
     const integrationKey = ACTION_INTEGRATION[input.actionType];
     const isProd = settings?.mode === 'production';
-    type RealPlan = { kind: 'email'; mailbox: string; graphMessageId: string } | { kind: 'shopify'; orderExternalId: string; address: any };
+    type RealPlan = { kind: 'email'; mailbox: string; graphMessageId: string; recipient: string; mode: 'reply' | 'direct' } | { kind: 'shopify'; orderExternalId: string; address: any };
     let realPlan: RealPlan | null = null;
     // HARTE INVARIANTE: ein SIMULIERTES Ticket löst NIEMALS einen realen Effekt aus — unabhängig
     // vom Betriebsmodus. Nur echte (simulated=false) Tickets können real ausgeführt werden.
@@ -840,7 +846,19 @@ export class CsApprovalService {
             return block('anliegen_durch_mitarbeiter_beantwortet', checks);
           }
         }
-        realPlan = { kind: 'email', mailbox: ticket!.mailbox, graphMessageId };
+        // AB4: Der tatsächliche Empfänger MUSS dem von Grokbot geprüften/freigegebenen Empfänger entsprechen —
+        // NICHT blind an den Thread-Absender antworten. Der freigegebene Empfänger ist durch die Prüfsumme an
+        // die Freigabe gebunden (draft.recipients). Entspricht er dem Thread-Absender → Thread-Reply (threading
+        // bleibt erhalten); weicht er ab (z. B. Kontaktformular: Thread = mailer@shopify.com, echter Kunde =
+        // andere Adresse) → Direktversand an den freigegebenen Empfänger. Technische Empfänger sind unzulässig.
+        const approvedActionsArr = Array.isArray(approval!.approvedActions) ? (approval!.approvedActions as any[]) : [];
+        const sendAct = approvedActionsArr.find((a) => a?.type === 'send_email') ?? null;
+        const approvedRecipient = String(sendAct?.params?.to ?? (Array.isArray(draft!.recipients) ? draft!.recipients[0] : '') ?? ticket!.customerEmail ?? '').trim().toLowerCase();
+        checks.recipientKnown = approvedRecipient.length > 3 && approvedRecipient.includes('@') && !isTechnicalSender(approvedRecipient);
+        if (!checks.recipientKnown) return block('kundenempfaenger_unklar', checks);
+        const threadFrom = await this.outlook.messageFromAddress(ticket!.mailbox, graphMessageId);
+        const mode: 'reply' | 'direct' = threadFrom && threadFrom === approvedRecipient ? 'reply' : 'direct';
+        realPlan = { kind: 'email', mailbox: ticket!.mailbox, graphMessageId, recipient: approvedRecipient, mode };
       } else if (integrationKey === 'shopify') {
         if (!(settings as any)?.shopifyWriteEnabled) return block('produktiv_shopify_schreibzugriff_nicht_aktiviert', checks);
         const sh = await this.prisma.integration.findFirst({ where: { orgId: bot.orgId, type: 'shopify' as any } });
@@ -891,7 +909,11 @@ export class CsApprovalService {
               return { allowed: false, reason: 'anliegen_ggf_bereits_beantwortet', race: true, executionId: execId, checks };
             }
           }
-          const r = await this.outlook.sendReply(bot.orgId, realPlan.mailbox, realPlan.graphMessageId, draft!.body ?? '');
+          // Versand an den FREIGEGEBENEN Empfänger: Thread-Reply, wenn er dem Thread-Absender entspricht;
+          // sonst Direktversand an genau diesen Empfänger (AB4 — keine stillschweigende Empfängeränderung).
+          const r = realPlan.mode === 'reply'
+            ? await this.outlook.sendReply(bot.orgId, realPlan.mailbox, realPlan.graphMessageId, draft!.body ?? '')
+            : await this.outlook.sendDirectMail(bot.orgId, realPlan.mailbox, realPlan.recipient, draft!.subject ?? 'Ihre Anfrage bei Filapen', draft!.body ?? '');
           if (!r.sent) {
             const error = r.error || 'email_send_failed';
             if (r.unclear) {
@@ -905,7 +927,7 @@ export class CsApprovalService {
             throw new Error(error); // definitiver Fehler → generischer catch → 'failed', Anliegen freigegeben
           }
           // Versandnachweis festhalten: Annahme durch den Mailserver + verfügbare Identifikatoren.
-          actionResult = { sent: true, mailbox: realPlan.mailbox, acceptedAt: r.acceptedAt ?? new Date().toISOString(), sentMessageId: r.sentMessageId ?? null, internetMessageId: r.internetMessageId ?? null, deliveryConfirmed: false };
+          actionResult = { sent: true, mailbox: realPlan.mailbox, recipient: realPlan.recipient, mode: realPlan.mode, acceptedAt: r.acceptedAt ?? new Date().toISOString(), sentMessageId: r.sentMessageId ?? null, internetMessageId: r.internetMessageId ?? null, deliveryConfirmed: false };
         } else {
           const r = await this.shopify.updateShippingAddress(bot.orgId, realPlan.orderExternalId, realPlan.address, { botId: bot.botId, name: bot.name });
           if (!r.ok) throw new Error(r.error || 'address_change_failed');

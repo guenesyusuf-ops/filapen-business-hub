@@ -5931,6 +5931,9 @@ model CsTicketMessage {
   author            String    @default("customer") @db.VarChar(30)
   fromAddress       String?   @map("from_address") @db.VarChar(320)
   externalMessageId String?   @map("external_message_id") @db.VarChar(255)
+  // conversationId der Nachricht (z. B. interne E-Mail-Konversation) — ermöglicht die Zuordnung einer
+  // späteren Mitarbeiterantwort zum Ursprungsticket (AB3), ohne ein neues Kundenticket anzulegen.
+  externalThreadId  String?   @map("external_thread_id") @db.VarChar(255)
   subject           String?   @db.VarChar(500)
   body              String?   @db.Text
   attachments       Json?     @db.JsonB

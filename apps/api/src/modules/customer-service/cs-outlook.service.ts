@@ -2,6 +2,7 @@ import { ForbiddenException, Injectable, Logger, ServiceUnavailableException } f
 import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuditService } from './cs-audit.service';
 import { CsTicketService } from './cs-ticket.service';
+import { CsOrchestratorService } from './cs-orchestrator.service';
 import { CsAuthContext } from './cs-auth';
 import { renderCustomerEmailHtml } from './cs-email-format';
 import { ticketAgeCutoff, isCompanyAddress, isTechnicalSender, extractCustomerEmailFromText, MARKETING_MAILBOX } from './cs-wait.util';
@@ -31,7 +32,26 @@ export class CsOutlookService {
     private readonly prisma: PrismaService,
     private readonly audit: CsAuditService,
     private readonly tickets: CsTicketService,
+    private readonly orchestrator: CsOrchestratorService,
   ) {}
+
+  /**
+   * AB3: Mitarbeiter-ANTWORT auf eine interne E-Mail dem URSPRUNGSticket zuordnen. Markiert eine offene
+   * Mitarbeiteranfrage als beantwortet (mit dem tatsächlichen Antworttext/Verfasser), setzt das Ticket auf
+   * „In Bearbeitung" (Lea muss die Entscheidung umsetzen) und reiht den bestehenden Folgeauftrag staff_answered
+   * für Lea ein. Zählt NIEMALS als Kundenantwort. Nicht jede Antwort schließt automatisch alle Anfragen —
+   * nur die (älteste) offene Anfrage dieses Tickets wird fortgeschrieben.
+   */
+  private async linkStaffEmailReply(orgId: string, ticketId: string, reply: { from: string; subject: string; body: string }): Promise<void> {
+    const sr = await this.prisma.csStaffRequest.findFirst({ where: { orgId, ticketId, status: 'open' }, orderBy: { createdAt: 'asc' }, select: { id: true } });
+    if (sr) {
+      await this.prisma.csStaffRequest.update({ where: { id: sr.id }, data: { status: 'answered', answer: (reply.body || reply.subject || '').slice(0, 2000), answeredBy: reply.from, answeredAt: new Date() } }).catch(() => undefined);
+      await this.orchestrator.enqueue(orgId, { type: 'staff_answered', targetRole: 'lea', ticketId, dedupKey: `staffanswer:${sr.id}`, payload: { staffRequestId: sr.id, source: 'email_reply' } }).catch(() => undefined);
+      await this.orchestrator.wakeRole(orgId, 'lea').catch(() => undefined);
+    }
+    // Ticketstatus: nach einer Mitarbeiterentscheidung ist WIR am Zug (Lea setzt um) — nicht der Kunde.
+    await this.prisma.csTicket.update({ where: { id: ticketId }, data: { status: 'in_progress', assignee: 'lea' } }).catch(() => undefined);
+  }
 
   /** Sind die zentralen App-Zugangsdaten in der Serverumgebung vorhanden? (nur Boolean) */
   appConfigured(): boolean {
@@ -220,6 +240,27 @@ export class CsOutlookService {
             const ts0 = new Date(m.receivedDateTime);
             if (ts0 > maxTs) maxTs = ts0;
             continue;
+          }
+          // AB3: ANTWORT EINES MITARBEITERS auf eine interne E-Mail (Absender = Firmenadresse, z. B.
+          // kris@/yusuf@filapen.de). Solche Nachrichten sind KEINE Kundenanfragen und dürfen NICHT als neues
+          // Kundenticket angelegt werden. Passt die conversationId zu einer zuvor versendeten internen
+          // E-Mail (gespeichert als interne Nachricht mit externalThreadId), wird die Antwort dem
+          // URSPRUNGSticket als interne Mitarbeiterantwort zugeordnet und ein Folgeauftrag für Lea erzeugt.
+          if (isCompanyAddress(from.address) && !ownAddrs.has(sender)) {
+            const conv = (m.conversationId ?? '').toString();
+            const internalMsg = conv ? await this.prisma.csTicketMessage.findFirst({ where: { orgId, direction: 'internal', externalThreadId: conv }, orderBy: { createdAt: 'desc' }, select: { ticketId: true } }) : null;
+            if (internalMsg?.ticketId) {
+              const already = await this.prisma.csTicketMessage.findFirst({ where: { orgId, ticketId: internalMsg.ticketId, externalMessageId: m.id }, select: { id: true } });
+              if (!already) {
+                const staffBody = (m.body?.content ?? m.bodyPreview) ?? '';
+                await this.prisma.csTicketMessage.create({ data: { orgId, ticketId: internalMsg.ticketId, direction: 'internal', author: 'staff', fromAddress: from.address ?? undefined, externalThreadId: conv, externalMessageId: m.id, subject: m.subject ?? undefined, body: staffBody || undefined, receivedAt: m.receivedDateTime } }).catch(() => undefined);
+                await this.linkStaffEmailReply(orgId, internalMsg.ticketId, { from: from.address ?? '', body: staffBody, subject: m.subject ?? '' }).catch(() => undefined);
+                await this.audit.log(orgId, { actorType: 'system', action: 'ticket.staff_email_reply_linked', entityType: 'ticket', entityId: internalMsg.ticketId, ticketId: internalMsg.ticketId, summary: `Mitarbeiterantwort (${from.address}) der internen E-Mail dem Ursprungsticket zugeordnet (kein neues Ticket, keine Kundenantwort)` }).catch(() => undefined);
+              }
+            }
+            const ts0 = new Date(m.receivedDateTime);
+            if (ts0 > maxTs) maxTs = ts0;
+            continue; // Firmenabsender erzeugt NIE ein Kundenticket
           }
           // KONTAKTFORMULAR-KUNDENZUORDNUNG: ist der Absender technisch (z. B. mailer@shopify.com),
           // die ECHTE Kundenadresse aus dem Formular-Body extrahieren (für korrekte Zuordnung + exakte
@@ -588,8 +629,22 @@ export class CsOutlookService {
     }
   }
 
-  /** Interne Benachrichtigung (NEUE E-Mail, kein Thread-Reply) an einen Mitarbeiter — z. B. Eskalation an Kris. */
-  async sendInternalMail(orgId: string, fromMailbox: string, toEmail: string, subject: string, bodyHtml: string): Promise<{ sent: boolean; error?: string; unclear?: boolean }> {
+  /** Absenderadresse einer Graph-Nachricht (für die Empfänger-Bindung: entspricht der Thread-Reply-Empfänger?). */
+  async messageFromAddress(mailbox: string, messageId: string): Promise<string | null> {
+    if (!this.appConfigured()) return null;
+    try {
+      const m = await this.graph('GET', `/users/${encodeURIComponent(mailbox)}/messages/${encodeURIComponent(messageId)}?$select=from`);
+      return (m?.from?.emailAddress?.address ?? null)?.toLowerCase() ?? null;
+    } catch { return null; }
+  }
+
+  /**
+   * Kundenantwort an einen EXPLIZITEN, freigegebenen Empfänger senden (NEUE E-Mail, kein Thread-Reply).
+   * Wird verwendet, wenn der freigegebene Kundenempfänger NICHT dem Thread-Absender entspricht (z. B.
+   * Kontaktformular: Thread-Absender = mailer@shopify.com, echter Kunde = andere Adresse). Bindet den
+   * tatsächlichen Versand an den von Grokbot geprüften Empfänger (AB4) und liefert die Versand-IDs.
+   */
+  async sendDirectMail(orgId: string, fromMailbox: string, toEmail: string, subject: string, bodyHtml: string): Promise<{ sent: boolean; error?: string; unclear?: boolean; acceptedAt?: string; sentMessageId?: string | null; internetMessageId?: string | null }> {
     if (!this.appConfigured()) return { sent: false, unclear: false, error: 'graph_not_configured' };
     const acct = await this.getAccountByMailbox(orgId, fromMailbox);
     const from = acct?.mailbox ?? fromMailbox;
@@ -599,8 +654,47 @@ export class CsOutlookService {
         message: { subject, body: { contentType: 'HTML', content: html }, toRecipients: [{ emailAddress: { address: toEmail } }] },
         saveToSentItems: true,
       });
+      const acceptedAt = new Date().toISOString();
+      let sentMessageId: string | null = null; let internetMessageId: string | null = null;
+      try {
+        const f = encodeURIComponent(`toRecipients/any(r:r/emailAddress/address eq '${toEmail}')`);
+        const sentList = await this.graph('GET', `/users/${encodeURIComponent(from)}/mailFolders/SentItems/messages?$filter=${f}&$orderby=sentDateTime desc&$top=3&$select=id,internetMessageId,sentDateTime`);
+        const mine = (sentList?.value ?? [])[0];
+        if (mine) { sentMessageId = mine.id ?? null; internetMessageId = mine.internetMessageId ?? null; }
+      } catch { /* Nachweis best-effort */ }
+      await this.audit.log(orgId, { actorType: 'system', action: 'email.reply_sent', entityType: 'email', summary: `Kundenantwort an freigegebenen Empfänger ${toEmail} versendet (${from}, Direktversand)` });
+      return { sent: true, acceptedAt, sentMessageId, internetMessageId };
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      const mStatus = msg.match(/graph_(\d{3})/);
+      const status = mStatus ? parseInt(mStatus[1], 10) : null;
+      const definitiveFailure = status !== null && status >= 400 && status < 500 && status !== 429;
+      return { sent: false, unclear: !definitiveFailure, error: msg.slice(0, 180) };
+    }
+  }
+
+  /** Interne Benachrichtigung (NEUE E-Mail, kein Thread-Reply) an einen Mitarbeiter — z. B. Eskalation an Kris. */
+  async sendInternalMail(orgId: string, fromMailbox: string, toEmail: string, subject: string, bodyHtml: string): Promise<{ sent: boolean; error?: string; unclear?: boolean; conversationId?: string | null; internetMessageId?: string | null; sentMessageId?: string | null }> {
+    if (!this.appConfigured()) return { sent: false, unclear: false, error: 'graph_not_configured' };
+    const acct = await this.getAccountByMailbox(orgId, fromMailbox);
+    const from = acct?.mailbox ?? fromMailbox;
+    try {
+      const html = renderCustomerEmailHtml(bodyHtml);
+      await this.graph('POST', `/users/${encodeURIComponent(from)}/sendMail`, {
+        message: { subject, body: { contentType: 'HTML', content: html }, toRecipients: [{ emailAddress: { address: toEmail } }] },
+        saveToSentItems: true,
+      });
+      // Versand-IDs der internen E-Mail nachladen → ermöglicht die Zuordnung einer späteren Mitarbeiter-
+      // ANTWORT (gleiche conversationId) zum URSPRUNGSticket (AB3), statt sie als neues Ticket zu importieren.
+      let conversationId: string | null = null; let internetMessageId: string | null = null; let sentMessageId: string | null = null;
+      try {
+        const f = encodeURIComponent(`toRecipients/any(r:r/emailAddress/address eq '${toEmail}')`);
+        const sentList = await this.graph('GET', `/users/${encodeURIComponent(from)}/mailFolders/SentItems/messages?$filter=${f}&$orderby=sentDateTime desc&$top=3&$select=id,conversationId,internetMessageId,subject,sentDateTime`);
+        const mine = (sentList?.value ?? []).find((m: any) => (m.subject ?? '').includes(subject.slice(0, 30))) ?? (sentList?.value ?? [])[0];
+        if (mine) { conversationId = mine.conversationId ?? null; internetMessageId = mine.internetMessageId ?? null; sentMessageId = mine.id ?? null; }
+      } catch { /* best-effort */ }
       await this.audit.log(orgId, { actorType: 'system', action: 'email.staff_notified', entityType: 'email', summary: `Mitarbeiter-Benachrichtigung an ${toEmail} (${from})` });
-      return { sent: true };
+      return { sent: true, conversationId, internetMessageId, sentMessageId };
     } catch (e: any) {
       const msg = String(e?.message ?? e);
       const mStatus = msg.match(/graph_(\d{3})/);
