@@ -126,31 +126,30 @@ export class CsSummaryService {
    */
   async refreshBatch(orgId: string, max = 4): Promise<{ generated: number; checked: number; changedQueued: number }> {
     if (!this.client) return { generated: 0, checked: 0, changedQueued: 0 };
-    let generated = 0; let checked = 0;
+    // §1 DURCHSATZ & FAIRNESS: höchstens die HÄLFTE des Budgets für bereits zusammengefasste, nur VERÄNDERTE
+    // Tickets (zeitnahe Aktualisierung) — die andere Hälfte ist für FEHLENDE (neue) Zusammenfassungen
+    // reserviert, damit der Rückstand an Erstzusammenfassungen nicht durch ständige Aktualisierungen
+    // ausgehungert wird. Ungenutztes Budget fließt jeweils in die andere Gruppe. AKTIVE Tickets zuerst.
+    const changedCap = Math.max(1, Math.floor(max / 2));
     const changed = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
-      `SELECT id FROM cs_tickets WHERE org_id=$1 AND status <> 'age_excluded' AND ai_summary_at IS NOT NULL AND updated_at > ai_summary_at + interval '2 minutes' ORDER BY updated_at DESC LIMIT $2`,
-      orgId, max * 3,
+      `SELECT id FROM cs_tickets WHERE org_id=$1 AND status <> 'age_excluded' AND ai_summary_at IS NOT NULL AND updated_at > ai_summary_at + interval '2 minutes'
+       ORDER BY (status IN ('resolved','waiting_for_customer')) ASC, updated_at DESC LIMIT $2`,
+      orgId, changedCap,
     ).catch(() => [] as Array<{ id: string }>);
-    for (const r of changed) {
-      if (generated >= max) break;
-      checked++;
-      const res = await this.generateForTicket(orgId, r.id).catch(() => ({ generated: false }));
-      if (res.generated) generated++;
-    }
-    if (generated < max) {
-      // AKTIVE (nicht abgeschlossene) Tickets zuerst — das sind die, die Mitarbeiter tatsächlich öffnen.
-      // Abgeschlossene werden nachrangig aufgefüllt. So besitzen offene Vorgänge zeitnah eine Zusammenfassung.
-      const missing = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
-        `SELECT id FROM cs_tickets WHERE org_id=$1 AND status <> 'age_excluded' AND ai_summary_at IS NULL
-         ORDER BY (status = 'resolved') ASC, updated_at DESC LIMIT $2`,
-        orgId, (max - generated) * 3,
-      ).catch(() => [] as Array<{ id: string }>);
-      for (const r of missing) {
-        if (generated >= max) break;
-        checked++;
-        const res = await this.generateForTicket(orgId, r.id).catch(() => ({ generated: false }));
-        if (res.generated) generated++;
-      }
+    const missing = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
+      `SELECT id FROM cs_tickets WHERE org_id=$1 AND status <> 'age_excluded' AND ai_summary_at IS NULL
+       ORDER BY (status = 'resolved') ASC, updated_at DESC LIMIT $2`,
+      orgId, max,
+    ).catch(() => [] as Array<{ id: string }>);
+    // changed (bis changedCap) + missing, auf max begrenzt → fehlende Tickets füllen das von changed
+    // ungenutzte Budget auf und erhalten garantiert mindestens die Hälfte.
+    const ids = [...changed.map((r) => r.id), ...missing.map((r) => r.id)].slice(0, max);
+    let generated = 0; let checked = 0;
+    // In kleinen PARALLELEN Blöcken (Haiku) ausführen, um die Wartezeit je Takt zu begrenzen.
+    for (let i = 0; i < ids.length; i += 4) {
+      const chunk = ids.slice(i, i + 4);
+      const results = await Promise.all(chunk.map((id) => this.generateForTicket(orgId, id).catch(() => ({ generated: false }))));
+      for (const res of results) { checked++; if (res.generated) generated++; }
     }
     return { generated, checked, changedQueued: changed.length };
   }

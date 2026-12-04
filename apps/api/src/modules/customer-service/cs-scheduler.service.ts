@@ -182,7 +182,7 @@ export class CsSchedulerService {
     // AB14: erkannte Bestellnummern gegen Shopify + Kundenidentität verifizieren (nur lesend, ratenbegrenzt).
     const orderVerify = await this.csShopify.verifyBatch(orgId, 10).catch(() => ({ verified: 0, checked: 0 }));
     // AB14: inhaltliche KI-Zusammenfassungen aktuell halten (ratenbegrenzt, nur bei Verlaufsänderung).
-    const summaries = await this.summaries.refreshBatch(orgId, 20).catch(() => ({ generated: 0, checked: 0 }));
+    const summaries = await this.summaries.refreshBatch(orgId, 24).catch(() => ({ generated: 0, checked: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
     return { reclaimed, summaries, orderVerify, strandedRouted, backfill, reReviewed, reclass, reclassRepair, lcmFixed, aged, staffObsolete, contactFix, recoveredMsgs, autoClosed, reopened, orphanExec, dueExecutions, serverSideExec, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, stateReconciled, answeredResolved, redriven, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
   }
