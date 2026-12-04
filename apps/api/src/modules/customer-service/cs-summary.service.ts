@@ -79,31 +79,27 @@ export class CsSummaryService {
     // Shopify-Schreibaktionen NICHT selbst ausführen (sie bleiben blockiert; zuständig ist das Team im Shopify-Backend).
     facts.push('RAHMEN: Shopify-Schreibzugriff ist derzeit DEAKTIVIERT. Lea kann KEINE Adressänderung/Shopify-Schreibaktion ausführen — solche Schritte sind blockiert und liegen beim menschlichen Team (Shopify-Backend), nicht bei Lea.');
 
-    const system = 'Du bist Analyst im Kundenservice von Filapen (3D-Stifte, Filament, Lernprodukte). Fasse den VOLLSTÄNDIGEN Ticketverlauf in kurzen, sachlichen deutschen Stichpunkten so zusammen, dass eine fremde Person ohne Vorwissen den gesamten Sachverhalt sofort versteht. ' +
-      'STRIKTE REGELN: Nichts erfinden. Gib ausschließlich den TATSÄCHLICHEN Sachstand und die BESTEHENDEN Zuständigkeiten wieder — erfinde KEINE neuen Geschäftsentscheidungen, Fristen, Mitarbeiteraufgaben oder Kundenpflichten. ' +
+    const system = 'Du bist Analyst im Kundenservice von Filapen (3D-Stifte, Filament, Lernprodukte). Fasse den GESAMTEN Gesprächsverlauf in natürlichem, flüssigem Deutsch zu einem kurzen Fließtext zusammen, sodass eine fremde Person ohne Vorwissen den Sachverhalt sofort versteht. ' +
+      'FORMAT: 2–3 verständliche Sätze; bei komplexeren Fällen einige Sätze mehr. KEINE Kategorien, KEINE Zwischenüberschriften, KEINE Stichpunkte/Aufzählungen — ausschließlich zusammenhängende Sätze. ' +
+      'STRIKTE REGELN: Nichts erfinden. Gib ausschließlich den TATSÄCHLICHEN Sachstand und die BESTEHENDEN Zuständigkeiten wieder — erfinde KEINE Geschäftsentscheidungen, Fristen, Mitarbeiteraufgaben oder Kundenpflichten. ' +
       'Ein Entwurf ist KEINE versendete Antwort. Eine interne Mitarbeiterantwort ist KEINE Kundenantwort. Eine Rückerstattung gilt nur als erfolgt, wenn sie ausdrücklich bestätigt/ausgeführt ist; „refunded" ist NICHT „storniert" (Stornierung nur bei Storniert=JA). ' +
-      'Unterscheide eindeutig GEPLANT ≠ VERBINDLICH ZUGESAGT ≠ DURCHGEFÜHRT: Stelle einen geplanten Termin (z. B. „Versand für 04.12. geplant") NIEMALS als verbindliche Frist („bis spätestens 04.12.") dar, solange er nicht ausdrücklich zugesagt wurde. ' +
-      'Beim nächsten Schritt nenne den TATSÄCHLICH zuständigen Akteur. Ist eine Aktion systemseitig blockiert (z. B. Shopify-Schreibzugriff deaktiviert), kann Lea sie NICHT ausführen — nenne dann die reale Blockierung und den zuständigen menschlichen Akteur (Team/Shopify-Backend). ' +
-      'Muss der Kunde nichts tun (z. B. er wartet nur auf eine bereits veranlasste Gutschrift), erfinde KEINE Kundenpflicht und KEINE erwartete Rückmeldung — halte fest, dass keine weitere Kundenhandlung nötig ist. ' +
-      'Keine technischen IDs, Prüfsummen, UUIDs, KC-Verweise, Kontaktformular-Rohtexte oder Zeitstempel-Aufzählungen. ' +
-      'Antworte AUSSCHLIESSLICH als JSON mit diesen optionalen Schlüsseln (nur relevante Abschnitte, je ein Array kurzer Stichpunkte): anliegen, geantwortet, passiert, intern_entschieden, aktueller_stand, naechster_schritt. naechster_schritt nennt konkret die nächste Handlung UND die zuständige Stelle.';
-    const user = `Verlauf:\n${facts.join('\n')}\n\nGib die inhaltliche Zusammenfassung als JSON zurück.`;
+      'Unterscheide GEPLANT ≠ VERBINDLICH ZUGESAGT ≠ DURCHGEFÜHRT: stelle einen geplanten Termin NIEMALS als verbindliche Frist dar. ' +
+      'Ist eine Aktion systemseitig blockiert (z. B. Shopify-Schreibzugriff deaktiviert), kann Lea sie NICHT ausführen — nenne die reale Blockierung und den zuständigen menschlichen Akteur (Team/Shopify-Backend). Muss der Kunde nichts tun (wartet nur auf eine veranlasste Gutschrift), erfinde KEINE Kundenpflicht. ' +
+      'Keine technischen IDs, Prüfsummen, UUIDs, KC-Verweise, Kontaktformular-Rohtexte, abgeschnittene Originalnachrichten oder Zeitstempel-Aufzählungen. ' +
+      'Antworte AUSSCHLIESSLICH als JSON: {"zusammenfassung":"<der Fließtext>"}.';
+    const user = `Verlauf:\n${facts.join('\n')}\n\nGib die natürliche Fließtext-Zusammenfassung als JSON {"zusammenfassung":"…"} zurück.`;
 
     try {
-      const resp = await this.client.messages.create({ model: this.model, max_tokens: 900, system, messages: [{ role: 'user', content: user }] });
-      const text = resp.content.filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n');
-      const jsonMatch = text.match(/\{[\s\S]*\}/);
-      if (!jsonMatch) return { generated: false, reason: 'no_json' };
-      const parsed = JSON.parse(jsonMatch[0]);
-      const sections = ['anliegen', 'geantwortet', 'passiert', 'intern_entschieden', 'aktueller_stand', 'naechster_schritt'];
-      const summary: Record<string, string[]> = {};
-      for (const k of sections) {
-        const v = parsed[k];
-        if (Array.isArray(v) && v.length) summary[k] = v.map((x: any) => String(x).trim()).filter(Boolean).slice(0, 8);
-        else if (typeof v === 'string' && v.trim()) summary[k] = [v.trim()];
-      }
-      if (!Object.keys(summary).length) return { generated: false, reason: 'empty' };
-      await this.prisma.csTicket.update({ where: { id: ticketId }, data: { aiSummary: summary as any, aiSummaryAt: new Date(), aiSummarySig: sig } });
+      const resp = await this.client.messages.create({ model: this.model, max_tokens: 700, system, messages: [{ role: 'user', content: user }] });
+      const raw = resp.content.filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n');
+      const jsonMatch = raw.match(/\{[\s\S]*\}/);
+      let text = '';
+      if (jsonMatch) { try { text = String(JSON.parse(jsonMatch[0]).zusammenfassung ?? '').trim(); } catch { text = ''; } }
+      if (!text) text = raw.replace(/^```(json)?|```$/g, '').trim(); // Rückfall: reiner Text ohne JSON-Hülle
+      // Falls das Modell doch Aufzählungszeichen/Überschriften liefert → zu Fließtext glätten.
+      text = text.replace(/\r/g, '').replace(/^\s*[-*•]\s*/gm, '').replace(/^#{1,6}\s*/gm, '').replace(/\n{2,}/g, ' ').replace(/\n/g, ' ').replace(/\s{2,}/g, ' ').trim();
+      if (text.length < 10) return { generated: false, reason: 'empty' };
+      await this.prisma.csTicket.update({ where: { id: ticketId }, data: { aiSummary: { text } as any, aiSummaryAt: new Date(), aiSummarySig: sig } });
       return { generated: true };
     } catch (e: any) {
       this.logger.warn(`Summary-Erzeugung fehlgeschlagen (${ticketId}): ${String(e?.message ?? e).slice(0, 120)}`);

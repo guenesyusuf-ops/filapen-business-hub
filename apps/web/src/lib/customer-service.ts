@@ -106,7 +106,7 @@ export interface CsTicket {
   orderVerifiedAt?: string | null;
 }
 export interface CsOrderInfo { externalId?: string; name?: string | null; email?: string | null; customerName?: string | null; financialStatus?: string | null; fulfillmentStatus?: string | null; cancelledAt?: string | null; totalPrice?: string | null; currency?: string | null; lineItems?: Array<{ title?: string | null; variant?: string | null; sku?: string | null; quantity?: number | null; fulfillmentStatus?: string | null }>; fulfillments?: Array<{ shipmentStatus?: string | null; trackingNumber?: string | null; trackingCompany?: string | null }>; shippingAddress?: any; verifiedAt?: string; }
-export interface CsAiSummary { anliegen?: string[]; geantwortet?: string[]; passiert?: string[]; intern_entschieden?: string[]; aktueller_stand?: string[]; naechster_schritt?: string[]; }
+export interface CsAiSummary { text?: string }
 
 export interface CsMessage { id: string; direction: string; author: string; externalMessageId: string | null; fromAddress: string | null; subject: string | null; body: string | null; attachments: any; receivedAt: string | null; createdAt: string; }
 export interface CsDraft { id: string; draftGroupId: string; versionNum: number; customerMessageId: string | null; subject: string | null; body: string | null; recipients: any; attachments: any; plannedActions: any; knowledgeRefs: any; checksum: string; status: string; templateOnly?: boolean | null; createdByBotId: string | null; createdAt: string; }

@@ -3,6 +3,7 @@ import {
   extractOrderNumber,
   isNdrMail,
   extractCustomerEmailFromText,
+  extractCustomerNameFromText,
   isRecheckableBlockReason,
 } from '../cs-wait.util';
 
@@ -42,6 +43,22 @@ describe('AB14 — Bestellnummernerkennung (extractOrderNumber)', () => {
   });
   it('erkennt KEINE zu kurze (4-stellige) Zahl', () => {
     expect(extractOrderNumber('Artikel 1234 defekt')).toBeNull();
+  });
+  it('erkennt „Die Bestellnummer lautet 69009" mit Füllwort (FT-1284)', () => {
+    expect(extractOrderNumber('Vielen Dank. Die Bestellnummer lautet 69009. Anbei der Nachweis.')).toBe('69009');
+  });
+});
+
+describe('§FT-1284 — Kundennamen aus Kontaktformular (extractCustomerNameFromText)', () => {
+  const kf = 'Du hast eine neue Nachricht über das Kontaktformular erhalten.\r\nLändercode:\r\n\r\nDE\r\n\r\nName:\r\n\r\nKatrin Rathe\r\n\r\nE-Mail:\r\n\r\nkatrin.wetzler@icloud.com\r\n\r\nText:\r\n\r\nReklamation';
+  it('liest den echten Namen aus dem Kontaktformular', () => {
+    expect(extractCustomerNameFromText(kf)).toBe('Katrin Rathe');
+  });
+  it('liefert null, wenn kein Namensfeld vorhanden ist', () => {
+    expect(extractCustomerNameFromText('Hallo, ich habe eine Frage zu meiner Lieferung.')).toBeNull();
+  });
+  it('verwechselt das E-Mail-Feld nicht mit dem Namen', () => {
+    expect(extractCustomerNameFromText(kf)).not.toContain('@');
   });
 });
 

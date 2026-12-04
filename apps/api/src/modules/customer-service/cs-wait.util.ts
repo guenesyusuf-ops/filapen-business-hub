@@ -91,8 +91,24 @@ export function extractCustomerEmailFromText(text?: string | null): string | nul
 export function extractOrderNumber(...texts: Array<string | null | undefined>): string | null {
   const hay = texts.filter(Boolean).join('\n');
   if (!hay) return null;
-  const m = hay.match(/(?:bestell(?:ung|nummer)?|order)\s*(?:nr\.?|number)?\s*#?\s*(\d{5,7})\b/i) || hay.match(/#\s*(\d{5,7})\b/);
+  // Kontextwort + optionale Füllwörter („lautet", „ist", „:", „=") + optionale Raute + 5–7 Ziffern.
+  const m = hay.match(/(?:bestell(?:ung|nummer)?|order)\s*(?:nr\.?|nummer|number)?\s*(?:lautet|ist|lautet:|:|=|-|–)?\s*#?\s*(\d{5,7})\b/i) || hay.match(/#\s*(\d{5,7})\b/);
   return m ? m[1] : null;
+}
+
+/**
+ * AB14 §FT-1284: echten KUNDENNAMEN aus einem Kontaktformular-Text lesen („Name:\n\n<Name>"), wenn der
+ * technische Absender (Shopify/Kontaktformular) nicht den echten Namen trägt. Konservativ: nur das
+ * beschriftete Namensfeld, keine Rateheuristik.
+ */
+export function extractCustomerNameFromText(text?: string | null): string | null {
+  if (!text) return null;
+  const m = text.match(/\bName\s*:?\s*\r?\n+\s*([^\r\n<>@]{2,80}?)\s*\r?\n/i) || text.match(/\bName\s*:\s*([^\r\n<>@]{2,80})/i);
+  if (!m) return null;
+  const name = m[1].trim().replace(/\s{2,}/g, ' ');
+  // keine E-Mail, keine reine Zahl, nicht offensichtlich ein Label
+  if (!name || /@/.test(name) || /^\d+$/.test(name) || /^(e-?mail|text|ländercode|country|betreff)$/i.test(name)) return null;
+  return name.slice(0, 120);
 }
 
 /**

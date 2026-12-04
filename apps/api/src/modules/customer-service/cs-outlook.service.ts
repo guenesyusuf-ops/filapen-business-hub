@@ -5,7 +5,7 @@ import { CsTicketService } from './cs-ticket.service';
 import { CsOrchestratorService } from './cs-orchestrator.service';
 import { CsAuthContext } from './cs-auth';
 import { renderCustomerEmailHtml } from './cs-email-format';
-import { ticketAgeCutoff, isCompanyAddress, isTechnicalSender, extractCustomerEmailFromText, isNdrMail, MARKETING_MAILBOX } from './cs-wait.util';
+import { ticketAgeCutoff, isCompanyAddress, isTechnicalSender, extractCustomerEmailFromText, extractCustomerNameFromText, isNdrMail, MARKETING_MAILBOX } from './cs-wait.util';
 
 /**
  * Zentrale Outlook-Anbindung über Microsoft Graph (App-only / Client-Credentials).
@@ -293,11 +293,14 @@ export class CsOutlookService {
           // die ECHTE Kundenadresse aus dem Formular-Body extrahieren (für korrekte Zuordnung + exakte
           // Kundenantwort-Erkennung). fromAddress bleibt der tatsächliche Umschlag-Absender.
           const bodyText = (m.body?.content ?? m.bodyPreview) ?? '';
-          const realCustomerEmail = isTechnicalSender(from.address) ? extractCustomerEmailFromText(bodyText) : null;
+          const technical = isTechnicalSender(from.address);
+          const realCustomerEmail = technical ? extractCustomerEmailFromText(bodyText) : null;
+          // §FT-1284: bei Kontaktformular/technischem Absender den echten Namen aus dem Body lesen.
+          const realCustomerName = technical ? extractCustomerNameFromText(bodyText) : null;
           await this.tickets.createOrAppend(
             orgId,
             // mailbox = empfangendes Postfach → Reply geht später über dasselbe Postfach/denselben Thread.
-            { channel: 'email', mailbox: acct.mailbox, customerName: from.name ?? undefined, customerEmail: (realCustomerEmail ?? from.address) ?? undefined, fromAddress: from.address ?? undefined, subject: m.subject ?? undefined, body: bodyText || undefined, externalThreadId: m.conversationId ?? undefined, externalMessageId: m.id, receivedAt: m.receivedDateTime },
+            { channel: 'email', mailbox: acct.mailbox, customerName: (realCustomerName ?? from.name) ?? undefined, customerEmail: (realCustomerEmail ?? from.address) ?? undefined, fromAddress: from.address ?? undefined, subject: m.subject ?? undefined, body: bodyText || undefined, externalThreadId: m.conversationId ?? undefined, externalMessageId: m.id, receivedAt: m.receivedDateTime },
             { name: 'Outlook' },
             false,
             { trusted: true },

@@ -300,61 +300,16 @@ export default function CsTicketDetailPage() {
         </Card>
       )}
 
-      {/* Zusammenfassung des Tickets — bevorzugt die inhaltliche KI-Zusammenfassung (AB14); ersatzweise die
-          aus dem Verlauf abgeleitete. Neutraler Hintergrund (grau). Oberhalb der Mitarbeiteranfragen. */}
-      {(t.aiSummary && Object.keys(t.aiSummary).length > 0) ? (
-        <Card>
-          <CardHeader title="Zusammenfassung des Tickets" meta={t.aiSummaryAt ? `KI · ${dt(t.aiSummaryAt)}` : 'KI'} />
-          <CardBody>
-            <div className="rounded-lg border border-[#64748B]/25 bg-[#F1F5F9]/60 p-3 flex flex-col gap-3 text-[13px]">
-              {([
-                ['Was möchte der Kunde?', t.aiSummary.anliegen],
-                ['Was wurde dem Kunden geantwortet?', t.aiSummary.geantwortet],
-                ['Was ist bisher passiert?', t.aiSummary.passiert],
-                ['Was wurde intern entschieden?', t.aiSummary.intern_entschieden],
-                ['Aktueller Stand', t.aiSummary.aktueller_stand],
-                ['Was muss als Nächstes passieren?', t.aiSummary.naechster_schritt],
-              ] as [string, string[] | undefined][]).filter(([, items]) => items && items.length > 0).map(([label, items]) => (
-                <div key={label}>
-                  <div className="text-[12px] font-semibold text-[#64748B] uppercase tracking-wide">{label}</div>
-                  <ul className="mt-0.5 list-disc pl-5 text-[var(--text-primary)] flex flex-col gap-0.5">
-                    {items!.map((x, i) => <li key={i}>{x}</li>)}
-                  </ul>
-                </div>
-              ))}
-            </div>
-          </CardBody>
-        </Card>
-      ) : t.summary && (
-        <Card>
-          <CardHeader title="Zusammenfassung des Tickets" meta="wird aktualisiert" />
-          <CardBody>
-            <div className="rounded-lg border border-[#64748B]/25 bg-[#F1F5F9]/60 p-3 flex flex-col gap-3 text-[13px]">
-              <div className="text-[12px] text-[var(--text-tertiary)]">Inhaltliche KI-Zusammenfassung wird erstellt – vorläufige Übersicht:</div>
-              {t.summary.wants && (
-                <div>
-                  <div className="text-[12px] font-semibold text-[#64748B] uppercase tracking-wide">Was möchte der Kunde?</div>
-                  <div className="text-[var(--text-primary)] mt-0.5">{t.summary.wants}</div>
-                </div>
-              )}
-              {([
-                ['Was wurde dem Kunden geantwortet?', t.summary.answered],
-                ['Durchgeführte Maßnahmen', t.summary.measures],
-                ['Mitarbeiterentscheidungen & Anweisungen', t.summary.staffDecisions],
-                ['Was ist noch offen?', t.summary.open],
-                ['Fristen & Zusagen', t.summary.deadlines],
-              ] as [string, string[]][]).filter(([, items]) => items && items.length > 0).map(([label, items]) => (
-                <div key={label}>
-                  <div className="text-[12px] font-semibold text-[#64748B] uppercase tracking-wide">{label}</div>
-                  <ul className="mt-0.5 list-disc pl-5 text-[var(--text-primary)] flex flex-col gap-0.5">
-                    {items.map((x, i) => <li key={i}>{x}</li>)}
-                  </ul>
-                </div>
-              ))}
-            </div>
-          </CardBody>
-        </Card>
-      )}
+      {/* Zusammenfassung des Tickets — natürliche KI-Zusammenfassung (Fließtext, 2–3 Sätze). Solange keine
+          vorliegt: ausschließlich „Zusammenfassung wird erstellt" (KEINE vorläufige/irreführende Übersicht). */}
+      <Card>
+        <CardHeader title="Zusammenfassung des Tickets" meta={t.aiSummary?.text ? (t.aiSummaryAt ? `KI · ${dt(t.aiSummaryAt)}` : 'KI') : undefined} />
+        <CardBody>
+          {t.aiSummary?.text
+            ? <div className="rounded-lg border border-[#64748B]/25 bg-[#F1F5F9]/60 p-3 text-[14px] leading-relaxed text-[var(--text-primary)] whitespace-pre-line">{t.aiSummary.text}</div>
+            : <div className="text-[13px] text-[var(--text-tertiary)] italic">Zusammenfassung wird erstellt …</div>}
+        </CardBody>
+      </Card>
 
       {/* Aktuelle Kundenantwort — die aktuell relevante, NOCH NICHT versendete reguläre Antwort direkt
           sichtbar (nicht hinter technischen Details). Vorlagen haben ihre eigene Karte darunter. */}
