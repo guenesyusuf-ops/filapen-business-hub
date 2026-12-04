@@ -581,33 +581,47 @@ export class CsApprovalService {
 
     const settings = await this.cs.ensureSettings(bot.orgId);
 
-    // Idempotenz: bereits bekannte Ausführung → grundsätzlich gespeichertes Ergebnis zurückgeben
-    // (keine Wiederholung, kein Doppelversand). AUSNAHME: war das gespeicherte Ergebnis eine
-    // VORÜBERGEHENDE Sperre (wartezeit_nicht_abgelaufen, nachricht_unvollstaendig, thread_status_unklar,
-    // adressaenderung_noch_nicht_erfolgt, …), wird DIESELBE Ausführung erneut bewertet — sonst bliebe
-    // sie über den stabilen idempotencyKey DAUERHAFT blockiert (Lea verweigert korrekt einen neuen Key).
-    // Doppelversandsicher: eine vorübergehende Sperre greift VOR dem Freigabe-Verbrauch — es wurde
-    // nie etwas versendet und die Freigabe nie verbraucht.
+    // Ticket/Entwurf/Freigabe + Zielaktion ZUERST bestimmen → KANONISCHER, stabiler Idempotency-Key je
+    // Einzelaktion (a:<approvalId>:<index:typ:empfänger>). Lea UND der serverseitige Scheduler binden damit
+    // an DENSELBEN atomaren Ausführungs-Slot (cs_executions.idempotencyKey ist eindeutig) — unabhängig vom
+    // jeweils übergebenen Aufrufer-Key. So gibt es nur EINEN zentralen Versandweg und KEINE doppelte
+    // parallele Ausführung derselben Aktion.
+    const ticket = await this.prisma.csTicket.findFirst({ where: { id: input.ticketId, orgId: bot.orgId } });
+    const draft = await this.prisma.csDraft.findFirst({ where: { id: input.draftId, orgId: bot.orgId } });
+    const approval = draft
+      ? await this.prisma.csApproval.findFirst({ where: { orgId: bot.orgId, draftId: draft.id, decision: 'approved' }, orderBy: { createdAt: 'desc' } })
+      : null;
+    const allApprovedActions = Array.isArray(approval?.approvedActions) ? (approval!.approvedActions as any[]) : [];
+    const actIdx = (typeof input.actionIndex === 'number' && input.actionIndex >= 0 && input.actionIndex < allApprovedActions.length)
+      ? input.actionIndex
+      : allApprovedActions.findIndex((a) => a?.type === input.actionType);
+    const targetAct = actIdx >= 0 ? allApprovedActions[actIdx] : null;
+    const actionKey = targetAct ? this.actionKeyOf(actIdx, targetAct) : `0:${input.actionType}:`;
+    const totalActions = Math.max(allApprovedActions.length, 1);
+    const execedKeys: string[] = Array.isArray((approval as any)?.executedActions) ? ((approval as any).executedActions as string[]) : [];
+    const slotKey = approval ? `a:${approval.id}:${actionKey}` : input.idempotencyKey;
+
+    // Idempotenz/atomarer Slot über den KANONISCHEN Schlüssel. Vorübergehende Sperren
+    // (wartezeit_nicht_abgelaufen, nachricht_unvollstaendig, thread_status_unklar, …) werden erneut
+    // bewertet; endgültige/erfolgreiche NICHT wiederholt (kein Doppelversand).
     let execId: string;
-    const prior = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, idempotencyKey: input.idempotencyKey } });
+    const prior = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, idempotencyKey: slotKey } });
     if (prior) {
       const priorReason = (prior.detail as any)?.reason as string | undefined;
       const recheckable = prior.status === 'blocked' && isRecheckableBlockReason(priorReason, settings);
       if (!recheckable) {
         return { idempotent: true, status: prior.status, simulated: prior.simulated, detail: prior.detail, executionId: prior.id };
       }
-      // Vorübergehende Sperre → dieselbe Ausführung zurücksetzen und erneut durch den Gate schicken.
       execId = prior.id;
       await this.prisma.csExecution.update({ where: { id: prior.id }, data: { status: 'pending', completedAt: null, concernKey: null } }).catch(() => undefined);
     } else {
-      // Ausführungs-Slot atomar belegen (Schutz gegen parallele Anfragen mit gleichem Key).
       try {
         const exec = await this.prisma.csExecution.create({
-          data: { orgId: bot.orgId, ticketId: input.ticketId, approvalId: input.approvalId ?? null, idempotencyKey: input.idempotencyKey, actionType: input.actionType, status: 'pending' },
+          data: { orgId: bot.orgId, ticketId: input.ticketId, approvalId: approval?.id ?? input.approvalId ?? null, idempotencyKey: slotKey, actionType: input.actionType, status: 'pending' },
         });
         execId = exec.id;
       } catch {
-        const now = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, idempotencyKey: input.idempotencyKey } });
+        const now = await this.prisma.csExecution.findFirst({ where: { orgId: bot.orgId, idempotencyKey: slotKey } });
         return { idempotent: true, status: now?.status ?? 'pending', simulated: now?.simulated ?? true, detail: now?.detail ?? null, executionId: now?.id };
       }
     }
@@ -617,12 +631,6 @@ export class CsApprovalService {
       await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.blocked', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: reason });
       return { allowed: false, reason, checks, executionId: execId };
     };
-
-    const ticket = await this.prisma.csTicket.findFirst({ where: { id: input.ticketId, orgId: bot.orgId } });
-    const draft = await this.prisma.csDraft.findFirst({ where: { id: input.draftId, orgId: bot.orgId } });
-    const approval = draft
-      ? await this.prisma.csApproval.findFirst({ where: { orgId: bot.orgId, draftId: draft.id, decision: 'approved' }, orderBy: { createdAt: 'desc' } })
-      : null;
 
     const checks: Record<string, boolean> = {};
     // Not-Aus zuerst
@@ -636,20 +644,12 @@ export class CsApprovalService {
     if (!checks.ticketExists || !checks.draftExists || !checks.ticketDraftMatch) return block('ticket_draft_mismatch', checks);
 
     // 4. Authentifizierte, gültige Grokbot-Freigabe (keine Selbstfreigabe).
-    // PRO-AKTION-AUSFÜHRUNG (Mehrfach-Freigaben): nicht mehr die GANZE Freigabe über usedAt sperren, sondern
-    // die konkrete Einzelaktion. Die Zielaktion wird über actionIndex (sonst erste passende nach Typ) bestimmt.
+    // PRO-AKTION-AUSFÜHRUNG (Mehrfach-Freigaben): nicht die GANZE Freigabe über usedAt sperren, sondern die
+    // konkrete Einzelaktion (actionKey oben kanonisch bestimmt).
     checks.approvalExists = !!approval;
     checks.approvalValid = !!approval && approval.valid;
     checks.reviewerIsGrokbot = !!approval && approval.reviewerBotRole === 'grokbot' && approval.reviewerBotId !== draft!.createdByBotId;
     if (!checks.approvalExists || !checks.approvalValid || !checks.reviewerIsGrokbot) return block('keine_gueltige_grokbot_freigabe', checks);
-    const allApprovedActions = Array.isArray(approval!.approvedActions) ? (approval!.approvedActions as any[]) : [];
-    const actIdx = (typeof input.actionIndex === 'number' && input.actionIndex >= 0 && input.actionIndex < allApprovedActions.length)
-      ? input.actionIndex
-      : allApprovedActions.findIndex((a) => a?.type === input.actionType);
-    const targetAct = actIdx >= 0 ? allApprovedActions[actIdx] : null;
-    const actionKey = targetAct ? this.actionKeyOf(actIdx, targetAct) : `0:${input.actionType}:`;
-    const totalActions = Math.max(allApprovedActions.length, 1);
-    const execedKeys: string[] = Array.isArray((approval as any)?.executedActions) ? ((approval as any).executedActions as string[]) : [];
     // Diese EINZELaktion bereits ausgeführt? → idempotent, NICHT erneut ausführen (kein Doppelversand).
     if (execedKeys.includes(actionKey)) {
       await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated: true, approvalId: approval!.id, detail: { reason: 'aktion_bereits_ausgefuehrt', actionKey, checks }, completedAt: new Date() } }).catch(() => undefined);

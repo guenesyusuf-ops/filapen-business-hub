@@ -58,20 +58,27 @@ export class CsSchedulerService {
     const cutoffAge = new Date(Date.now() - 20 * 60000); // Lea bekommt zuerst ~20 Min Vorrang
     const rows = await this.prisma.csApproval.findMany({
       where: { orgId, decision: 'approved', valid: true, usedAt: null, createdAt: { lt: cutoffAge } },
-      select: { id: true, ticketId: true, draftId: true, approvedActions: true, executedActions: true },
+      select: { id: true, ticketId: true, draftId: true, approvedActions: true, executedActions: true, createdAt: true },
       orderBy: { createdAt: 'asc' }, take: 30,
     });
-    let attempted = 0; let executed = 0; let blocked = 0;
+    let attempted = 0; let executed = 0; let blocked = 0; let skippedOverholt = 0;
     for (const a of rows) {
       if (executed >= 15) break;
       const actions = Array.isArray(a.approvedActions) ? (a.approvedActions as any[]) : [];
       const done: string[] = Array.isArray(a.executedActions) ? (a.executedActions as string[]) : [];
+      // FACHLICH ÜBERHOLT / ABHÄNGIG (FT-1185): eine KUNDENANTWORT NICHT serverseitig nachholen, wenn seit
+      // der Freigabe eine neue Kundennachricht ODER eine Mitarbeiterentscheidung eingegangen ist oder noch
+      // eine offene operative Mitarbeiteranfrage besteht (der Zwischenbescheid könnte überholt/abhängig sein).
+      // Interne Aktionen (Eskalation/Weiterleitung/Bestellnotiz) sind davon nicht betroffen.
+      const newerMsg = await this.prisma.csTicketMessage.count({ where: { orgId, ticketId: a.ticketId!, createdAt: { gt: (a as any).createdAt ?? new Date(0) }, direction: { in: ['inbound', 'internal'] } } }).catch(() => 0);
+      const openStaff = await this.prisma.csStaffRequest.count({ where: { orgId, ticketId: a.ticketId!, status: 'open' } }).catch(() => 0);
       for (let idx = 0; idx < actions.length; idx++) {
         const act = actions[idx];
         if (!act?.type) continue;
         const disc = String(act?.params?.to ?? act?.params?.sourceMessageId ?? act?.params?.orderExternalId ?? act?.params?.orderNumber ?? '').toLowerCase();
         const key = `${idx}:${act.type}:${disc}`;
         if (done.includes(key)) continue; // bereits ausgeführt → überspringen (kein Doppelversand)
+        if (act.type === 'send_email' && (newerMsg > 0 || openStaff > 0)) { skippedOverholt++; continue; } // ggf. überholt/abhängig → nicht serverseitig nachholen
         attempted++;
         try {
           const r: any = await this.approvals.requestExecution(leaCtx as any, { ticketId: a.ticketId!, draftId: a.draftId!, approvalId: a.id, actionType: act.type, idempotencyKey: `srv:${a.id}:${idx}`, actionIndex: idx });
@@ -79,6 +86,7 @@ export class CsSchedulerService {
         } catch { blocked++; }
       }
     }
+    if (skippedOverholt) await this.audit.log(orgId, { actorType: 'system', action: 'execution.server_side_skipped_overholt', entityType: 'approval', summary: `${skippedOverholt} Kundenantwort(en) NICHT serverseitig nachgeholt (neue Nachricht/Mitarbeiterentscheidung/offene Anfrage → ggf. fachlich überholt; regulärer Prozess)` }).catch(() => undefined);
     if (executed || blocked) await this.audit.log(orgId, { actorType: 'system', action: 'execution.server_side_nachhol', entityType: 'approval', summary: `Serverseitige Ausführungs-Absicherung: ${executed} Aktion(en) ausgeführt/idempotent, ${blocked} (noch) blockiert (reguläre Pflichtprüfungen) von ${attempted} geprüft` });
     return { attempted, executed, blocked };
   }
