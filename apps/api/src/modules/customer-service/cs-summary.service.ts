@@ -92,12 +92,23 @@ export class CsSummaryService {
     try {
       const resp = await this.client.messages.create({ model: this.model, max_tokens: 700, system, messages: [{ role: 'user', content: user }] });
       const raw = resp.content.filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n');
-      const jsonMatch = raw.match(/\{[\s\S]*\}/);
-      let text = '';
-      if (jsonMatch) { try { text = String(JSON.parse(jsonMatch[0]).zusammenfassung ?? '').trim(); } catch { text = ''; } }
-      if (!text) text = raw.replace(/^```(json)?|```$/g, '').trim(); // Rückfall: reiner Text ohne JSON-Hülle
+      // Robust entpacken: Modell liefert teils ```json```-Hüllen oder DOPPELT verschachtelte
+      // {"zusammenfassung": "{\"zusammenfassung\": ...}"}-Objekte. Bis zu dreimal die Hülle abtragen.
+      const unwrap = (s: string): string => {
+        let v = (s ?? '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim();
+        for (let i = 0; i < 3; i++) {
+          const m = v.match(/\{[\s\S]*\}/);
+          if (!m) break;
+          try { const p = JSON.parse(m[0]); if (p && typeof p.zusammenfassung === 'string') { v = p.zusammenfassung.trim(); continue; } } catch { /* kein valides JSON */ }
+          break;
+        }
+        return v;
+      };
+      let text = unwrap(raw);
       // Falls das Modell doch Aufzählungszeichen/Überschriften liefert → zu Fließtext glätten.
       text = text.replace(/\r/g, '').replace(/^\s*[-*•]\s*/gm, '').replace(/^#{1,6}\s*/gm, '').replace(/\n{2,}/g, ' ').replace(/\n/g, ' ').replace(/\s{2,}/g, ' ').trim();
+      // Sicherheitsnetz: falls immer noch eine JSON-Hülle übrig ist, nicht speichern.
+      if (/^\{\s*"?zusammenfassung"?\s*:/.test(text)) return { generated: false, reason: 'unparsed_json' };
       if (text.length < 10) return { generated: false, reason: 'empty' };
       await this.prisma.csTicket.update({ where: { id: ticketId }, data: { aiSummary: { text } as any, aiSummaryAt: new Date(), aiSummarySig: sig } });
       return { generated: true };
