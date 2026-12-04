@@ -63,7 +63,15 @@ const CLOSE_REASON: Record<string, string> = {
   answered_by_staff: 'Durch Mitarbeiter beantwortet (Outlook/Hub)',
   age_exceeded_30d: 'Älter als 30 Tage (ausgeschlossen)',
 };
-const DIR_LABEL: Record<string, string> = { inbound: 'Kunde', outbound: 'Gesendet (Bot)', internal: 'Intern/Mitarbeiter' };
+// Nachrichtentyp eindeutig benennen (Punkt 3) — Farbe hat IMMER zusätzlich eine deutsche Beschriftung.
+function msgKind(msg: any): { label: string; cls: string; badge?: string } {
+  if (msg.direction === 'inbound') return { label: 'Eingegangene Kundennachricht', cls: 'border-blue-400/40 bg-blue-500/5' };
+  if (msg.direction === 'outbound') return { label: msg.author === 'staff' ? 'Versendete Mitarbeiterantwort' : 'Versendete Bot-Antwort', cls: 'border-[rgb(var(--color-success))]/45 bg-[rgb(var(--color-success))]/8', badge: 'Versendet' };
+  // internal: Unterart aus dem Betreff ableiten (Weiterleitung / interne E-Mail / Bestellnotiz / Arbeitsanweisung)
+  const s = String(msg.subject ?? '').toLowerCase();
+  const label = s.startsWith('weiterleitung') ? 'Interne Weiterleitung' : s.startsWith('interne e-mail') ? 'Interne E-Mail' : s.startsWith('shopify-bestellnotiz') ? 'Shopify-Bestellnotiz' : msg.author === 'staff' ? 'Interne Arbeitsanweisung' : 'Interne Kommunikation';
+  return { label, cls: 'border-[rgb(var(--color-info))]/40 bg-[rgb(var(--color-info))]/8' };
+}
 
 export default function CsTicketDetailPage() {
   const params = useParams<{ id: string }>();
@@ -195,16 +203,21 @@ export default function CsTicketDetailPage() {
         <CardHeader title="Kommunikationsverlauf" meta={`${t.messages.length} Nachrichten`} />
         <CardBody>
           <div className="flex flex-col gap-2">
-            {t.messages.map((msg) => (
-              <div key={msg.id} className={`rounded-lg border p-3 ${msg.direction === 'inbound' ? 'border-[var(--border-color)] bg-[var(--bg-secondary)]/30' : msg.direction === 'internal' ? 'border-[rgb(var(--color-warning))]/30 bg-[rgb(var(--color-warning))]/5' : 'border-primary-500/30 bg-primary-500/5'}`}>
-                <div className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)] mb-1">
+            {t.messages.map((msg) => {
+              const k = msgKind(msg);
+              return (
+              <div key={msg.id} className={`rounded-lg border p-3 ${k.cls}`}>
+                <div className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)] mb-1 flex-wrap">
                   {msg.author === 'customer' ? <User size={12} /> : msg.author === 'staff' ? <ShieldCheck size={12} /> : <Bot size={12} />}
-                  <span className="font-medium">{DIR_LABEL[msg.direction] ?? msg.author}</span>·<span>{dt(msg.receivedAt ?? msg.createdAt)}</span>
+                  <span className="font-medium text-[var(--text-primary)]">{k.label}</span>
+                  {k.badge && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[rgb(var(--color-success))]/15 text-[rgb(var(--color-success))] font-medium">{k.badge}</span>}
+                  <span>· {dt(msg.receivedAt ?? msg.createdAt)}</span>
+                  {msg.fromAddress && <span className="text-[var(--text-tertiary)]">· von {msg.fromAddress}</span>}
                 </div>
                 {msg.subject && <div className="text-[13px] font-medium text-[var(--text-primary)]">{msg.subject}</div>}
                 <div className="text-[13px] text-[var(--text-primary)] whitespace-pre-wrap">{msg.body}</div>
               </div>
-            ))}
+            ); })}
             {t.messages.length === 0 && <p className="text-[13px] text-[var(--text-tertiary)]">Keine Nachrichten.</p>}
           </div>
         </CardBody>
@@ -221,6 +234,17 @@ export default function CsTicketDetailPage() {
           </CardBody>
         </Card>
       )}
+
+      {/* Technische Details & Prüfprotokolle — standardmäßig eingeklappt (Punkt 4). Alle Informationen
+          bleiben vollständig erhalten und bei Bedarf aufklappbar. Aktuell relevante Blockierungsgründe und
+          offene Aufgaben stehen oben in der Zusammenfassung bzw. im Kommunikationsverlauf. */}
+      <details className="rounded-xl border border-[var(--border-color)] bg-[var(--card-bg)] group">
+        <summary className="cursor-pointer select-none px-4 py-3 text-[14px] font-medium text-[var(--text-secondary)] flex items-center gap-2">
+          <span className="text-[var(--text-tertiary)] group-open:rotate-90 transition-transform">▸</span>
+          Technische Details &amp; Prüfprotokolle
+          <span className="text-[12px] text-[var(--text-tertiary)] font-normal">({t.drafts.length} Entwürfe · {t.approvals.length} Prüfungen · {t.executions.length} Aktionen)</span>
+        </summary>
+        <div className="flex flex-col gap-5 px-1 pb-1 pt-1">
 
       {/* Entwürfe + Versionen */}
       <Card>
@@ -303,6 +327,9 @@ export default function CsTicketDetailPage() {
           )}
         </CardBody>
       </Card>
+
+        </div>
+      </details>
 
       {/* Zusammenfassung des Tickets (Punkt 2) — automatisch aus dem Verlauf, immer aktuell, oberhalb der Mitarbeiteranfragen */}
       {t.summary && (

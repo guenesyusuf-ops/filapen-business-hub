@@ -103,7 +103,7 @@ export interface CsTicket {
   resolvedAt: string | null; createdByName: string | null; createdAt: string; updatedAt: string;
 }
 
-export interface CsMessage { id: string; direction: string; author: string; externalMessageId: string | null; subject: string | null; body: string | null; attachments: any; receivedAt: string | null; createdAt: string; }
+export interface CsMessage { id: string; direction: string; author: string; externalMessageId: string | null; fromAddress: string | null; subject: string | null; body: string | null; attachments: any; receivedAt: string | null; createdAt: string; }
 export interface CsDraft { id: string; draftGroupId: string; versionNum: number; customerMessageId: string | null; subject: string | null; body: string | null; recipients: any; attachments: any; plannedActions: any; knowledgeRefs: any; checksum: string; status: string; createdByBotId: string | null; createdAt: string; }
 export interface CsApproval { id: string; draftId: string; draftGroupId: string; draftVersionNum: number; decision: string; checksum: string | null; approvedActions: any; reviewedKnowledge: any; requiredConditions: any; reviewerBotRole: string | null; correctionNotes: string | null; valid: boolean; invalidatedReason: string | null; usedAt: string | null; createdAt: string; kcReleaseSig?: string | null; waitExemption?: boolean; waitExemptionReason?: string | null; }
 export interface CsExecution { id: string; approvalId: string | null; idempotencyKey: string; actionType: string; status: string; simulated: boolean; detail: any; createdAt: string; completedAt: string | null; }
