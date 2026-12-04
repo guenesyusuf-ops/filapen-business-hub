@@ -224,7 +224,7 @@ export class CsLeaController {
 
   /** Freigegebene Aktion anfordern — läuft durch die serverseitige Freigabekontrolle (Gate). */
   @Post('execute')
-  async execute(@Headers('authorization') a: string, @Body() body: { ticketId: string; draftId: string; approvalId?: string; actionType: string; idempotencyKey: string }) {
+  async execute(@Headers('authorization') a: string, @Body() body: { ticketId: string; draftId: string; approvalId?: string; actionType: string; idempotencyKey: string; actionIndex?: number }) {
     const c = await this.ctx(a);
     this.botAuth.assertScope(c, 'action:request');
     return this.approvals.requestExecution(c, body);

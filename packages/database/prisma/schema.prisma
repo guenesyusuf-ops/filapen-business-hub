@@ -6024,6 +6024,11 @@ model CsApproval {
   // (→ Status „Wartet auf Kunde"). false/null = Zwischenbescheid/kein Kundenhandeln nötig → der nächste
   // Schritt liegt bei uns (NICHT „Wartet auf Kunde"). Von Grokbot bei der Freigabe gesetzt.
   awaitsCustomer    Boolean?  @map("awaits_customer")
+  // Pro-Aktion-Ausführung bei Mehrfach-Freigaben: Liste der bereits ausgeführten Aktions-Schlüssel
+  // (index:typ:empfänger). Eine Freigabe mit mehreren approvedActions wird erst als vollständig
+  // verbraucht (usedAt) markiert, wenn ALLE Aktionen ausgeführt sind. Verhindert, dass die Ausführung
+  // der ersten Aktion die übrigen blockiert, und dass dieselbe Aktion doppelt ausgeführt wird.
+  executedActions   Json?     @map("executed_actions")
   valid             Boolean   @default(true)
   invalidatedReason String?   @map("invalidated_reason") @db.VarChar(120)
   usedAt            DateTime? @map("used_at") @db.Timestamptz

@@ -117,6 +117,24 @@ export class CsApprovalService {
     return (await computeKcReleaseSignature(this.prisma, orgId)).signature;
   }
 
+  /** Eindeutiger Schlüssel einer freigegebenen EINZELaktion (für Pro-Aktion-Ausführung bei Mehrfach-Freigaben). */
+  private actionKeyOf(idx: number, act: any): string {
+    const disc = String(act?.params?.to ?? act?.params?.sourceMessageId ?? act?.params?.orderExternalId ?? act?.params?.orderNumber ?? '').toLowerCase();
+    return `${idx}:${act?.type ?? ''}:${disc}`;
+  }
+
+  /**
+   * Markiert EINE freigegebene Aktion als ausgeführt (Mehrfach-Freigaben). Setzt usedAt ERST, wenn ALLE
+   * Aktionen der Freigabe ausgeführt sind → die Ausführung der ersten Aktion blockiert die übrigen nicht.
+   */
+  private async markActionExecuted(orgId: string, approvalId: string, actionKey: string, totalActions: number): Promise<boolean> {
+    const cur = await this.prisma.csApproval.findFirst({ where: { id: approvalId, orgId }, select: { executedActions: true } });
+    const keys = new Set<string>([...(Array.isArray(cur?.executedActions) ? (cur!.executedActions as string[]) : []), actionKey]);
+    const fully = keys.size >= Math.max(totalActions, 1);
+    await this.prisma.csApproval.update({ where: { id: approvalId }, data: { executedActions: [...keys] as any, ...(fully ? { usedAt: new Date() } : {}) } }).catch(() => undefined);
+    return fully;
+  }
+
   /** Prüft serverseitig, ob eine strukturierte Pflichtbedingung erfüllt ist. */
   private async conditionMet(orgId: string, ticketId: string, c: any): Promise<boolean> {
     if (!c || typeof c !== 'object') return false;
@@ -381,19 +399,21 @@ export class CsApprovalService {
   private async executeInternalEmailAction(
     bot: CsBotContext,
     input: { ticketId: string; draftId: string; actionType: string; idempotencyKey: string },
-    ctx: { ticket: any; draft: any; approval: any; settings: any; execId: string; checks: Record<string, boolean> },
+    ctx: { ticket: any; draft: any; approval: any; settings: any; execId: string; checks: Record<string, boolean>; targetAct?: any; actionKey?: string; totalActions?: number },
   ): Promise<any> {
-    const { ticket, draft, approval, settings, execId, checks } = ctx;
+    const { ticket, draft, approval, settings, execId, checks, targetAct, actionKey, totalActions } = ctx;
     const block = async (reason: string) => {
       await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'blocked', simulated: true, detail: { reason, internal: true, checks }, completedAt: new Date() } }).catch(() => undefined);
       await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.blocked', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: reason });
       return { allowed: false, reason, checks, executionId: execId };
     };
 
+    // KONKRETE Einzelaktion (per actionIndex bestimmt) — NICHT nur die erste passende; so werden bei
+    // mehreren gleichartigen Aktionen (z. B. zwei interne E-Mails an verschiedene Empfänger) beide erfasst.
     const approvedActions = Array.isArray(approval.approvedActions) ? (approval.approvedActions as any[]) : [];
-    const act = approvedActions.find((a) => a?.type === input.actionType) ?? null;
-    checks.actionApproved = !!act;
-    if (!act) return block('aktion_nicht_freigegeben');
+    const act = targetAct ?? approvedActions.find((a) => a?.type === input.actionType) ?? null;
+    checks.actionApproved = !!act && act.type === input.actionType;
+    if (!act || act.type !== input.actionType) return block('aktion_nicht_freigegeben');
 
     const to = String(act?.params?.to ?? (Array.isArray(draft.recipients) ? draft.recipients[0] : '') ?? '').trim();
     checks.recipientPresent = to.length > 0;
@@ -406,9 +426,10 @@ export class CsApprovalService {
     checks.operatingModeAllows = settings?.mode === 'test' || settings?.mode === 'production';
     if (!checks.operatingModeAllows) return block('einrichtungsmodus_kein_versand');
 
-    const consume = await this.prisma.csApproval.updateMany({ where: { id: approval.id, valid: true, usedAt: null }, data: { usedAt: new Date() } });
-    checks.approvalNotUsed = consume.count === 1;
-    if (!checks.approvalNotUsed) return block('freigabe_bereits_verwendet');
+    // Pro-Aktion-Ausführung: KEINE Sperre der gesamten Freigabe mehr. Die Doppelausführungs-Sicherung
+    // je Einzelaktion erfolgt über die Idempotenz (eindeutiger idempotencyKey) + den actionKey in
+    // executedActions (oben geprüft). Nach erfolgreichem Versand wird die Aktion markiert (markActionExecuted).
+    checks.approvalNotUsed = true;
 
     const isProd = settings?.mode === 'production';
     const canReal = isProd && ticket.simulated === false && this.outlook.appConfigured();
@@ -429,7 +450,7 @@ export class CsApprovalService {
           actionResult = { internal: true, to, subject };
         } else {
           const sourceMessageId = String(act?.params?.sourceMessageId ?? act?.params?.messageId ?? '').trim();
-          if (!sourceMessageId) { await this.prisma.csApproval.updateMany({ where: { id: approval.id }, data: { usedAt: null } }).catch(() => undefined); return block('weiterleitung_quelle_fehlt'); }
+          if (!sourceMessageId) return block('weiterleitung_quelle_fehlt');
           const r = await this.outlook.forwardMessage(bot.orgId, fromMailbox, sourceMessageId, to, bodyText);
           if (!r.sent) {
             if (r.unclear) { await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'unknown', simulated: false, approvalId: approval.id, detail: { reason: 'versandergebnis_unklar', error: r.error, internal: true, checks }, completedAt: new Date() } }); return { allowed: false, unclear: true, reason: 'versandergebnis_unklar', executionId: execId, checks }; }
@@ -448,10 +469,11 @@ export class CsApprovalService {
       actionResult = { internal: true, to, subject, simulatedOnly: true };
     }
 
-    await this.prisma.$transaction([
-      this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated, approvalId: approval.id, detail: { reason: simulated ? 'intern_simuliert' : 'intern_ausgefuehrt', internal: true, actionType: input.actionType, to, result: actionResult, checks }, completedAt: new Date() } }),
-      this.prisma.csDraft.update({ where: { id: draft.id }, data: { status: 'sent' } }),
-    ]);
+    // Einzelaktion als ausgeführt markieren; Entwurf erst auf 'sent' setzen, wenn ALLE Aktionen der
+    // Freigabe erledigt sind (sonst würde die zweite Aktion an der Prüfung „Entwurf unverändert" scheitern).
+    const fullyDone = await this.markActionExecuted(bot.orgId, approval.id, actionKey ?? `0:${input.actionType}:`, totalActions ?? 1);
+    await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated, approvalId: approval.id, detail: { reason: simulated ? 'intern_simuliert' : 'intern_ausgefuehrt', internal: true, actionType: input.actionType, to, actionKey, result: actionResult, checks }, completedAt: new Date() } });
+    if (fullyDone) await this.prisma.csDraft.update({ where: { id: draft.id }, data: { status: 'sent' } }).catch(() => undefined);
     await this.prisma.csTicketMessage.create({ data: { orgId: bot.orgId, ticketId: input.ticketId, direction: 'internal', author: 'bot', fromAddress: fromMailbox, subject: `${input.actionType === 'forward_email' ? 'Weiterleitung' : 'Interne E-Mail'} an ${to}: ${subject}`.slice(0, 500), body: bodyText, receivedAt: new Date() } }).catch(() => undefined);
     await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: simulated ? 'execution.internal_simulated' : 'execution.internal_sent', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: `${input.actionType} → ${to} ${simulated ? '(simuliert)' : '(versendet)'}`, metadata: { internal: true, to, actionType: input.actionType } });
     return { allowed: true, simulated, internal: true, executionId: execId, checks };
@@ -466,9 +488,9 @@ export class CsApprovalService {
   private async executeOrderNoteAction(
     bot: CsBotContext,
     input: { ticketId: string; draftId: string; actionType: string; idempotencyKey: string },
-    ctx: { ticket: any; draft: any; approval: any; settings: any; execId: string; checks: Record<string, boolean> },
+    ctx: { ticket: any; draft: any; approval: any; settings: any; execId: string; checks: Record<string, boolean>; targetAct?: any; actionKey?: string; totalActions?: number },
   ): Promise<any> {
-    const { ticket, draft, approval, settings, execId, checks } = ctx;
+    const { ticket, draft, approval, settings, execId, checks, targetAct, actionKey, totalActions } = ctx;
     const block = async (reason: string) => {
       await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'blocked', simulated: true, detail: { reason, orderNote: true, checks }, completedAt: new Date() } }).catch(() => undefined);
       await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.blocked', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: reason });
@@ -476,9 +498,9 @@ export class CsApprovalService {
     };
 
     const approvedActions = Array.isArray(approval.approvedActions) ? (approval.approvedActions as any[]) : [];
-    const act = approvedActions.find((a) => a?.type === 'shopify_add_order_note') ?? null;
-    checks.actionApproved = !!act;
-    if (!act) return block('aktion_nicht_freigegeben');
+    const act = targetAct ?? approvedActions.find((a) => a?.type === 'shopify_add_order_note') ?? null;
+    checks.actionApproved = !!act && act.type === 'shopify_add_order_note';
+    if (!act || act.type !== 'shopify_add_order_note') return block('aktion_nicht_freigegeben');
 
     const description = String(act?.params?.text ?? act?.params?.note ?? act?.params?.description ?? '').trim();
     checks.noteTextPresent = description.length > 0;
@@ -503,9 +525,8 @@ export class CsApprovalService {
     checks.orderNotesEnabled = settings?.shopifyOrderNotesEnabled === true;
     if (settings?.mode === 'production' && !checks.orderNotesEnabled) return block('bestellnotizen_deaktiviert');
 
-    const consume = await this.prisma.csApproval.updateMany({ where: { id: approval.id, valid: true, usedAt: null }, data: { usedAt: new Date() } });
-    checks.approvalNotUsed = consume.count === 1;
-    if (!checks.approvalNotUsed) return block('freigabe_bereits_verwendet');
+    // Pro-Aktion-Ausführung: Freigabe nicht pauschal sperren (Doppelschutz über idempotencyKey + actionKey).
+    checks.approvalNotUsed = true;
 
     // Eintrag aufbauen: Datum/Uhrzeit · „Lea – Filapen Kundenservice" · Ticketnummer · Beschreibung · Dublettenmarker.
     const now = new Date();
@@ -519,7 +540,7 @@ export class CsApprovalService {
     if (canReal) {
       const hasScope = await this.shopify.hasWriteOrders(bot.orgId).catch(() => false);
       checks.writeOrdersScope = hasScope;
-      if (!hasScope) { await this.prisma.csApproval.updateMany({ where: { id: approval.id }, data: { usedAt: null } }).catch(() => undefined); return block('write_orders_scope_fehlt'); }
+      if (!hasScope) return block('write_orders_scope_fehlt');
       const r = await this.shopify.addOrderNote(bot.orgId, orderExternalId, { marker, text }, { botId: bot.botId, name: bot.name });
       if (!r.ok) {
         await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'failed', simulated: false, approvalId: approval.id, detail: { reason: r.scopeMissing ? 'write_orders_scope_fehlt' : 'bestellnotiz_fehlgeschlagen', error: r.error, orderNote: true, orderExternalId, checks }, completedAt: new Date() } });
@@ -532,7 +553,8 @@ export class CsApprovalService {
       result = { orderExternalId, simulatedOnly: true };
     }
 
-    await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated, approvalId: approval.id, detail: { reason: simulated ? 'bestellnotiz_simuliert' : 'bestellnotiz_ergaenzt', orderNote: true, actionType: input.actionType, orderExternalId, result, checks }, completedAt: new Date() } });
+    await this.markActionExecuted(bot.orgId, approval.id, actionKey ?? `0:shopify_add_order_note:`, totalActions ?? 1);
+    await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated, approvalId: approval.id, detail: { reason: simulated ? 'bestellnotiz_simuliert' : 'bestellnotiz_ergaenzt', orderNote: true, actionType: input.actionType, orderExternalId, actionKey, result, checks }, completedAt: new Date() } });
     // Interner Verlaufseintrag (KEINE Kundenantwort): dokumentiert die Notiz im Ticketverlauf.
     await this.prisma.csTicketMessage.create({ data: { orgId: bot.orgId, ticketId: input.ticketId, direction: 'internal', author: 'bot', fromAddress: 'shopify', subject: `Shopify-Bestellnotiz (Bestellung ${orderExternalId})${simulated ? ' — simuliert' : ''}`.slice(0, 500), body: text, receivedAt: new Date() } }).catch(() => undefined);
     await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: simulated ? 'execution.order_note_simulated' : 'execution.order_note_added', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: `Bestellnotiz ${simulated ? 'simuliert' : 'ergänzt'} (Bestellung ${orderExternalId})`, metadata: { orderNote: true, orderExternalId } });
@@ -546,7 +568,7 @@ export class CsApprovalService {
    */
   async requestExecution(
     bot: CsBotContext,
-    input: { ticketId: string; draftId: string; approvalId?: string; actionType: string; idempotencyKey: string },
+    input: { ticketId: string; draftId: string; approvalId?: string; actionType: string; idempotencyKey: string; actionIndex?: number },
   ) {
     if (!input.idempotencyKey?.trim()) throw new BadRequestException('idempotencyKey erforderlich');
     if (!input.actionType?.trim()) throw new BadRequestException('actionType erforderlich');
@@ -607,11 +629,26 @@ export class CsApprovalService {
     checks.ticketDraftMatch = !!draft && draft.ticketId === input.ticketId;
     if (!checks.ticketExists || !checks.draftExists || !checks.ticketDraftMatch) return block('ticket_draft_mismatch', checks);
 
-    // 4. Authentifizierte, gültige Grokbot-Freigabe (keine Selbstfreigabe)
+    // 4. Authentifizierte, gültige Grokbot-Freigabe (keine Selbstfreigabe).
+    // PRO-AKTION-AUSFÜHRUNG (Mehrfach-Freigaben): nicht mehr die GANZE Freigabe über usedAt sperren, sondern
+    // die konkrete Einzelaktion. Die Zielaktion wird über actionIndex (sonst erste passende nach Typ) bestimmt.
     checks.approvalExists = !!approval;
-    checks.approvalValid = !!approval && approval.valid && approval.usedAt === null;
+    checks.approvalValid = !!approval && approval.valid;
     checks.reviewerIsGrokbot = !!approval && approval.reviewerBotRole === 'grokbot' && approval.reviewerBotId !== draft!.createdByBotId;
     if (!checks.approvalExists || !checks.approvalValid || !checks.reviewerIsGrokbot) return block('keine_gueltige_grokbot_freigabe', checks);
+    const allApprovedActions = Array.isArray(approval!.approvedActions) ? (approval!.approvedActions as any[]) : [];
+    const actIdx = (typeof input.actionIndex === 'number' && input.actionIndex >= 0 && input.actionIndex < allApprovedActions.length)
+      ? input.actionIndex
+      : allApprovedActions.findIndex((a) => a?.type === input.actionType);
+    const targetAct = actIdx >= 0 ? allApprovedActions[actIdx] : null;
+    const actionKey = targetAct ? this.actionKeyOf(actIdx, targetAct) : `0:${input.actionType}:`;
+    const totalActions = Math.max(allApprovedActions.length, 1);
+    const execedKeys: string[] = Array.isArray((approval as any)?.executedActions) ? ((approval as any).executedActions as string[]) : [];
+    // Diese EINZELaktion bereits ausgeführt? → idempotent, NICHT erneut ausführen (kein Doppelversand).
+    if (execedKeys.includes(actionKey)) {
+      await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated: true, approvalId: approval!.id, detail: { reason: 'aktion_bereits_ausgefuehrt', actionKey, checks }, completedAt: new Date() } }).catch(() => undefined);
+      return { allowed: true, idempotent: true, alreadyExecuted: true, actionKey, executionId: execId, checks };
+    }
 
     // 3. Entwurfsversion unverändert (freigegebener Entwurf ist noch der aktuelle)
     checks.draftVersionUnchanged = draft!.status === 'approved' && approval!.draftId === draft!.id;
@@ -632,7 +669,7 @@ export class CsApprovalService {
     // Verbrauch), ABER ohne kundenspezifische Prüfungen (Wartezeit, Doppelantwort-Schutz, Thread-Pre-Send,
     // Altersgrenze, neue Kundennachricht) — und zählen NIEMALS als Kundenantwort.
     if (INTERNAL_EMAIL_ACTIONS.has(input.actionType)) {
-      return await this.executeInternalEmailAction(bot, input, { ticket: ticket!, draft: draft!, approval: approval!, settings, execId, checks });
+      return await this.executeInternalEmailAction(bot, input, { ticket: ticket!, draft: draft!, approval: approval!, settings, execId, checks, targetAct, actionKey, totalActions });
     }
 
     // SHOPIFY-BESTELLNOTIZ (shopify_add_order_note): KEINE Kundenaktion, sondern eine Dokumentation im
@@ -640,7 +677,7 @@ export class CsApprovalService {
     // einmaliger Verbrauch), aber mit EIGENEM Aktivierungsschalter und ohne kundenspezifische Prüfungen.
     // Zählt NIEMALS als Kundenantwort.
     if (input.actionType === 'shopify_add_order_note') {
-      return await this.executeOrderNoteAction(bot, input, { ticket: ticket!, draft: draft!, approval: approval!, settings, execId, checks });
+      return await this.executeOrderNoteAction(bot, input, { ticket: ticket!, draft: draft!, approval: approval!, settings, execId, checks, targetAct, actionKey, totalActions });
     }
 
     // 5. Keine neue Kundennachricht seit der Freigabe
@@ -821,13 +858,12 @@ export class CsApprovalService {
     }
     const realEffect = realPlan !== null;
 
-    // 7./8. Freigabe noch gültig und NICHT verwendet → atomar verbrauchen (Compare-and-Set).
-    // Verbrauch VOR der Aktion = Schutz gegen doppelte/parallele Ausführung (zusätzlich zur
-    // Idempotenz über idempotencyKey). Ein fehlgeschlagener Produktivversuch gibt die Freigabe
-    // NICHT wieder frei (verhindert unbeabsichtigte Wiederholung) — Wiederaufnahme nur via Neufreigabe.
-    const consume = await this.prisma.csApproval.updateMany({ where: { id: approval!.id, valid: true, usedAt: null }, data: { usedAt: new Date() } });
-    checks.approvalNotUsed = consume.count === 1;
-    if (!checks.approvalNotUsed) return block('freigabe_bereits_verwendet', checks);
+    // 7./8. Doppel-/Parallelausführungs-Schutz: PRO AKTION. Diese Einzelaktion wurde oben bereits gegen
+    // executedActions geprüft (idempotent, falls schon erfolgt). Der zusätzliche RACE-SICHERE Schutz gegen
+    // doppelte KUNDENANTWORTEN erfolgt unten über den concernKey-Claim (uq_cs_answer_once). Die Freigabe wird
+    // NICHT mehr pauschal über usedAt gesperrt (sonst blieben weitere freigegebene Aktionen unausgeführt);
+    // usedAt wird erst nach der LETZTEN Aktion gesetzt (markActionExecuted).
+    checks.approvalNotUsed = true;
 
     const exemptionUsed = waitExemptionApplies && !checks.waitElapsed;
 
@@ -847,12 +883,9 @@ export class CsApprovalService {
             try {
               await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'sending', simulated: false, concernKey } });
             } catch {
-              // FT-0258: Die Freigabe wurde oben bereits atomar VERBRAUCHT (usedAt gesetzt), doch der
-              // parallele Anliegens-Claim unterlag → es wurde NICHTS versendet. Freigabe wieder freigeben,
-              // damit sie nicht „verbraucht trotz blockierter Ausführung" hängt. Doppelversand bleibt
-              // ausgeschlossen: beim nächsten Versuch greift der Doppelantwort-Schutz (noDuplicateAnswer)
-              // VOR dem erneuten Verbrauch.
-              await this.prisma.csApproval.updateMany({ where: { id: approval!.id, usedAt: { not: null } }, data: { usedAt: null } }).catch(() => undefined);
+              // Paralleler Anliegens-Claim unterlag → es wurde NICHTS versendet. Die Freigabe wurde NICHT
+              // verbraucht (Pro-Aktion-Modell markiert erst nach Erfolg), daher nichts freizugeben.
+              // Doppelversand bleibt ausgeschlossen (concernKey-Claim + executedActions).
               await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'blocked', simulated: true, detail: { reason: 'anliegen_ggf_bereits_beantwortet', race: true, checks }, completedAt: new Date() } }).catch(() => undefined);
               await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.blocked', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: 'anliegen_ggf_bereits_beantwortet (parallel) — Freigabe wieder freigegeben' });
               return { allowed: false, reason: 'anliegen_ggf_bereits_beantwortet', race: true, executionId: execId, checks };
@@ -914,9 +947,13 @@ export class CsApprovalService {
         finalStatus = 'in_progress'; finalAssignee = 'lea';
       }
     }
+    // Einzelaktion als ausgeführt markieren (usedAt wird erst bei der letzten Aktion gesetzt). Entwurf nur
+    // dann auf 'sent' setzen, wenn ALLE Aktionen der Freigabe erledigt sind (sonst scheiterte eine
+    // nachfolgende Aktion an „Entwurf unverändert").
+    const fullyDone = await this.markActionExecuted(bot.orgId, approval!.id, actionKey, totalActions);
     await this.prisma.$transaction([
-      this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated, approvalId: approval!.id, detail: { reason: effectReason, realEffect, result: actionResult, waitExemption: exemptionUsed, waitExemptionReason: exemptionUsed ? approval!.waitExemptionReason : null, checks }, completedAt: new Date() } }),
-      this.prisma.csDraft.update({ where: { id: draft!.id }, data: { status: 'sent' } }),
+      this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated, approvalId: approval!.id, detail: { reason: effectReason, realEffect, result: actionResult, actionKey, waitExemption: exemptionUsed, waitExemptionReason: exemptionUsed ? approval!.waitExemptionReason : null, checks }, completedAt: new Date() } }),
+      ...(fullyDone ? [this.prisma.csDraft.update({ where: { id: draft!.id }, data: { status: 'sent' } })] : []),
       ...(finalStatus ? [this.prisma.csTicket.update({ where: { id: input.ticketId }, data: { status: finalStatus, assignee: finalAssignee, ...(finalStatus === 'resolved' ? { resolvedAt: new Date(), resolvedReason: finalResolvedReason } : {}) } })] : []),
     ]);
 
