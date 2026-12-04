@@ -248,6 +248,7 @@ export class CsSchedulerService {
       JOIN cs_audit_logs a ON a.entity_id = t.id AND a.action = 'ticket.closed_no_reply'
       WHERE t.org_id = ${orgId}::uuid AND t.status NOT IN ('resolved','age_excluded')
         AND NOT EXISTS (SELECT 1 FROM cs_ticket_messages m WHERE m.ticket_id = t.id AND m.direction = 'inbound' AND m.created_at > a.created_at)
+        AND NOT EXISTS (SELECT 1 FROM cs_staff_requests s WHERE s.ticket_id = t.id AND s.status = 'open')
       LIMIT 200`;
     let closedNoReply = 0;
     for (const r of noReply) {
@@ -261,6 +262,7 @@ export class CsSchedulerService {
       JOIN cs_executions e ON e.ticket_id = d.ticket_id AND e.action_type = 'send_email' AND e.status = 'succeeded'
       WHERE t.org_id = ${orgId}::uuid AND t.status NOT IN ('resolved','age_excluded') AND t.id <> d.ticket_id
         AND NOT EXISTS (SELECT 1 FROM cs_ticket_messages m WHERE m.ticket_id = t.id AND m.direction = 'inbound' AND m.created_at > COALESCE(e.completed_at, e.created_at))
+        AND NOT EXISTS (SELECT 1 FROM cs_staff_requests s WHERE s.ticket_id = t.id AND s.status = 'open')
       LIMIT 200`;
     let closedCovered = 0;
     for (const r of covered) {
