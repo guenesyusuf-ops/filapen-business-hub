@@ -96,6 +96,9 @@ export class CsSchedulerService {
     // Selbstheilung: Tickets, die ohne prüfbaren Entwurf in 'Wartet auf Grokbot/Versand' hängen,
     // aber bereits erfolgreich beantwortet wurden → korrekten Status wiederherstellen.
     const reconciled = await this.reconcileStuckTickets(orgId).catch(() => ({ reconciled: 0 }));
+    // Status & Zuständigkeit aktiver Tickets konsistent daraus ableiten, wer als Nächstes handeln muss
+    // (behebt „Wartet auf Kunde trotz offener Mitarbeiteranfrage" und veraltete Grokbot-Zuständigkeit).
+    const stateReconciled = await this.reconcileTicketStatesAndAssignees(orgId).catch(() => ({ statusFixed: 0, assigneeFixed: 0 }));
     const outboundBackfill = await this.backfillOutboundMessages(orgId).catch(() => ({ created: 0, candidates: 0 }));
     // Kundenanhänge aktiver Tickets aus Outlook nachladen (Bilder/Videos/PDFs/CID), privat in R2.
     const attachments = await this.attachments.backfill(orgId, { max: 15 }).catch(() => ({ messagesChecked: 0, imported: 0 }));
@@ -104,7 +107,7 @@ export class CsSchedulerService {
     const pumpLea = await this.orchestrator.pumpRole(orgId, 'lea').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const pumpGrok = await this.orchestrator.pumpRole(orgId, 'grokbot').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, contactFix, recoveredMsgs, autoClosed, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
+    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, contactFix, recoveredMsgs, autoClosed, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, stateReconciled, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
   }
 
   /**
@@ -265,6 +268,52 @@ export class CsSchedulerService {
     }
     if (closedNoReply || closedCovered) await this.audit.log(orgId, { actorType: 'system', action: 'ticket.auto_closed_verified', entityType: 'ticket', summary: `Verifizierter Auto-Abschluss: ${closedNoReply}× No-Reply (Grokbot-freigegeben), ${closedCovered}× durch versendete gemeinsame Antwort abgedeckt` });
     return { closedCovered, closedNoReply };
+  }
+
+  /**
+   * STATUS- & ZUSTÄNDIGKEITSLOGIK (Punkt 10/11/12/13): Status und Zuständigkeit AKTIVER Tickets
+   * konsistent daraus ableiten, WER ALS NÄCHSTES handeln muss. Prioritätskette (operative Blocker zuerst):
+   *   offene Mitarbeiteranfrage → wartet auf Kris/GF/Lager · eingereichter Entwurf in QC → wartet auf Grokbot ·
+   *   gültige unbenutzte Freigabe → Versand ausstehend (Lea) · tatsächlich versendete Antwort → wartet auf Kunde ·
+   *   sonst → Neu/In Bearbeitung (Lea). Sonderzustände 'blocked'/'revision_required' bleiben erhalten.
+   * Ändert NUR Status/Zuständigkeit nicht-terminaler Tickets — niemals resolved/age_excluded/template_created,
+   * KEINE Schließung, KEINE Reaktivierung, keine Kundenantwort. Behebt u. a. „Wartet auf Kunde trotz offener
+   * Mitarbeiteranfrage" und „Grokbot zuständig trotz erledigter QC" (z. B. FT-0024).
+   */
+  async reconcileTicketStatesAndAssignees(orgId: string): Promise<{ statusFixed: number; assigneeFixed: number }> {
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; status: string; assignee: string | null; open_staff: string | null; has_submitted: boolean; has_valid_approval: boolean; has_send: boolean }>>`
+      SELECT t.id, t.status, t.assignee,
+        (SELECT s.assignee FROM cs_staff_requests s WHERE s.ticket_id = t.id AND s.status = 'open' ORDER BY s.created_at ASC LIMIT 1) AS open_staff,
+        EXISTS (SELECT 1 FROM cs_drafts d WHERE d.ticket_id = t.id AND d.status = 'submitted') AS has_submitted,
+        EXISTS (SELECT 1 FROM cs_approvals a WHERE a.ticket_id = t.id AND a.decision = 'approved' AND a.valid = true AND a.used_at IS NULL) AS has_valid_approval,
+        EXISTS (SELECT 1 FROM cs_executions e WHERE e.ticket_id = t.id AND e.action_type = 'send_email' AND e.status = 'succeeded') AS has_send
+      FROM cs_tickets t
+      WHERE t.org_id = ${orgId}::uuid
+        AND t.status NOT IN ('resolved','age_excluded','template_created')
+      LIMIT 2000`;
+    let statusFixed = 0; let assigneeFixed = 0;
+    for (const f of rows) {
+      let tgtStatus: string | null = null; let tgtAssignee: string | null | undefined;
+      if (f.open_staff) {
+        const a = f.open_staff.toLowerCase();
+        if (a === 'kris') { tgtStatus = 'waiting_for_kris'; tgtAssignee = 'kris'; }
+        else if (a === 'yusuf' || a === 'gf' || a === 'geschaeftsfuehrung' || a === 'geschäftsführung') { tgtStatus = 'waiting_for_yusuf'; tgtAssignee = 'yusuf'; }
+        else if (a === 'lager' || a === 'lager@filapen.de') { tgtStatus = 'waiting_for_lager'; tgtAssignee = 'lager'; }
+        // unbekannter Zuständiger → Status nicht erzwingen (keine Änderung in dieser Runde)
+      } else if (f.has_submitted) { tgtStatus = 'waiting_for_review'; tgtAssignee = 'grokbot'; }
+      else if (f.has_valid_approval) { tgtStatus = 'waiting_for_send'; tgtAssignee = 'lea'; }
+      else if (f.has_send) { tgtStatus = 'waiting_for_customer'; tgtAssignee = null; }
+      else if (f.status !== 'blocked' && f.status !== 'revision_required') { tgtStatus = f.status === 'new' ? 'new' : 'in_progress'; tgtAssignee = 'lea'; }
+      if (!tgtStatus) continue;
+      const statusChanged = tgtStatus !== f.status;
+      const assigneeChanged = tgtAssignee !== undefined && (tgtAssignee ?? null) !== (f.assignee ?? null);
+      if (!statusChanged && !assigneeChanged) continue;
+      await this.prisma.csTicket.update({ where: { id: f.id }, data: { ...(statusChanged ? { status: tgtStatus } : {}), ...(assigneeChanged ? { assignee: tgtAssignee ?? null } : {}) } }).catch(() => undefined);
+      if (statusChanged) statusFixed++;
+      if (assigneeChanged) assigneeFixed++;
+    }
+    if (statusFixed || assigneeFixed) await this.audit.log(orgId, { actorType: 'system', action: 'ticket.state_reconciled', entityType: 'ticket', summary: `Status/Zuständigkeit konsistent abgeleitet: ${statusFixed} Status, ${assigneeFixed} Zuständigkeiten korrigiert (wer handelt als Nächstes)` });
+    return { statusFixed, assigneeFixed };
   }
 
   /**

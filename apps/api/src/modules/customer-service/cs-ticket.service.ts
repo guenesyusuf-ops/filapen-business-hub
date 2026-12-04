@@ -5,7 +5,8 @@ import { ticketAgeCutoff, isTechnicalSender } from './cs-wait.util';
 
 const STATUSES = [
   'new', 'in_progress', 'waiting_for_review', 'revision_required', 'approved',
-  'waiting_for_send', 'waiting_for_customer', 'waiting_for_yusuf', 'waiting_for_kris', 'blocked', 'resolved',
+  'waiting_for_send', 'waiting_for_customer', 'waiting_for_yusuf', 'waiting_for_kris', 'waiting_for_lager',
+  'template_created', 'blocked', 'resolved', 'age_excluded',
 ];
 
 export interface InboundInput {
@@ -326,11 +327,11 @@ export class CsTicketService {
     } else if (filter.status === 'tech_error') {
       const errRows = await this.prisma.$queryRaw<Array<{ ticket_id: string }>>`SELECT DISTINCT ticket_id FROM cs_executions WHERE org_id = ${orgId}::uuid AND status IN ('failed','unknown') AND ticket_id IS NOT NULL`;
       where.id = { in: errRows.map((r) => r.ticket_id) };
-    } else if (filter.status === 'waiting_for_kris' || filter.status === 'waiting_for_yusuf') {
+    } else if (filter.status === 'waiting_for_kris' || filter.status === 'waiting_for_yusuf' || filter.status === 'waiting_for_lager') {
       // Sichtbarkeit offener Mitarbeiteranfragen: ein Ticket erscheint hier, wenn sein Status so ist
       // ODER eine OFFENE Mitarbeiteranfrage für diese Person existiert — unabhängig davon, wie der
       // Ticketstatus inzwischen weitergezogen ist (Entwurf/Prüfung/Versand).
-      const who = filter.status === 'waiting_for_kris' ? 'kris' : 'yusuf';
+      const who = filter.status === 'waiting_for_kris' ? 'kris' : filter.status === 'waiting_for_lager' ? 'lager' : 'yusuf';
       const srRows = await this.prisma.$queryRaw<Array<{ ticket_id: string }>>`SELECT DISTINCT ticket_id FROM cs_staff_requests WHERE org_id = ${orgId}::uuid AND status='open' AND assignee=${who} AND ticket_id IS NOT NULL`;
       where.OR = [{ status: filter.status }, { id: { in: srRows.map((r) => r.ticket_id) } }];
     } else if (filter.status === 'staff_open') {

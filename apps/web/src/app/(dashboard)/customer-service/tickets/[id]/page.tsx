@@ -53,7 +53,7 @@ function AttachmentItem({ att }: { att: CsAttachment }) {
 
 const TONE: Record<CsTicketStatus, 'ok' | 'warn' | 'crit' | 'neutral' | 'info'> = {
   new: 'info', in_progress: 'info', waiting_for_review: 'warn', revision_required: 'warn', approved: 'ok',
-  waiting_for_send: 'warn', waiting_for_customer: 'neutral', waiting_for_yusuf: 'warn', waiting_for_kris: 'warn', blocked: 'crit', resolved: 'ok', age_excluded: 'neutral',
+  waiting_for_send: 'warn', waiting_for_customer: 'neutral', waiting_for_yusuf: 'warn', waiting_for_kris: 'warn', waiting_for_lager: 'warn', template_created: 'warn', blocked: 'crit', resolved: 'ok', age_excluded: 'neutral',
 };
 const DEC_TONE: Record<string, 'ok' | 'warn' | 'crit' | 'neutral'> = { approved: 'ok', revision_required: 'warn', escalate_kris: 'warn', escalate_yusuf: 'warn', blocked: 'crit' };
 const dt = (d: string | null) => (d ? new Date(d).toLocaleString('de-DE') : '—');
