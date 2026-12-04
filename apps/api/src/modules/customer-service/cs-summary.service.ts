@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHash } from 'crypto';
 import Anthropic from '@anthropic-ai/sdk';
+import OpenAI from 'openai';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuditService } from './cs-audit.service';
 
@@ -18,15 +19,48 @@ import { CsAuditService } from './cs-audit.service';
 @Injectable()
 export class CsSummaryService {
   private readonly logger = new Logger('CsSummary');
-  private readonly client: Anthropic | null;
-  private readonly model = 'claude-haiku-4-5-20251001';
+  private readonly anthropic: Anthropic | null;
+  private readonly openai: OpenAI | null;
+  private readonly anthropicModel = process.env.CS_SUMMARY_ANTHROPIC_MODEL || 'claude-haiku-4-5-20251001';
+  private readonly openaiModel = process.env.CS_SUMMARY_OPENAI_MODEL || 'gpt-4o-mini';
 
   constructor(private readonly config: ConfigService, private readonly prisma: PrismaService, private readonly audit: CsAuditService) {
-    const apiKey = this.config.get<string>('ANTHROPIC_API_KEY');
-    this.client = apiKey ? new Anthropic({ apiKey, timeout: 60000, maxRetries: 1 }) : null;
+    // Schlüssel DIREKT aus der Prozessumgebung lesen (robust gegen ConfigService-Eigenheiten), Fallback ConfigService.
+    const anthropicKey = process.env.ANTHROPIC_API_KEY || this.config.get<string>('ANTHROPIC_API_KEY') || '';
+    const openaiKey = process.env.OPENAI_API_KEY || this.config.get<string>('OPENAI_API_KEY') || '';
+    this.anthropic = anthropicKey ? new Anthropic({ apiKey: anthropicKey, timeout: 60000, maxRetries: 1 }) : null;
+    this.openai = openaiKey ? new OpenAI({ apiKey: openaiKey, timeout: 60000, maxRetries: 1 }) : null;
+    // Beim Start protokollieren, WELCHE Anbieter verfügbar sind (in den Serverlogs sichtbar).
+    this.logger.log(`KI-Zusammenfassung initialisiert — Anthropic: ${this.anthropic ? 'verfügbar' : 'FEHLT'} (${this.anthropicModel}), OpenAI-Fallback: ${this.openai ? 'verfügbar' : 'FEHLT'} (${this.openaiModel})`);
   }
 
-  configured(): boolean { return !!this.client; }
+  configured(): boolean { return !!this.anthropic || !!this.openai; }
+
+  /**
+   * Ruft ein Modell auf und liefert den JSON-Rohtext. Primär Anthropic (Haiku); schlägt das fehl (Fehler
+   * ODER leere Antwort), wird der vorhandene OpenAI-Schlüssel mit einem schnellen, günstigen Modell genutzt.
+   * Jeder Fehlversuch wird protokolliert. Gibt {raw, provider} oder wirft, wenn ALLE Anbieter scheitern.
+   */
+  private async callModel(system: string, user: string): Promise<{ raw: string; provider: string }> {
+    const errors: string[] = [];
+    if (this.anthropic) {
+      try {
+        const resp = await this.anthropic.messages.create({ model: this.anthropicModel, max_tokens: 700, system, messages: [{ role: 'user', content: user }] });
+        const raw = resp.content.filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n').trim();
+        if (raw) return { raw, provider: 'anthropic' };
+        errors.push('anthropic:leer');
+      } catch (e: any) { errors.push(`anthropic:${String(e?.message ?? e).slice(0, 140)}`); this.logger.warn(`Anthropic-Zusammenfassung fehlgeschlagen: ${String(e?.message ?? e).slice(0, 140)}`); }
+    }
+    if (this.openai) {
+      try {
+        const resp = await this.openai.chat.completions.create({ model: this.openaiModel, max_tokens: 700, temperature: 0.2, response_format: { type: 'json_object' }, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] });
+        const raw = (resp.choices?.[0]?.message?.content ?? '').trim();
+        if (raw) return { raw, provider: 'openai' };
+        errors.push('openai:leer');
+      } catch (e: any) { errors.push(`openai:${String(e?.message ?? e).slice(0, 140)}`); this.logger.warn(`OpenAI-Zusammenfassung fehlgeschlagen: ${String(e?.message ?? e).slice(0, 140)}`); }
+    }
+    throw new Error(errors.length ? errors.join(' | ') : 'kein_ki_anbieter_konfiguriert');
+  }
 
   private clean(s: any, n = 1500): string {
     return String(s ?? '').replace(/<[^>]+>/g, ' ').replace(/https?:\/\/\S+/g, '[Link]').replace(/\[cid:[^\]]+\]/g, '').replace(/&[a-z]+;/gi, ' ').replace(/\s+/g, ' ').trim().slice(0, n);
@@ -44,8 +78,8 @@ export class CsSummaryService {
   }
 
   /** Erzeugt die Zusammenfassung EINES Tickets und speichert sie (falls sich der Verlauf geändert hat). */
-  async generateForTicket(orgId: string, ticketId: string, opts: { force?: boolean } = {}): Promise<{ generated: boolean; reason?: string }> {
-    if (!this.client) return { generated: false, reason: 'ai_not_configured' };
+  async generateForTicket(orgId: string, ticketId: string, opts: { force?: boolean } = {}): Promise<{ generated: boolean; reason?: string; provider?: string }> {
+    if (!this.anthropic && !this.openai) return { generated: false, reason: 'ai_not_configured' };
     const ticket = await this.prisma.csTicket.findFirst({ where: { id: ticketId, orgId } });
     if (!ticket) return { generated: false, reason: 'not_found' };
     const [messages, execs, apps, staff] = await Promise.all([
@@ -90,9 +124,10 @@ export class CsSummaryService {
       'Antworte AUSSCHLIESSLICH als JSON: {"zusammenfassung":"<der Fließtext>"}.';
     const user = `Verlauf:\n${facts.join('\n')}\n\nGib die natürliche Fließtext-Zusammenfassung als JSON {"zusammenfassung":"…"} zurück.`;
 
+    let provider = '';
     try {
-      const resp = await this.client.messages.create({ model: this.model, max_tokens: 700, system, messages: [{ role: 'user', content: user }] });
-      const raw = resp.content.filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n');
+      const r = await this.callModel(system, user);
+      const raw = r.raw; provider = r.provider;
       // Robust entpacken: Modell liefert teils ```json```-Hüllen oder DOPPELT verschachtelte
       // {"zusammenfassung": "{\"zusammenfassung\": ...}"}-Objekte. Bis zu dreimal die Hülle abtragen.
       const unwrap = (s: string): string => {
@@ -112,7 +147,7 @@ export class CsSummaryService {
       if (/^\{\s*"?zusammenfassung"?\s*:/.test(text)) return { generated: false, reason: 'unparsed_json' };
       if (text.length < 10) return { generated: false, reason: 'empty' };
       await this.prisma.csTicket.update({ where: { id: ticketId }, data: { aiSummary: { text } as any, aiSummaryAt: new Date(), aiSummarySig: sig } });
-      return { generated: true };
+      return { generated: true, provider };
     } catch (e: any) {
       const reason = String(e?.message ?? e).slice(0, 180);
       this.logger.warn(`Summary-Erzeugung fehlgeschlagen (${ticketId}): ${reason}`);
@@ -127,11 +162,9 @@ export class CsSummaryService {
    * gerade erst erzeugten Tickets aus (keine Selbst-Neuerzeugung). Danach füllt der Rückstand das Restbudget.
    */
   async refreshBatch(orgId: string, max = 4): Promise<{ generated: number; checked: number; changedQueued: number }> {
-    if (!this.client) {
-      // §1 Diagnose: Der KI-Client ist NICHT initialisiert (ANTHROPIC_API_KEY fehlt/nicht geladen). Dann wird
-      // KEINE Zusammenfassung erzeugt (und kein Modellaufruf versucht). Einmal je ~30 Min protokollieren.
+    if (!this.anthropic && !this.openai) {
       const recent = await this.prisma.csAuditLog.findFirst({ where: { orgId, action: 'summary.ai_unconfigured', createdAt: { gt: new Date(Date.now() - 30 * 60000) } }, select: { id: true } }).catch(() => null);
-      if (!recent) await this.audit.log(orgId, { actorType: 'system', action: 'summary.ai_unconfigured', entityType: 'ticket', summary: 'KI-Zusammenfassung inaktiv: ANTHROPIC_API_KEY ist im API-Dienst nicht gesetzt/geladen — es wird keine Zusammenfassung erzeugt (kein Modellaufruf). Bitte den Schlüssel im Dienst prüfen.' }).catch(() => undefined);
+      if (!recent) await this.audit.log(orgId, { actorType: 'system', action: 'summary.ai_unconfigured', entityType: 'ticket', summary: 'KI-Zusammenfassung inaktiv: weder ANTHROPIC_API_KEY noch OPENAI_API_KEY ist im API-Dienst geladen.' }).catch(() => undefined);
       return { generated: 0, checked: 0, changedQueued: 0 };
     }
     // §1 DURCHSATZ & FAIRNESS: höchstens die HÄLFTE des Budgets für bereits zusammengefasste, nur VERÄNDERTE
@@ -152,18 +185,20 @@ export class CsSummaryService {
     // changed (bis changedCap) + missing, auf max begrenzt → fehlende Tickets füllen das von changed
     // ungenutzte Budget auf und erhalten garantiert mindestens die Hälfte.
     const ids = [...changed.map((r) => r.id), ...missing.map((r) => r.id)].slice(0, max);
-    let generated = 0; let checked = 0; let firstFailReason: string | null = null;
-    // In kleinen PARALLELEN Blöcken (Haiku) ausführen, um die Wartezeit je Takt zu begrenzen.
+    let generated = 0; let checked = 0; let firstFailReason: string | null = null; let providerUsed = '';
+    // In kleinen PARALLELEN Blöcken ausführen, um die Wartezeit je Takt zu begrenzen.
     for (let i = 0; i < ids.length; i += 4) {
       const chunk = ids.slice(i, i + 4);
       const results = await Promise.all(chunk.map((id) => this.generateForTicket(orgId, id).catch((e: any) => ({ generated: false, reason: String(e?.message ?? e).slice(0, 180) }))));
-      for (const res of results) { checked++; if (res.generated) generated++; else if (!firstFailReason && (res as any).reason && (res as any).reason !== 'unchanged') firstFailReason = (res as any).reason; }
+      for (const res of results) { checked++; if (res.generated) { generated++; if (!providerUsed && (res as any).provider) providerUsed = (res as any).provider; } else if (!firstFailReason && (res as any).reason && (res as any).reason !== 'unchanged') firstFailReason = (res as any).reason; }
     }
-    // §1 Diagnose: wurden Kandidaten geprüft, aber NICHTS erzeugt (und nicht nur „unchanged"), den ERSTEN
-    // Fehlergrund protokollieren (z. B. AI-Ratenlimit/Guthaben/Authentifizierung) — sichtbar in den Audit-Logs,
-    // damit die Ursache einer stockenden Zusammenfassungs-Erzeugung ohne Server-Logs erkennbar ist.
+    // §1 BEOBACHTBARKEIT: Fehlschlag (Kandidaten geprüft, 0 erzeugt, nicht nur „unchanged") → ersten Fehlergrund
+    // protokollieren. Erfolg → EINMAL je ~15 Min den genutzten Anbieter protokollieren (positiver Funktionsnachweis).
     if (generated === 0 && checked > 0 && firstFailReason) {
       await this.audit.log(orgId, { actorType: 'system', action: 'summary.batch_failed', entityType: 'ticket', summary: `KI-Zusammenfassung: ${checked} Ticket(s) geprüft, 0 erzeugt — erster Fehlergrund: ${firstFailReason}` }).catch(() => undefined);
+    } else if (generated > 0) {
+      const recent = await this.prisma.csAuditLog.findFirst({ where: { orgId, action: 'summary.batch_ok', createdAt: { gt: new Date(Date.now() - 15 * 60000) } }, select: { id: true } }).catch(() => null);
+      if (!recent) await this.audit.log(orgId, { actorType: 'system', action: 'summary.batch_ok', entityType: 'ticket', summary: `KI-Zusammenfassung aktiv (Anbieter: ${providerUsed || 'unbekannt'}): ${generated} von ${checked} geprüften Tickets erzeugt.` }).catch(() => undefined);
     }
     return { generated, checked, changedQueued: changed.length };
   }
