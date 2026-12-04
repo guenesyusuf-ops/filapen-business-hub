@@ -20,3 +20,40 @@ export function renderCustomerEmailHtml(raw: string | null | undefined): string 
   const inner = blocks.map((b) => `<p style="${P_STYLE}">${renderInline(b)}</p>`).join('');
   return `<div style="${BODY_STYLE}">${inner}</div>`;
 }
+
+/**
+ * AB14 §6: trennt den AKTUELLEN Nachrichteninhalt von zitierter Korrespondenz, Signatur und
+ * Bestellbestätigung. `main` = der neue Text, `quoted` = der abtrennbare, separat aufklappbare Rest.
+ */
+export function splitEmailBody(raw: string | null | undefined): { main: string; quoted: string | null } {
+  const text = (raw ?? '').replace(/\r\n/g, '\n');
+  if (!text.trim()) return { main: '', quoted: null };
+  const markers: RegExp[] = [
+    /\n-{3,}\s*(ursprüngliche nachricht|original message|forwarded message|weitergeleitete nachricht)/i,
+    /\n(am|on)\s.{3,80}?\s(schrieb|wrote)\s?.{0,40}?:\s*\n/i,
+    /\n(von|from):\s.+\n(gesendet|sent|datum|date):\s/i,
+    /\n>{1,}\s?.+/,
+    /\n--\s*\n/,
+    /\n(mit freundlichen grüßen|freundliche grüße|beste grüße|viele grüße|mit besten grüßen|liebe grüße|best regards|kind regards)/i,
+    /\n(bestellbestätigung|order confirmation|ihre bestellung\s*#?\d|your order\s*#?\d)/i,
+  ];
+  let cut = -1;
+  for (const re of markers) {
+    const m = text.match(re);
+    if (m && m.index !== undefined && (cut === -1 || m.index < cut)) cut = m.index;
+  }
+  if (cut <= 0) return { main: text.trim(), quoted: null };
+  const main = text.slice(0, cut).trim();
+  const quoted = text.slice(cut).trim();
+  if (!main) return { main: text.trim(), quoted: null };
+  return { main, quoted: quoted || null };
+}
+
+/** Lange technische URLs kompakt anzeigen (Tracking-/Query-Ketten): Host + gekürzter Pfad. */
+export function compactUrls(s: string): string {
+  return (s ?? '').replace(/https?:\/\/[^\s<>()]+/gi, (url) => {
+    if (url.length <= 48) return url;
+    try { const u = new URL(url); const tail = (u.pathname + u.search).replace(/\/$/, ''); return `${u.host}${tail.length > 24 ? tail.slice(0, 24) + '…' : tail}`; }
+    catch { return url.slice(0, 45) + '…'; }
+  });
+}

@@ -5,7 +5,7 @@ import { useParams, useRouter } from 'next/navigation';
 import { ArrowLeft, FlaskConical, User, Bot, ShieldCheck, Zap, FileText, Paperclip, Download, Forward } from 'lucide-react';
 import { PageHeader, Card, CardBody, CardHeader, StatusPill, buttonClass, Textarea, Button } from '@/components/ds';
 import { csApi, CsTicketDetail, CS_STATUS_LABELS, CsTicketStatus, CsAttachment, fetchAttachmentBlobUrl } from '@/lib/customer-service';
-import { renderCustomerEmailHtml } from '@/lib/email-format';
+import { renderCustomerEmailHtml, splitEmailBody, compactUrls } from '@/lib/email-format';
 import { useAuthStore } from '@/stores/auth';
 
 const EXEC_STATUS_LABEL: Record<string, string> = { succeeded: 'ausgeführt', blocked: 'blockiert', failed: 'fehlgeschlagen', pending: 'läuft', sending: 'wird gesendet', unknown: 'unklar' };
@@ -64,13 +64,25 @@ const CLOSE_REASON: Record<string, string> = {
   age_exceeded_30d: 'Älter als 30 Tage (ausgeschlossen)',
 };
 // Nachrichtentyp eindeutig benennen (Punkt 3) — Farbe hat IMMER zusätzlich eine deutsche Beschriftung.
-function msgKind(msg: any): { label: string; cls: string; badge?: string } {
-  if (msg.direction === 'inbound') return { label: 'Eingegangene Kundennachricht', cls: 'border-blue-400/40 bg-blue-500/5' };
-  if (msg.direction === 'outbound') return { label: msg.author === 'staff' ? 'Versendete Mitarbeiterantwort' : 'Versendete Bot-Antwort', cls: 'border-[rgb(var(--color-success))]/45 bg-[rgb(var(--color-success))]/8', badge: 'Versendet' };
+// Die sechs vereinbarten Farben (Hell-Hintergrund / Akzent): Blau Kunde, Grün versendet, Violett intern,
+// Gelb Vorlage/wartend, Rot Fehler, Grau neutral/System.
+const CS_COLORS = {
+  blue: { bg: '#EFF6FF', color: '#2563EB' },
+  green: { bg: '#F0FDF4', color: '#15803D' },
+  violet: { bg: '#F5F3FF', color: '#7C3AED' },
+  yellow: { bg: '#FFFBEB', color: '#B45309' },
+  red: { bg: '#FEF2F2', color: '#DC2626' },
+  grey: { bg: '#F1F5F9', color: '#64748B' },
+};
+function msgKind(msg: any): { label: string; color: string; bg: string; badge?: string } {
+  if (msg.direction === 'inbound') return { label: 'Eingegangene Kundennachricht', ...CS_COLORS.blue };
+  if (msg.direction === 'outbound') return { label: msg.author === 'staff' ? 'Versendete Mitarbeiterantwort' : 'Versendete Bot-Antwort', ...CS_COLORS.green, badge: 'Versendet' };
   // internal: Unterart aus dem Betreff ableiten (Weiterleitung / interne E-Mail / Bestellnotiz / Arbeitsanweisung)
   const s = String(msg.subject ?? '').toLowerCase();
-  const label = s.startsWith('weiterleitung') ? 'Interne Weiterleitung' : s.startsWith('interne e-mail') ? 'Interne E-Mail' : s.startsWith('shopify-bestellnotiz') ? 'Shopify-Bestellnotiz' : msg.author === 'staff' ? 'Interne Arbeitsanweisung' : 'Interne Kommunikation';
-  return { label, cls: 'border-[rgb(var(--color-info))]/40 bg-[rgb(var(--color-info))]/8' };
+  if (s.startsWith('weiterleitung') || s.startsWith('interne e-mail')) return { label: s.startsWith('weiterleitung') ? 'Interne Weiterleitung' : 'Interne E-Mail', ...CS_COLORS.violet };
+  if (s.startsWith('unzustellbar')) return { label: 'Unzustellbarkeitsmeldung (NDR)', ...CS_COLORS.red };
+  const label = s.startsWith('shopify-bestellnotiz') ? 'Shopify-Bestellnotiz' : msg.author === 'staff' ? 'Interne Arbeitsanweisung' : 'Interne Kommunikation';
+  return { label, ...CS_COLORS.grey };
 }
 
 export default function CsTicketDetailPage() {
@@ -237,20 +249,31 @@ export default function CsTicketDetailPage() {
         <CardHeader title="Kommunikationsverlauf" meta={`${t.messages.length} Nachrichten`} />
         <CardBody>
           <div className="flex flex-col gap-2">
-            {t.messages.map((msg) => {
+            {t.messages.map((msg, idx) => {
               const k = msgKind(msg);
+              const { main, quoted } = splitEmailBody(msg.body);
+              // Die letzten beiden Nachrichten offen (Kontext sofort sichtbar), ältere einzeln aufklappbar.
+              const openByDefault = idx >= t.messages.length - 2;
               return (
-              <div key={msg.id} className={`rounded-lg border p-3 ${k.cls}`}>
-                <div className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)] mb-1 flex-wrap">
+              <details key={msg.id} open={openByDefault} className="rounded-lg border group/msg" style={{ borderColor: `${k.color}55`, background: k.bg }}>
+                <summary className="cursor-pointer select-none p-3 flex items-center gap-2 text-[12px] flex-wrap" style={{ color: k.color }}>
                   {msg.author === 'customer' ? <User size={12} /> : msg.author === 'staff' ? <ShieldCheck size={12} /> : <Bot size={12} />}
-                  <span className="font-medium text-[var(--text-primary)]">{k.label}</span>
-                  {k.badge && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[rgb(var(--color-success))]/15 text-[rgb(var(--color-success))] font-medium">{k.badge}</span>}
-                  <span>· {dt(msg.receivedAt ?? msg.createdAt)}</span>
-                  {msg.fromAddress && <span className="text-[var(--text-tertiary)]">· von {msg.fromAddress}</span>}
+                  <span className="font-semibold">{k.label}</span>
+                  {k.badge && <span className="text-[10px] px-1.5 py-0.5 rounded" style={{ background: `${k.color}22`, color: k.color }}>{k.badge}</span>}
+                  <span className="text-[var(--text-tertiary)]">· {dt(msg.receivedAt ?? msg.createdAt)}</span>
+                  {msg.fromAddress && <span className="text-[var(--text-tertiary)] truncate max-w-[200px]">· von {msg.fromAddress}</span>}
+                </summary>
+                <div className="px-3 pb-3">
+                  {msg.subject && <div className="text-[13px] font-medium text-[var(--text-primary)] mb-1">{msg.subject}</div>}
+                  <div className="text-[13px] text-[var(--text-primary)] whitespace-pre-wrap break-words">{compactUrls(main)}</div>
+                  {quoted && (
+                    <details className="mt-2">
+                      <summary className="cursor-pointer select-none text-[12px] text-[var(--text-tertiary)]">Zitierte Korrespondenz / Signatur / Bestätigung anzeigen</summary>
+                      <div className="mt-1 text-[12px] text-[var(--text-tertiary)] whitespace-pre-wrap break-words border-l-2 border-[var(--border-color)] pl-2">{compactUrls(quoted)}</div>
+                    </details>
+                  )}
                 </div>
-                {msg.subject && <div className="text-[13px] font-medium text-[var(--text-primary)]">{msg.subject}</div>}
-                <div className="text-[13px] text-[var(--text-primary)] whitespace-pre-wrap">{msg.body}</div>
-              </div>
+              </details>
             ); })}
             {t.messages.length === 0 && <p className="text-[13px] text-[var(--text-tertiary)]">Keine Nachrichten.</p>}
           </div>
@@ -504,6 +527,20 @@ export default function CsTicketDetailPage() {
                   )}
                   {sr.question && <div className="text-[var(--text-primary)] mt-1">{sr.question}</div>}
                   {sr.answer && <div className="text-[var(--text-secondary)] mt-1">Antwort: {sr.answer} ({sr.answeredBy})</div>}
+                  {/* §6/12: daraus entstandene Kundenantwort + Aktionen verknüpfen (zeitlich nach der Mitarbeiterantwort). */}
+                  {(() => {
+                    const after = sr.answeredAt ? +new Date(sr.answeredAt) : (sr.updatedAt ? +new Date(sr.updatedAt) : +new Date(sr.createdAt));
+                    const resultMsg = t.messages.filter((m) => m.direction === 'outbound' && +new Date(m.receivedAt ?? m.createdAt) >= after - 60000).sort((a, b) => +new Date(a.createdAt) - +new Date(b.createdAt))[0];
+                    const resultActs = t.executions.filter((e) => e.status === 'succeeded' && +new Date(e.createdAt) >= after - 60000 && e.actionType !== 'send_email');
+                    if (!resultMsg && resultActs.length === 0) return null;
+                    return (
+                      <div className="mt-1.5 rounded-lg p-2 text-[12px]" style={{ background: '#F0FDF4', border: '1px solid #15803D33' }}>
+                        <div className="font-medium" style={{ color: '#15803D' }}>Daraus entstanden:</div>
+                        {resultMsg && <div className="text-[var(--text-secondary)] mt-0.5">Antwort an Kunde ({dt(resultMsg.receivedAt ?? resultMsg.createdAt)}): {compactUrls(splitEmailBody(resultMsg.body).main).slice(0, 160)}…</div>}
+                        {resultActs.map((e) => <div key={e.id} className="text-[var(--text-secondary)]">Aktion: {e.actionType} ✓ {dt(e.createdAt)}</div>)}
+                      </div>
+                    );
+                  })()}
                   {sr.status === 'open' && isAdmin && (
                     <div className="flex flex-col gap-2 mt-2">
                       <div className="flex items-center gap-2 flex-wrap text-[12px]">
