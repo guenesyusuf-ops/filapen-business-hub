@@ -12,6 +12,7 @@ import { CsDraftService } from './cs-draft.service';
 import { CsApprovalService } from './cs-approval.service';
 import { CsStaffService } from './cs-staff.service';
 import { CsReportService } from './cs-report.service';
+import { CsSummaryService } from './cs-summary.service';
 import { CsBotCredService } from './cs-botcred.service';
 import { CsOrchestratorService } from './cs-orchestrator.service';
 import { CsSchedulerService } from './cs-scheduler.service';
@@ -38,6 +39,7 @@ import { CsGrokbotController } from './cs-grokbot.controller';
     CsApprovalService,
     CsStaffService,
     CsReportService,
+    CsSummaryService,
     CsBotCredService,
     CsOrchestratorService,
     CsSchedulerService,

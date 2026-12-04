@@ -83,6 +83,19 @@ export function extractCustomerEmailFromText(text?: string | null): string | nul
 }
 
 /**
+ * AB14: Bestellnummer aus Betreff/Body/zitierter Bestätigung erkennen. Unterstützt „Bestellung #111640",
+ * „Bestellnummer 111640", „Order #111640", „#111640" (5–7 Ziffern; # oder Kontextwort erforderlich, damit
+ * Datteln/PLZ/Telefonnummern NICHT fälschlich erkannt werden). Nur Erkennung — die Verifikation gegen
+ * Shopify erfolgt separat (orderNumberVerified).
+ */
+export function extractOrderNumber(...texts: Array<string | null | undefined>): string | null {
+  const hay = texts.filter(Boolean).join('\n');
+  if (!hay) return null;
+  const m = hay.match(/(?:bestell(?:ung|nummer)?|order)\s*(?:nr\.?|number)?\s*#?\s*(\d{5,7})\b/i) || hay.match(/#\s*(\d{5,7})\b/);
+  return m ? m[1] : null;
+}
+
+/**
  * Darf eine zuvor BLOCKIERTE Ausführung erneut geprüft werden? true NUR, wenn die Sperre
  * vorübergehend war (Ursache kann entfallen). Dauerhafte/fachliche Sperren → false (keine
  * Endlosschleife). EINZIGE gemeinsame Grundlage für Scheduler (enqueueDueExecutions) UND

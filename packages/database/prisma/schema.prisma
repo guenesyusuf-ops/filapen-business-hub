@@ -5906,6 +5906,13 @@ model CsTicket {
   resolvedAt      DateTime? @map("resolved_at") @db.Timestamptz
   resolvedByTicketId String? @map("resolved_by_ticket_id") @db.Uuid
   resolvedReason  String?   @map("resolved_reason") @db.VarChar(120)
+  // AB14: Bestellnummer erkannt aber (noch) nicht gegen Shopify verifiziert vs. verifizierte Zuordnung.
+  orderNumberVerified Boolean? @map("order_number_verified")
+  // AB14: inhaltliche KI-Zusammenfassung (gespeichert, beim Öffnen sofort verfügbar). aiSummarySig =
+  // Signatur des zugrunde liegenden Verlaufs → Neuerzeugung nur bei tatsächlicher Änderung.
+  aiSummary       Json?     @map("ai_summary")
+  aiSummaryAt     DateTime? @map("ai_summary_at") @db.Timestamptz
+  aiSummarySig    String?   @map("ai_summary_sig") @db.VarChar(64)
   metadata        Json?     @db.JsonB
   createdByName   String?   @map("created_by_name") @db.VarChar(255)
   createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz

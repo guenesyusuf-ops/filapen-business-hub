@@ -101,14 +101,16 @@ export interface CsTicket {
   orderNumber: string | null; product: string | null; subject: string | null; status: CsTicketStatus;
   priority: string; assignee: string | null; simulated: boolean; firstMessageAt: string | null;
   resolvedAt: string | null; createdByName: string | null; createdAt: string; updatedAt: string;
+  orderNumberVerified?: boolean | null;
 }
+export interface CsAiSummary { anliegen?: string[]; geantwortet?: string[]; passiert?: string[]; intern_entschieden?: string[]; aktueller_stand?: string[]; naechster_schritt?: string[]; }
 
 export interface CsMessage { id: string; direction: string; author: string; externalMessageId: string | null; fromAddress: string | null; subject: string | null; body: string | null; attachments: any; receivedAt: string | null; createdAt: string; }
 export interface CsDraft { id: string; draftGroupId: string; versionNum: number; customerMessageId: string | null; subject: string | null; body: string | null; recipients: any; attachments: any; plannedActions: any; knowledgeRefs: any; checksum: string; status: string; templateOnly?: boolean | null; createdByBotId: string | null; createdAt: string; }
 export interface CsApproval { id: string; draftId: string; draftGroupId: string; draftVersionNum: number; decision: string; checksum: string | null; approvedActions: any; reviewedKnowledge: any; requiredConditions: any; reviewerBotRole: string | null; correctionNotes: string | null; valid: boolean; invalidatedReason: string | null; usedAt: string | null; createdAt: string; kcReleaseSig?: string | null; waitExemption?: boolean; waitExemptionReason?: string | null; }
 export interface CsExecution { id: string; approvalId: string | null; idempotencyKey: string; actionType: string; status: string; simulated: boolean; detail: any; createdAt: string; completedAt: string | null; }
 export interface CsTicketSummary { wants: string | null; history: string[]; answered: string[]; measures: string[]; staffDecisions: string[]; open: string[]; deadlines: string[]; }
-export interface CsTicketDetail extends CsTicket { messages: CsMessage[]; drafts: CsDraft[]; approvals: CsApproval[]; staffRequests: CsStaffRequest[]; executions: CsExecution[]; summary?: CsTicketSummary; }
+export interface CsTicketDetail extends CsTicket { messages: CsMessage[]; drafts: CsDraft[]; approvals: CsApproval[]; staffRequests: CsStaffRequest[]; executions: CsExecution[]; summary?: CsTicketSummary; aiSummary?: CsAiSummary | null; aiSummaryAt?: string | null; }
 
 export interface CsStaffRequestBrief { customerWants?: string; history?: string; decision?: string; deadline?: string; order?: string; }
 export interface CsStaffRequest { id: string; ticketId: string; assignee: string; reason: string | null; summary: string | null; customerHistory: string | null; question: string | null; brief?: CsStaffRequestBrief | null; notifyByEmail?: boolean; urgency: string; status: string; answer: string | null; answeredBy: string | null; answeredAt: string | null; notifiedAt?: string | null; notifiedTo?: string | null; notifyError?: string | null; createdAt: string; updatedAt: string; }

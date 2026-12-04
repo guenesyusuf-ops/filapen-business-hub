@@ -1,7 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuditService } from './cs-audit.service';
-import { ticketAgeCutoff, isTechnicalSender } from './cs-wait.util';
+import { ticketAgeCutoff, isTechnicalSender, extractOrderNumber } from './cs-wait.util';
 
 const STATUSES = [
   'new', 'in_progress', 'waiting_for_review', 'revision_required', 'approved',
@@ -124,7 +124,9 @@ export class CsTicketService {
           customerName: input.customerName ?? null,
           customerEmail: input.customerEmail ?? null,
           customerContact: input.customerContact ?? undefined,
-          orderNumber: input.orderNumber ?? null,
+          // AB14: Bestellnummer aus Betreff/Nachricht erkennen (erkannt, noch nicht verifiziert), falls nicht geliefert.
+          orderNumber: input.orderNumber ?? extractOrderNumber(input.subject, input.body) ?? null,
+          orderNumberVerified: input.orderNumber ? undefined : (extractOrderNumber(input.subject, input.body) ? false : undefined),
           product: input.product ?? null,
           subject: input.subject ?? null,
           status: 'new',

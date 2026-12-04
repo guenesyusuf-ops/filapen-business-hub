@@ -1,0 +1,117 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { createHash } from 'crypto';
+import Anthropic from '@anthropic-ai/sdk';
+import { PrismaService } from '../../prisma/prisma.service';
+
+/**
+ * AB14 — INHALTLICHE KI-Zusammenfassung des gesamten Ticketverlaufs (keine Feld-Aneinanderreihung).
+ * Nutzt die BESTEHENDE Anthropic-Infrastruktur (derselbe ANTHROPIC_API_KEY, günstiges Haiku-Modell),
+ * KEINE neue kostenpflichtige Integration. Erzeugt kurze deutsche Stichpunkte, die eine fremde Person
+ * den gesamten Sachverhalt verstehen lassen. Wird gespeichert (cs_tickets.ai_summary) und nur bei
+ * tatsächlicher Verlaufsänderung (Signatur) neu erzeugt → vermeidet unnötige KI-Aufrufe.
+ *
+ * Harte Regeln an das Modell: nichts erfinden; Entwurf ≠ versendete Antwort; geplante Maßnahme ≠
+ * durchgeführte; interne Mitarbeiterantwort ≠ Kundenantwort; technischer Status ≠ Nachweis der Erledigung.
+ */
+@Injectable()
+export class CsSummaryService {
+  private readonly logger = new Logger('CsSummary');
+  private readonly client: Anthropic | null;
+  private readonly model = 'claude-haiku-4-5-20251001';
+
+  constructor(private readonly config: ConfigService, private readonly prisma: PrismaService) {
+    const apiKey = this.config.get<string>('ANTHROPIC_API_KEY');
+    this.client = apiKey ? new Anthropic({ apiKey, timeout: 60000, maxRetries: 1 }) : null;
+  }
+
+  configured(): boolean { return !!this.client; }
+
+  private clean(s: any, n = 1500): string {
+    return String(s ?? '').replace(/<[^>]+>/g, ' ').replace(/https?:\/\/\S+/g, '[Link]').replace(/\[cid:[^\]]+\]/g, '').replace(/&[a-z]+;/gi, ' ').replace(/\s+/g, ' ').trim().slice(0, n);
+  }
+
+  /** Signatur des relevanten Verlaufs → Neuerzeugung nur bei Änderung. */
+  private signature(parts: { msgs: any[]; execs: any[]; apps: any[]; staff: any[]; status: string; order: string | null }): string {
+    const h = createHash('sha256');
+    h.update(parts.status + '|' + (parts.order ?? ''));
+    for (const m of parts.msgs) h.update(`m:${m.id}:${m.direction}`);
+    for (const e of parts.execs) h.update(`e:${e.id}:${e.status}`);
+    for (const a of parts.apps) h.update(`a:${a.id}:${a.decision}:${a.valid}:${a.usedAt ? 1 : 0}`);
+    for (const s of parts.staff) h.update(`s:${s.id}:${s.status}`);
+    return h.digest('hex').slice(0, 64);
+  }
+
+  /** Erzeugt die Zusammenfassung EINES Tickets und speichert sie (falls sich der Verlauf geändert hat). */
+  async generateForTicket(orgId: string, ticketId: string, opts: { force?: boolean } = {}): Promise<{ generated: boolean; reason?: string }> {
+    if (!this.client) return { generated: false, reason: 'ai_not_configured' };
+    const ticket = await this.prisma.csTicket.findFirst({ where: { id: ticketId, orgId } });
+    if (!ticket) return { generated: false, reason: 'not_found' };
+    const [messages, execs, apps, staff] = await Promise.all([
+      this.prisma.csTicketMessage.findMany({ where: { ticketId, orgId }, orderBy: { createdAt: 'asc' }, select: { id: true, direction: true, author: true, fromAddress: true, subject: true, body: true, receivedAt: true, createdAt: true } }),
+      this.prisma.csExecution.findMany({ where: { ticketId, orgId }, orderBy: { createdAt: 'asc' }, select: { id: true, actionType: true, status: true, simulated: true, detail: true, completedAt: true } }),
+      this.prisma.csApproval.findMany({ where: { ticketId, orgId }, orderBy: { createdAt: 'asc' }, select: { id: true, decision: true, valid: true, usedAt: true, correctionNotes: true, closesTicket: true, awaitsCustomer: true } }),
+      this.prisma.csStaffRequest.findMany({ where: { ticketId, orgId }, orderBy: { createdAt: 'asc' }, select: { id: true, assignee: true, status: true, question: true, answer: true, answeredBy: true } }),
+    ]);
+    const sig = this.signature({ msgs: messages, execs, apps, staff, status: ticket.status, order: ticket.orderNumber });
+    if (!opts.force && ticket.aiSummarySig === sig && ticket.aiSummary) return { generated: false, reason: 'unchanged' };
+
+    // Kompakten, aber VOLLSTÄNDIGEN Verlauf als Fakten an das Modell geben (keine abgeschnittene Einzelnachricht).
+    const facts: string[] = [];
+    facts.push(`TICKET ${ticket.ticketNo} · Status: ${ticket.status} · Zuständig: ${ticket.assignee ?? '—'} · Bestellung: ${ticket.orderNumber ?? 'unbekannt'}${ticket.product ? ` · Produkt: ${ticket.product}` : ''}`);
+    for (const m of messages) {
+      const who = m.direction === 'inbound' ? 'KUNDE' : m.direction === 'outbound' ? (m.author === 'staff' ? 'MITARBEITER→KUNDE (versendet)' : 'BOT→KUNDE (versendet)') : `INTERN (${m.author})`;
+      facts.push(`[${who} ${m.receivedAt ? new Date(m.receivedAt).toLocaleString('de-DE') : ''}] ${this.clean(m.subject, 120)} :: ${this.clean(m.body, 900)}`);
+    }
+    for (const s of staff) facts.push(`MITARBEITERANFRAGE an ${s.assignee} (${s.status})${s.question ? `: ${this.clean(s.question, 300)}` : ''}${s.answer ? ` — ANTWORT (${s.answeredBy ?? ''}): ${this.clean(s.answer, 400)}` : ''}`);
+    for (const a of apps) facts.push(`GROKBOT-ENTSCHEIDUNG: ${a.decision}${a.valid ? ' (gültig)' : ' (ungültig)'}${a.usedAt ? ' · ausgeführt' : ''}${a.closesTicket ? ' · schließt Ticket' : ''}${a.awaitsCustomer ? ' · erwartet Kundenhandlung' : ''}${a.correctionNotes ? ` · Hinweis: ${this.clean(a.correctionNotes, 200)}` : ''}`);
+    for (const e of execs) facts.push(`AKTION: ${e.actionType} → ${e.status}${e.simulated ? ' (simuliert)' : ''}${(e.detail as any)?.reason ? ` (${(e.detail as any).reason})` : ''}`);
+
+    const system = 'Du bist Analyst im Kundenservice von Filapen (3D-Stifte, Filament, Lernprodukte). Fasse den VOLLSTÄNDIGEN Ticketverlauf in kurzen, sachlichen deutschen Stichpunkten so zusammen, dass eine fremde Person ohne Vorwissen den gesamten Sachverhalt sofort versteht. ' +
+      'STRIKTE REGELN: Nichts erfinden. Ein Entwurf ist KEINE versendete Antwort. Eine geplante Maßnahme ist NICHT durchgeführt. Eine interne Mitarbeiterantwort ist KEINE Kundenantwort. Eine Rückerstattung gilt nur als erfolgt, wenn sie ausdrücklich bestätigt/ausgeführt ist. Keine technischen IDs, Prüfsummen, UUIDs, KC-Verweise, Kontaktformular-Rohtexte oder Zeitstempel-Aufzählungen. ' +
+      'Antworte AUSSCHLIESSLICH als JSON mit diesen optionalen Schlüsseln (nur relevante Abschnitte, je ein Array kurzer Stichpunkte): anliegen, geantwortet, passiert, intern_entschieden, aktueller_stand, naechster_schritt. naechster_schritt nennt konkret die nächste Handlung UND die zuständige Stelle.';
+    const user = `Verlauf:\n${facts.join('\n')}\n\nGib die inhaltliche Zusammenfassung als JSON zurück.`;
+
+    try {
+      const resp = await this.client.messages.create({ model: this.model, max_tokens: 900, system, messages: [{ role: 'user', content: user }] });
+      const text = resp.content.filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n');
+      const jsonMatch = text.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) return { generated: false, reason: 'no_json' };
+      const parsed = JSON.parse(jsonMatch[0]);
+      const sections = ['anliegen', 'geantwortet', 'passiert', 'intern_entschieden', 'aktueller_stand', 'naechster_schritt'];
+      const summary: Record<string, string[]> = {};
+      for (const k of sections) {
+        const v = parsed[k];
+        if (Array.isArray(v) && v.length) summary[k] = v.map((x: any) => String(x).trim()).filter(Boolean).slice(0, 8);
+        else if (typeof v === 'string' && v.trim()) summary[k] = [v.trim()];
+      }
+      if (!Object.keys(summary).length) return { generated: false, reason: 'empty' };
+      await this.prisma.csTicket.update({ where: { id: ticketId }, data: { aiSummary: summary as any, aiSummaryAt: new Date(), aiSummarySig: sig } });
+      return { generated: true };
+    } catch (e: any) {
+      this.logger.warn(`Summary-Erzeugung fehlgeschlagen (${ticketId}): ${String(e?.message ?? e).slice(0, 120)}`);
+      return { generated: false, reason: 'error' };
+    }
+  }
+
+  /** Scheduler-Batch: aktive Tickets mit verändertem/fehlendem Stand neu zusammenfassen (ratenbegrenzt). */
+  async refreshBatch(orgId: string, max = 4): Promise<{ generated: number; checked: number }> {
+    if (!this.client) return { generated: 0, checked: 0 };
+    // Aktive Tickets zuerst; zuletzt aktualisierte zuerst. Gezielt die, deren Zusammenfassung fehlt oder
+    // deren Ticket sich seit der letzten Zusammenfassung verändert hat (updatedAt > aiSummaryAt).
+    // Fehlende Zusammenfassungen zuerst, dann die zuletzt veränderten. Unveränderte überspringt
+    // generateForTicket ohne KI-Aufruf (Signaturprüfung) → kostenschonend.
+    const rows = await this.prisma.csTicket.findMany({
+      where: { orgId, status: { notIn: ['age_excluded'] } },
+      orderBy: [{ aiSummaryAt: { sort: 'asc', nulls: 'first' } }, { updatedAt: 'desc' }], take: max * 4, select: { id: true },
+    }).catch(() => [] as Array<{ id: string }>);
+    let generated = 0; let checked = 0;
+    for (const r of rows) {
+      if (generated >= max) break;
+      checked++;
+      const res = await this.generateForTicket(orgId, r.id).catch(() => ({ generated: false }));
+      if (res.generated) generated++;
+    }
+    return { generated, checked };
+  }
+}

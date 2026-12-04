@@ -204,7 +204,7 @@ export default function CsTicketDetailPage() {
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-[13px]">
             <div><div className="text-[var(--text-tertiary)]">Name</div><div className="text-[var(--text-primary)]">{t.customerName ?? '—'}</div></div>
             <div><div className="text-[var(--text-tertiary)]">E-Mail</div><div className="text-[var(--text-primary)] truncate">{t.customerEmail ?? '—'}</div></div>
-            <div><div className="text-[var(--text-tertiary)]">Bestellnummer</div><div className="text-[var(--text-primary)]">{t.orderNumber ?? '—'}</div></div>
+            <div><div className="text-[var(--text-tertiary)]">Bestellnummer</div><div className="text-[var(--text-primary)] flex items-center gap-1.5">{t.orderNumber ? `#${t.orderNumber.replace(/^#/, '')}` : '—'}{t.orderNumber && t.orderNumberVerified === false && <span className="text-[10px] px-1.5 py-0.5 rounded" style={{ background: '#FFFBEB', color: '#B45309' }} title="Aus dem Text erkannt, noch nicht gegen Shopify verifiziert">erkannt, nicht verifiziert</span>}{t.orderNumber && t.orderNumberVerified === true && <span className="text-[10px] px-1.5 py-0.5 rounded" style={{ background: '#F0FDF4', color: '#15803D' }}>verifiziert</span>}</div></div>
             <div><div className="text-[var(--text-tertiary)]">Produkt</div><div className="text-[var(--text-primary)]">{t.product ?? '—'}</div></div>
             <div><div className="text-[var(--text-tertiary)]">Kanal</div><div className="text-[var(--text-primary)]">{t.channel ?? '—'}</div></div>
             <div><div className="text-[var(--text-tertiary)]">Eingang</div><div className="text-[var(--text-primary)]">{dt(t.firstMessageAt)}</div></div>
@@ -305,8 +305,13 @@ export default function CsTicketDetailPage() {
                     {a.valid ? <StatusPill tone="ok">gültig</StatusPill> : <StatusPill tone="neutral">ungültig{a.invalidatedReason ? ` (${a.invalidatedReason})` : ''}</StatusPill>}
                     {a.usedAt && <span className="text-[var(--text-tertiary)]">verwendet {dt(a.usedAt)}</span>}
                   </div>
-                  {a.correctionNotes && <div className="text-[13px] text-[var(--text-secondary)]">Hinweis: {a.correctionNotes}</div>}
-                  {Array.isArray(a.approvedActions) && a.approvedActions.length > 0 && <div className="text-[12px] text-[var(--text-tertiary)]">Freigegebene Aktionen: {a.approvedActions.map((x: any) => x.type).join(', ')}</div>}
+                  {/* Vollständige Prüfbegründung von Grokbot (AB14 #6): tatsächlich gespeicherter Text; wenn
+                      keiner vorliegt, eindeutig als solcher kennzeichnen (keine erfundene Begründung). */}
+                  <div className="text-[13px] text-[var(--text-secondary)]"><span className="text-[var(--text-tertiary)]">Begründung: </span>{a.correctionNotes ? a.correctionNotes : <span className="italic text-[var(--text-tertiary)]">keine Begründung hinterlegt</span>}</div>
+                  {a.reviewedKnowledge && (Array.isArray(a.reviewedKnowledge) ? a.reviewedKnowledge.length > 0 : Object.keys(a.reviewedKnowledge).length > 0) && (
+                    <div className="text-[12px] text-[var(--text-tertiary)]">Geprüftes Wissen: {Array.isArray(a.reviewedKnowledge) ? a.reviewedKnowledge.map((k: any) => k.knowledgeId ?? k.id ?? JSON.stringify(k)).join(', ') : JSON.stringify(a.reviewedKnowledge).slice(0, 200)}</div>
+                  )}
+                  {Array.isArray(a.approvedActions) && a.approvedActions.length > 0 && <div className="text-[12px] text-[var(--text-tertiary)]">Freigegebene Aktionen: {a.approvedActions.map((x: any) => x.type + (x.params?.to ? ` → ${x.params.to}` : '')).join(', ')}</div>}
                   {Array.isArray(a.requiredConditions) && a.requiredConditions.length > 0 && <div className="text-[12px] text-[var(--text-tertiary)]">Vorbedingungen: {a.requiredConditions.map((c: any) => c.type).join(', ')}</div>}
                   {a.waitExemption && <div className="text-[12px] text-[rgb(var(--color-warning))]">⏱ Wartezeit-Ausnahme: {a.waitExemptionReason ?? 'falsche Lieferadresse'} (60-Min-Sperre entfällt)</div>}
                 </div>
@@ -345,20 +350,44 @@ export default function CsTicketDetailPage() {
         </div>
       </details>
 
-      {/* Zusammenfassung des Tickets (Punkt 2) — automatisch aus dem Verlauf, immer aktuell, oberhalb der Mitarbeiteranfragen */}
-      {t.summary && (
+      {/* Zusammenfassung des Tickets — bevorzugt die inhaltliche KI-Zusammenfassung (AB14); ersatzweise die
+          aus dem Verlauf abgeleitete. Neutraler Hintergrund (grau). Oberhalb der Mitarbeiteranfragen. */}
+      {(t.aiSummary && Object.keys(t.aiSummary).length > 0) ? (
         <Card>
-          <CardHeader title="Zusammenfassung des Tickets" meta="automatisch" />
+          <CardHeader title="Zusammenfassung des Tickets" meta={t.aiSummaryAt ? `KI · ${dt(t.aiSummaryAt)}` : 'KI'} />
           <CardBody>
-            <div className="flex flex-col gap-3 text-[13px]">
+            <div className="rounded-lg border border-[#64748B]/25 bg-[#F1F5F9]/60 p-3 flex flex-col gap-3 text-[13px]">
+              {([
+                ['Was möchte der Kunde?', t.aiSummary.anliegen],
+                ['Was wurde dem Kunden geantwortet?', t.aiSummary.geantwortet],
+                ['Was ist bisher passiert?', t.aiSummary.passiert],
+                ['Was wurde intern entschieden?', t.aiSummary.intern_entschieden],
+                ['Aktueller Stand', t.aiSummary.aktueller_stand],
+                ['Was muss als Nächstes passieren?', t.aiSummary.naechster_schritt],
+              ] as [string, string[] | undefined][]).filter(([, items]) => items && items.length > 0).map(([label, items]) => (
+                <div key={label}>
+                  <div className="text-[12px] font-semibold text-[#64748B] uppercase tracking-wide">{label}</div>
+                  <ul className="mt-0.5 list-disc pl-5 text-[var(--text-primary)] flex flex-col gap-0.5">
+                    {items!.map((x, i) => <li key={i}>{x}</li>)}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          </CardBody>
+        </Card>
+      ) : t.summary && (
+        <Card>
+          <CardHeader title="Zusammenfassung des Tickets" meta="wird aktualisiert" />
+          <CardBody>
+            <div className="rounded-lg border border-[#64748B]/25 bg-[#F1F5F9]/60 p-3 flex flex-col gap-3 text-[13px]">
+              <div className="text-[12px] text-[var(--text-tertiary)]">Inhaltliche KI-Zusammenfassung wird erstellt – vorläufige Übersicht:</div>
               {t.summary.wants && (
                 <div>
-                  <div className="text-[12px] font-medium text-[var(--text-tertiary)] uppercase tracking-wide">Was möchte der Kunde?</div>
+                  <div className="text-[12px] font-semibold text-[#64748B] uppercase tracking-wide">Was möchte der Kunde?</div>
                   <div className="text-[var(--text-primary)] mt-0.5">{t.summary.wants}</div>
                 </div>
               )}
               {([
-                ['Was ist bisher passiert?', t.summary.history],
                 ['Was wurde dem Kunden geantwortet?', t.summary.answered],
                 ['Durchgeführte Maßnahmen', t.summary.measures],
                 ['Mitarbeiterentscheidungen & Anweisungen', t.summary.staffDecisions],
@@ -366,7 +395,7 @@ export default function CsTicketDetailPage() {
                 ['Fristen & Zusagen', t.summary.deadlines],
               ] as [string, string[]][]).filter(([, items]) => items && items.length > 0).map(([label, items]) => (
                 <div key={label}>
-                  <div className="text-[12px] font-medium text-[var(--text-tertiary)] uppercase tracking-wide">{label}</div>
+                  <div className="text-[12px] font-semibold text-[#64748B] uppercase tracking-wide">{label}</div>
                   <ul className="mt-0.5 list-disc pl-5 text-[var(--text-primary)] flex flex-col gap-0.5">
                     {items.map((x, i) => <li key={i}>{x}</li>)}
                   </ul>
@@ -376,6 +405,40 @@ export default function CsTicketDetailPage() {
           </CardBody>
         </Card>
       )}
+
+      {/* Aktuelle Kundenantwort — die aktuell relevante, NOCH NICHT versendete reguläre Antwort direkt
+          sichtbar (nicht hinter technischen Details). Vorlagen haben ihre eigene Karte darunter. */}
+      {(() => {
+        const cur = t.drafts.filter((d) => !d.templateOnly && d.status !== 'sent' && d.status !== 'superseded' && d.status !== 'rejected').sort((a, b) => b.versionNum - a.versionNum)[0];
+        if (!cur) return null;
+        const validAppr = t.approvals.find((a) => a.decision === 'approved' && a.valid && !a.usedAt);
+        const lastBlock = t.executions.filter((x) => x.status === 'blocked').sort((a, b) => +new Date(b.createdAt) - +new Date(a.createdAt))[0];
+        const sent = t.executions.some((x) => x.actionType === 'send_email' && x.status === 'succeeded');
+        if (sent) return null;
+        const statusLabel = cur.status === 'submitted' ? 'Wartet auf Grokbot' : (validAppr ? 'Freigegeben – Versand ausstehend' : 'Entwurf erstellt');
+        const tone = validAppr ? '#15803D' : '#B45309';
+        return (
+          <Card>
+            <CardHeader title="Aktuelle Kundenantwort" />
+            <CardBody>
+              <div className="rounded-lg p-3 flex flex-col gap-2" style={{ background: validAppr ? '#F0FDF4' : '#FFFBEB', border: `1px solid ${tone}40` }}>
+                <div className="flex items-center gap-2 flex-wrap text-[12px]">
+                  <span className="px-1.5 py-0.5 rounded font-medium" style={{ background: `${tone}22`, color: tone }}>{statusLabel}</span>
+                  <span className="text-[var(--text-tertiary)]">Erstellt {dt(cur.createdAt)}</span>
+                  {validAppr && <span className="text-[var(--text-tertiary)]">· freigegeben {dt(validAppr.createdAt)}</span>}
+                </div>
+                {cur.subject && <div className="text-[13px] font-medium text-[var(--text-primary)]">{cur.subject}</div>}
+                {cur.body && <div className="rounded-lg border border-[var(--border-color)] bg-[var(--card-bg)] text-[var(--text-primary)] p-3 text-[13px]" dangerouslySetInnerHTML={{ __html: renderCustomerEmailHtml(cur.body) }} />}
+                {lastBlock?.detail?.reason
+                  ? <div className="text-[12px]" style={{ color: '#DC2626' }}>Versand aktuell blockiert: {lastBlock.detail.reason}. Nächster Schritt wird nach Wegfall der Sperre serverseitig ausgeführt.</div>
+                  : validAppr
+                    ? <div className="text-[12px] text-[var(--text-secondary)]">Reguläre Antwort — wird nach Ablauf der 60-Minuten-Wartezeit (ab der ersten unbeantworteten Kundennachricht) automatisch serverseitig versendet. Kein manueller Freigabeknopf nötig.</div>
+                    : <div className="text-[12px] text-[var(--text-secondary)]">In Prüfung durch Grokbot.</div>}
+              </div>
+            </CardBody>
+          </Card>
+        );
+      })()}
 
       {/* Ausdrücklich angeforderte Vorlagen — NICHT versendet, warten auf Versandauftrag (gelb/orange). */}
       {t.drafts.filter((d) => d.templateOnly && d.status !== 'sent' && d.status !== 'superseded' && d.status !== 'rejected').map((d) => (
