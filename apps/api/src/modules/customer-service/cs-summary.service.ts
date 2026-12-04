@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { createHash } from 'crypto';
 import Anthropic from '@anthropic-ai/sdk';
 import { PrismaService } from '../../prisma/prisma.service';
+import { CsAuditService } from './cs-audit.service';
 
 /**
  * AB14 — INHALTLICHE KI-Zusammenfassung des gesamten Ticketverlaufs (keine Feld-Aneinanderreihung).
@@ -20,7 +21,7 @@ export class CsSummaryService {
   private readonly client: Anthropic | null;
   private readonly model = 'claude-haiku-4-5-20251001';
 
-  constructor(private readonly config: ConfigService, private readonly prisma: PrismaService) {
+  constructor(private readonly config: ConfigService, private readonly prisma: PrismaService, private readonly audit: CsAuditService) {
     const apiKey = this.config.get<string>('ANTHROPIC_API_KEY');
     this.client = apiKey ? new Anthropic({ apiKey, timeout: 60000, maxRetries: 1 }) : null;
   }
@@ -113,8 +114,9 @@ export class CsSummaryService {
       await this.prisma.csTicket.update({ where: { id: ticketId }, data: { aiSummary: { text } as any, aiSummaryAt: new Date(), aiSummarySig: sig } });
       return { generated: true };
     } catch (e: any) {
-      this.logger.warn(`Summary-Erzeugung fehlgeschlagen (${ticketId}): ${String(e?.message ?? e).slice(0, 120)}`);
-      return { generated: false, reason: 'error' };
+      const reason = String(e?.message ?? e).slice(0, 180);
+      this.logger.warn(`Summary-Erzeugung fehlgeschlagen (${ticketId}): ${reason}`);
+      return { generated: false, reason };
     }
   }
 
@@ -144,12 +146,18 @@ export class CsSummaryService {
     // changed (bis changedCap) + missing, auf max begrenzt → fehlende Tickets füllen das von changed
     // ungenutzte Budget auf und erhalten garantiert mindestens die Hälfte.
     const ids = [...changed.map((r) => r.id), ...missing.map((r) => r.id)].slice(0, max);
-    let generated = 0; let checked = 0;
+    let generated = 0; let checked = 0; let firstFailReason: string | null = null;
     // In kleinen PARALLELEN Blöcken (Haiku) ausführen, um die Wartezeit je Takt zu begrenzen.
     for (let i = 0; i < ids.length; i += 4) {
       const chunk = ids.slice(i, i + 4);
-      const results = await Promise.all(chunk.map((id) => this.generateForTicket(orgId, id).catch(() => ({ generated: false }))));
-      for (const res of results) { checked++; if (res.generated) generated++; }
+      const results = await Promise.all(chunk.map((id) => this.generateForTicket(orgId, id).catch((e: any) => ({ generated: false, reason: String(e?.message ?? e).slice(0, 180) }))));
+      for (const res of results) { checked++; if (res.generated) generated++; else if (!firstFailReason && (res as any).reason && (res as any).reason !== 'unchanged') firstFailReason = (res as any).reason; }
+    }
+    // §1 Diagnose: wurden Kandidaten geprüft, aber NICHTS erzeugt (und nicht nur „unchanged"), den ERSTEN
+    // Fehlergrund protokollieren (z. B. AI-Ratenlimit/Guthaben/Authentifizierung) — sichtbar in den Audit-Logs,
+    // damit die Ursache einer stockenden Zusammenfassungs-Erzeugung ohne Server-Logs erkennbar ist.
+    if (generated === 0 && checked > 0 && firstFailReason) {
+      await this.audit.log(orgId, { actorType: 'system', action: 'summary.batch_failed', entityType: 'ticket', summary: `KI-Zusammenfassung: ${checked} Ticket(s) geprüft, 0 erzeugt — erster Fehlergrund: ${firstFailReason}` }).catch(() => undefined);
     }
     return { generated, checked, changedQueued: changed.length };
   }
