@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuditService } from './cs-audit.service';
 import { ticketAgeCutoff, isTechnicalSender, MARKETING_MAILBOX } from './cs-wait.util';
@@ -82,6 +82,57 @@ export class CsOrchestratorService {
       if (active) return { id: active.id, deduplicated: true };
       throw e;
     }
+  }
+
+  /**
+   * Neue Arbeitsanweisung an Lea (Super-Admin/Owner) — auch bei bereits abgeschlossenen Tickets.
+   * Legt die Anweisung als internen Verlaufseintrag ab und startet GENAU für dieses Ticket eine neue
+   * Bearbeitungsrunde (draft_request an Lea). KEINE pauschale Reaktivierung anderer Tickets, keine
+   * Umgehung der Sicherheitsprüfungen: Lea erstellt, Grokbot prüft, der Hub führt aus (automatischer
+   * Versand nach Freigabe). mode='template' (templateOnly) → ausdrücklich angeforderte Vorlage, die
+   * NICHT automatisch versendet wird (wartet auf den Versenden-Button).
+   */
+  async adminInstruct(orgId: string, ticketId: string, actor: { userId?: string; name?: string | null }, body: { text: string; templateOnly?: boolean }) {
+    const ticket = await this.prisma.csTicket.findFirst({ where: { id: ticketId, orgId }, select: { id: true, ticketNo: true, status: true } });
+    if (!ticket) throw new NotFoundException('Ticket nicht gefunden');
+    const text = (body.text ?? '').trim();
+    if (!text) throw new BadRequestException('Anweisungstext erforderlich');
+    const templateOnly = body.templateOnly === true;
+    await this.prisma.csTicketMessage.create({ data: { orgId, ticketId, direction: 'internal', author: 'staff', fromAddress: actor.name ?? 'Business Hub', subject: `Arbeitsanweisung an Lea${templateOnly ? ' (nur Vorlage)' : ''}`, body: text, receivedAt: new Date() } }).catch(() => undefined);
+    // Abgeschlossenes/ausgeschlossenes Ticket NUR für diese Runde wieder aktiv setzen (explizite Anweisung).
+    if (ticket.status === 'resolved' || ticket.status === 'age_excluded') {
+      await this.prisma.csTicket.update({ where: { id: ticketId }, data: { status: 'in_progress', assignee: 'lea', resolvedAt: null, resolvedReason: null } }).catch(() => undefined);
+    }
+    const r = await this.enqueue(orgId, { type: 'draft_request', targetRole: 'lea', ticketId, dedupKey: `instruct:${ticketId}:${Date.now()}`, payload: { trigger: 'admin_instruction', instruction: text, templateOnly } });
+    await this.wakeRole(orgId, 'lea').catch(() => undefined);
+    await this.audit.log(orgId, { actorType: 'user', actorId: actor.userId, actorName: actor.name ?? undefined, action: 'ticket.admin_instruction', entityType: 'ticket', entityId: ticketId, ticketId, summary: `${ticket.ticketNo}: neue Anweisung an Lea${templateOnly ? ' (nur Vorlage, kein Auto-Versand)' : ' (regulärer Ablauf, Versand nach Grokbot-Freigabe)'}` });
+    return { ok: true, taskId: r.id };
+  }
+
+  /**
+   * Ausdrücklicher Versandauftrag für eine zuvor als Vorlage erstellte Antwort (Versenden-Button).
+   * Hebt die Vorlagen-Sperre (templateOnly) auf und überführt den Entwurf in den REGULÄREN Ablauf
+   * (Grokbot-Prüfung bzw. serverseitige Ausführung bei vorhandener Freigabe). UMGEHT KEINE
+   * Sicherheitsprüfungen. Bereits versendete/ersetzte Vorlagen werden nicht erneut versendet.
+   */
+  async requestTemplateSend(orgId: string, ticketId: string, draftId: string, actor: { userId?: string; name?: string | null }) {
+    const draft = await this.prisma.csDraft.findFirst({ where: { id: draftId, orgId, ticketId }, select: { id: true, status: true } });
+    if (!draft) throw new NotFoundException('Entwurf nicht gefunden');
+    if (draft.status === 'sent') throw new BadRequestException('Diese Vorlage wurde bereits versendet.');
+    if (draft.status === 'superseded' || draft.status === 'rejected') throw new BadRequestException('Diese Vorlage ist nicht mehr aktuell (ersetzt/abgelehnt).');
+    await this.prisma.csDraft.update({ where: { id: draftId }, data: { templateOnly: false } });
+    const approval = await this.prisma.csApproval.findFirst({ where: { orgId, draftId, decision: 'approved', valid: true, usedAt: null }, orderBy: { createdAt: 'desc' }, select: { id: true } });
+    if (draft.status === 'approved' && approval) {
+      await this.enqueue(orgId, { type: 'execute_check', targetRole: 'lea', ticketId, draftId, approvalId: approval.id, dedupKey: `execcheck:${approval.id}`, payload: { approvalId: approval.id, trigger: 'template_send_order' } });
+      await this.prisma.csTicket.update({ where: { id: ticketId }, data: { status: 'waiting_for_send', assignee: 'lea' } }).catch(() => undefined);
+      await this.wakeRole(orgId, 'lea').catch(() => undefined);
+    } else {
+      await this.enqueue(orgId, { type: 'review_request', targetRole: 'grokbot', ticketId, draftId, dedupKey: `review:${draftId}:sendorder`, payload: { trigger: 'template_send_order' } });
+      await this.prisma.csTicket.update({ where: { id: ticketId }, data: { status: 'waiting_for_review', assignee: 'grokbot' } }).catch(() => undefined);
+      await this.wakeRole(orgId, 'grokbot').catch(() => undefined);
+    }
+    await this.audit.log(orgId, { actorType: 'user', actorId: actor.userId, actorName: actor.name ?? undefined, action: 'ticket.template_send_ordered', entityType: 'draft', entityId: draftId, ticketId, summary: `Versandauftrag für Vorlage erteilt (${draft.status === 'approved' && approval ? 'Ausführung' : 'Grokbot-Prüfung'} angestoßen) — regulärer Ablauf, keine Umgehung` });
+    return { ok: true };
   }
 
   /**

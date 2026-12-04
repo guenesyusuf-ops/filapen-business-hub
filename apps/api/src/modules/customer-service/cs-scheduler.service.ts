@@ -316,15 +316,16 @@ export class CsSchedulerService {
    * Mitarbeiteranfrage" und „Grokbot zuständig trotz erledigter QC" (z. B. FT-0024).
    */
   async reconcileTicketStatesAndAssignees(orgId: string): Promise<{ statusFixed: number; assigneeFixed: number }> {
-    const rows = await this.prisma.$queryRaw<Array<{ id: string; status: string; assignee: string | null; open_staff: string | null; has_submitted: boolean; has_valid_approval: boolean; has_send: boolean }>>`
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; status: string; assignee: string | null; open_staff: string | null; has_submitted: boolean; has_template_pending: boolean; has_valid_approval: boolean; has_send: boolean }>>`
       SELECT t.id, t.status, t.assignee,
         (SELECT s.assignee FROM cs_staff_requests s WHERE s.ticket_id = t.id AND s.status = 'open' ORDER BY s.created_at ASC LIMIT 1) AS open_staff,
         EXISTS (SELECT 1 FROM cs_drafts d WHERE d.ticket_id = t.id AND d.status = 'submitted') AS has_submitted,
-        EXISTS (SELECT 1 FROM cs_approvals a WHERE a.ticket_id = t.id AND a.decision = 'approved' AND a.valid = true AND a.used_at IS NULL) AS has_valid_approval,
+        EXISTS (SELECT 1 FROM cs_drafts d WHERE d.ticket_id = t.id AND d.template_only = true AND d.status IN ('approved','submitted')) AS has_template_pending,
+        EXISTS (SELECT 1 FROM cs_approvals a JOIN cs_drafts d ON d.id = a.draft_id WHERE a.ticket_id = t.id AND a.decision = 'approved' AND a.valid = true AND a.used_at IS NULL AND (d.template_only IS NOT TRUE)) AS has_valid_approval,
         EXISTS (SELECT 1 FROM cs_executions e WHERE e.ticket_id = t.id AND e.action_type = 'send_email' AND e.status = 'succeeded') AS has_send
       FROM cs_tickets t
       WHERE t.org_id = ${orgId}::uuid
-        AND t.status NOT IN ('resolved','age_excluded','template_created')
+        AND t.status NOT IN ('resolved','age_excluded')
       LIMIT 2000`;
     let statusFixed = 0; let assigneeFixed = 0;
     for (const f of rows) {
@@ -338,6 +339,7 @@ export class CsSchedulerService {
         else if (a === 'lager' || a === 'lager@filapen.de') { tgtStatus = 'waiting_for_lager'; tgtAssignee = 'lager'; }
         // unbekannter Zuständiger → Status nicht erzwingen (keine Änderung in dieser Runde)
       } else if (f.has_submitted) { tgtStatus = 'waiting_for_review'; tgtAssignee = 'grokbot'; }
+      else if (f.has_template_pending) { tgtStatus = 'template_created'; tgtAssignee = null; }
       else if (f.has_valid_approval) { tgtStatus = 'waiting_for_send'; tgtAssignee = 'lea'; }
       else {
         // KEIN operativer Blocker, keine laufende QC, keine offene Freigabe. Den Status NICHT aus einem
@@ -345,7 +347,7 @@ export class CsSchedulerService {
         // Kunde"/„In Bearbeitung" werden beim Versand anhand des tatsächlich nötigen nächsten Schritts
         // gesetzt (awaitsCustomer/closesTicket) und bleiben hier erhalten. Nur eindeutig VERALTETE
         // QC-/Freigabe-Status korrigieren und eine veraltete Grokbot-Zuständigkeit bereinigen.
-        if (f.status === 'waiting_for_review' || f.status === 'approved' || f.status === 'waiting_for_send') {
+        if (f.status === 'waiting_for_review' || f.status === 'approved' || f.status === 'waiting_for_send' || f.status === 'template_created') {
           tgtStatus = 'in_progress'; tgtAssignee = 'lea';
         } else if ((f.assignee ?? '') === 'grokbot') {
           tgtAssignee = f.status === 'waiting_for_customer' ? null : 'lea';
@@ -488,6 +490,11 @@ export class CsSchedulerService {
       take: 200,
     });
     const marketingPaused = !!s?.marketingPaused;
+    // Ausdrücklich angeforderte Vorlagen (templateOnly) NIE automatisch ausführen — sie warten auf den
+    // ausdrücklichen Versandauftrag (Versenden-Button).
+    const tplDraftIds = new Set(
+      (await this.prisma.csDraft.findMany({ where: { orgId, id: { in: approvals.map((a) => a.draftId).filter((d): d is string => !!d) }, templateOnly: true }, select: { id: true } })).map((d) => d.id),
+    );
 
     // Wartezeit-Anker (erste noch unbeantwortete Kundennachricht) — DIESELBE Grundlage wie die
     // Freigabekontrolle (cs-approval.requestExecution über waitAnchorsByTicket).
@@ -502,6 +509,8 @@ export class CsSchedulerService {
       // führen zu KEINER Ausführung (werden separat ausgeschlossen).
       const lcmAge = a.ticket?.lastCustomerMessageAt ? new Date(a.ticket.lastCustomerMessageAt).getTime() : 0;
       if (lcmAge < ageCutMs) continue;
+      // Vorlage (templateOnly) → kein automatischer Versand.
+      if (a.draftId && tplDraftIds.has(a.draftId)) continue;
       // Marketing-Postfach pausiert → keine Versandprüfung/kein Versand für marketing@-Tickets.
       if (marketingPaused && (a.ticket?.mailbox ?? '').toLowerCase() === MARKETING_MAILBOX) continue;
       // Wartezeit ab der ERSTEN noch unbeantworteten Kundennachricht (nicht der letzten).

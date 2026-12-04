@@ -5987,6 +5987,9 @@ model CsDraft {
   kcRelease         Json?    @map("kc_release") @db.JsonB
   checksum          String   @db.VarChar(64)
   status            String   @default("submitted") @db.VarChar(20)
+  // true = AUSDRÜCKLICH angeforderte Vorlage (nicht zum automatischen Versand). Der Scheduler/Gate
+  // führt sie NICHT automatisch aus; sie wartet auf einen ausdrücklichen Versandauftrag (Versenden-Button).
+  templateOnly      Boolean? @map("template_only")
   createdByBotId    String?  @map("created_by_bot_id") @db.Uuid
   createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz
 

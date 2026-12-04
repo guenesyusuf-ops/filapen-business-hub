@@ -104,7 +104,7 @@ export interface CsTicket {
 }
 
 export interface CsMessage { id: string; direction: string; author: string; externalMessageId: string | null; fromAddress: string | null; subject: string | null; body: string | null; attachments: any; receivedAt: string | null; createdAt: string; }
-export interface CsDraft { id: string; draftGroupId: string; versionNum: number; customerMessageId: string | null; subject: string | null; body: string | null; recipients: any; attachments: any; plannedActions: any; knowledgeRefs: any; checksum: string; status: string; createdByBotId: string | null; createdAt: string; }
+export interface CsDraft { id: string; draftGroupId: string; versionNum: number; customerMessageId: string | null; subject: string | null; body: string | null; recipients: any; attachments: any; plannedActions: any; knowledgeRefs: any; checksum: string; status: string; templateOnly?: boolean | null; createdByBotId: string | null; createdAt: string; }
 export interface CsApproval { id: string; draftId: string; draftGroupId: string; draftVersionNum: number; decision: string; checksum: string | null; approvedActions: any; reviewedKnowledge: any; requiredConditions: any; reviewerBotRole: string | null; correctionNotes: string | null; valid: boolean; invalidatedReason: string | null; usedAt: string | null; createdAt: string; kcReleaseSig?: string | null; waitExemption?: boolean; waitExemptionReason?: string | null; }
 export interface CsExecution { id: string; approvalId: string | null; idempotencyKey: string; actionType: string; status: string; simulated: boolean; detail: any; createdAt: string; completedAt: string | null; }
 export interface CsTicketSummary { wants: string | null; history: string[]; answered: string[]; measures: string[]; staffDecisions: string[]; open: string[]; deadlines: string[]; }
@@ -148,6 +148,8 @@ export const csApi = {
   answerStaffRequest: (id: string, answer: string) => call(`/staff-requests/${id}/answer`, { method: 'POST', body: JSON.stringify({ answer }) }),
   reassignStaffRequest: (id: string, assignee: string) => call(`/staff-requests/${id}/reassign`, { method: 'POST', body: JSON.stringify({ assignee }) }),
   assignTicket: (id: string, assignee: string) => call(`/tickets/${id}/assign`, { method: 'POST', body: JSON.stringify({ assignee }) }),
+  instructTicket: (id: string, text: string, mode: 'auto' | 'template' = 'auto') => call(`/tickets/${id}/instruct`, { method: 'POST', body: JSON.stringify({ text, mode }) }),
+  sendTemplateOrder: (id: string, draftId: string) => call(`/tickets/${id}/drafts/${draftId}/send-order`, { method: 'POST' }),
   listTicketAttachments: (ticketId: string) => call<CsAttachment[]>(`/tickets/${ticketId}/attachments`),
   attachmentContentUrl: (attId: string, download = false) => `${API_URL}/api/customer-service/attachments/${attId}/content${download ? '?download=1' : ''}`,
   listFollowups: (status?: string) => call<CsFollowup[]>(`/followups${qs({ status })}`),

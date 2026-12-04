@@ -86,6 +86,7 @@ export default function CsTicketDetailPage() {
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [atts, setAtts] = useState<CsAttachment[]>([]);
+  const [instruction, setInstruction] = useState('');
 
   const load = useCallback(async () => {
     try {
@@ -106,6 +107,19 @@ export default function CsTicketDetailPage() {
     catch (e: any) { setError(e.message ?? 'Weiterleitung fehlgeschlagen'); } finally { setBusy(null); }
   };
   const goBack = () => { if (typeof window !== 'undefined' && window.history.length > 1) router.back(); else router.push('/customer-service/tickets'); };
+
+  const doInstruct = async (mode: 'auto' | 'template') => {
+    const text = instruction.trim();
+    if (!text) return;
+    setBusy('instruct');
+    try { await csApi.instructTicket(id, text, mode); setInstruction(''); await load(); }
+    catch (e: any) { setError(e.message ?? 'Anweisung fehlgeschlagen'); } finally { setBusy(null); }
+  };
+  const doSendTemplate = async (draftId: string) => {
+    setBusy(`send-${draftId}`);
+    try { await csApi.sendTemplateOrder(id, draftId); await load(); }
+    catch (e: any) { setError(e.message ?? 'Versandauftrag fehlgeschlagen'); } finally { setBusy(null); }
+  };
 
   const answerStaff = async (srId: string) => {
     const txt = (answers[srId] ?? '').trim();
@@ -363,6 +377,29 @@ export default function CsTicketDetailPage() {
         </Card>
       )}
 
+      {/* Ausdrücklich angeforderte Vorlagen — NICHT versendet, warten auf Versandauftrag (gelb/orange). */}
+      {t.drafts.filter((d) => d.templateOnly && d.status !== 'sent' && d.status !== 'superseded' && d.status !== 'rejected').map((d) => (
+        <Card key={`tpl-${d.id}`}>
+          <CardHeader title="Vorlage – nicht versendet" meta={`v${d.versionNum}`} />
+          <CardBody>
+            <div className="rounded-lg border border-[rgb(var(--color-warning))]/45 bg-[rgb(var(--color-warning))]/8 p-3 flex flex-col gap-2">
+              <div className="flex items-center gap-2 flex-wrap text-[12px]">
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-[rgb(var(--color-warning))]/15 text-[rgb(var(--color-warning))] font-medium">Nur Vorlage · nicht versendet</span>
+                <span className="text-[var(--text-tertiary)]">{d.status === 'approved' ? 'freigegeben' : d.status === 'submitted' ? 'in Prüfung' : d.status}</span>
+              </div>
+              {d.subject && <div className="text-[13px] font-medium text-[var(--text-primary)]">{d.subject}</div>}
+              {d.body && <div className="rounded-lg border border-[var(--border-color)] bg-[var(--card-bg)] text-[var(--text-primary)] p-3" dangerouslySetInnerHTML={{ __html: renderCustomerEmailHtml(d.body) }} />}
+              {isAdmin && (
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Button variant="primary" size="sm" loading={busy === `send-${d.id}`} onClick={() => doSendTemplate(d.id)}>Versenden (Versandauftrag an Lea)</Button>
+                  <span className="text-[11px] text-[var(--text-tertiary)]">Durchläuft Prüfung/Freigabe und serverseitigen Versand — keine Umgehung der Sicherheitsprüfungen.</span>
+                </div>
+              )}
+            </div>
+          </CardBody>
+        </Card>
+      ))}
+
       {/* Mitarbeiteranfragen */}
       {t.staffRequests.length > 0 && (
         <Card>
@@ -398,6 +435,23 @@ export default function CsTicketDetailPage() {
                   )}
                 </div>
               ))}
+            </div>
+          </CardBody>
+        </Card>
+      )}
+
+      {/* Neue Anweisung an Lea — dauerhaft verfügbar, auch bei abgeschlossenen Tickets (Owner/Admin). */}
+      {isAdmin && (
+        <Card>
+          <CardHeader title="Neue Anweisung an Lea" />
+          <CardBody>
+            <div className="flex flex-col gap-2">
+              <Textarea rows={3} value={instruction} onChange={(e) => setInstruction(e.target.value)} placeholder='z. B. „Schreibe dem Kunden, dass seine Bestellung zurückerstattet wurde." (regulärer Ablauf: Lea → Grokbot → automatischer Versand) oder „Erstelle mir erstmal eine Vorlage." (nur Vorlage)' />
+              <div className="flex items-center gap-2 flex-wrap">
+                <Button variant="primary" size="sm" loading={busy === 'instruct'} onClick={() => doInstruct('auto')}>An Lea senden (Versand nach Freigabe)</Button>
+                <button disabled={busy === 'instruct' || !instruction.trim()} onClick={() => doInstruct('template')} className={buttonClass('ghost', 'sm')}>Nur Vorlage erstellen</button>
+                <span className="text-[11px] text-[var(--text-tertiary)]">Startet die reguläre Bearbeitung. Der automatische Versand nach Grokbot-Freigabe bleibt Standard; „Nur Vorlage" wartet auf einen späteren Versandauftrag.</span>
+              </div>
             </div>
           </CardBody>
         </Card>

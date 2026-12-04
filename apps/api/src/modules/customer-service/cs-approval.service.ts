@@ -622,6 +622,11 @@ export class CsApprovalService {
     checks.checksumMatches = current === draft!.checksum && current === approval!.checksum;
     if (!checks.checksumMatches) return block('pruefsumme_abweichung', checks);
 
+    // AUSDRÜCKLICH ANGEFORDERTE VORLAGE (templateOnly): NICHT automatisch versenden. Erst der ausdrückliche
+    // Versandauftrag (Versenden-Button) hebt templateOnly auf und überführt den Entwurf in den regulären
+    // Ablauf. Schützt vor versehentlichem Auto-Versand durch Scheduler/Gate.
+    if ((draft as any).templateOnly === true) return block('vorlage_nicht_zum_versand', checks);
+
     // INTERNE E-MAIL-AKTIONEN (send_internal_email / forward_email): NICHT kundengerichtet. Laufen durch
     // dieselbe Freigabekontrolle (gültige Grokbot-Freigabe, Prüfsumme, Modus, Idempotenz, einmaliger
     // Verbrauch), ABER ohne kundenspezifische Prüfungen (Wartezeit, Doppelantwort-Schutz, Thread-Pre-Send,

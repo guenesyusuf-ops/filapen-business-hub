@@ -170,6 +170,24 @@ export class CustomerServiceController {
     return { ok: true, assignee };
   }
 
+  /** Neue Arbeitsanweisung an Lea (auch bei abgeschlossenen Tickets) — Owner/Admin. Startet die
+   *  reguläre Bearbeitungsrunde (Lea → Grokbot → Versand); mode='template' erstellt nur eine Vorlage. */
+  @Post('tickets/:id/instruct')
+  async instruct(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: { text: string; mode?: string }) {
+    const ctx = extractAuthContext(a, this.auth);
+    assertOwnerOrAdmin(ctx.role);
+    return this.orchestrator.adminInstruct(ctx.orgId, id, { userId: ctx.userId, name: ctx.name }, { text: body?.text, templateOnly: body?.mode === 'template' });
+  }
+
+  /** Ausdrücklicher Versandauftrag für eine erstellte Vorlage (Versenden-Button) — Owner/Admin.
+   *  Überführt die Vorlage in den regulären Ablauf (keine Umgehung der Sicherheitsprüfungen). */
+  @Post('tickets/:id/drafts/:draftId/send-order')
+  async sendTemplateOrder(@Headers('authorization') a: string, @Param('id') id: string, @Param('draftId') draftId: string) {
+    const ctx = extractAuthContext(a, this.auth);
+    assertOwnerOrAdmin(ctx.role);
+    return this.orchestrator.requestTemplateSend(ctx.orgId, id, draftId, { userId: ctx.userId, name: ctx.name });
+  }
+
   @Post('staff-requests/:id/answer')
   async answerStaffRequest(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: { answer: string }) {
     const ctx = extractAuthContext(a, this.auth);
