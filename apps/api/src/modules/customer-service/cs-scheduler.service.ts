@@ -7,6 +7,7 @@ import { CsReportService } from './cs-report.service';
 import { CsOutlookService } from './cs-outlook.service';
 import { CsAttachmentService } from './cs-attachment.service';
 import { CsAuditService } from './cs-audit.service';
+import { CsApprovalService } from './cs-approval.service';
 import { waitAnchorsByTicket, ticketAgeCutoff, CS_MAX_TICKET_AGE_DAYS, isRecheckableBlockReason, MARKETING_MAILBOX, extractCustomerEmailFromText } from './cs-wait.util';
 
 /**
@@ -37,7 +38,50 @@ export class CsSchedulerService {
     private readonly outlook: CsOutlookService,
     private readonly attachments: CsAttachmentService,
     private readonly audit: CsAuditService,
+    private readonly approvals: CsApprovalService,
   ) {}
+
+  /**
+   * AB5/AB15 — SERVERSEITIGE Ausführungs-Absicherung: Ein Bot darf eine notwendige Aktion nicht dadurch
+   * verlieren, dass er den execute_check-Auftrag bestätigt, OHNE /execute aufzurufen. Dieser Schritt führt
+   * gültige, fällige, noch NICHT ausgeführte freigegebene Aktionen nach einer Karenzzeit (Lea hat Vorrang)
+   * SELBST über die bestehende Freigabekontrolle (Gate) aus — mit allen Pflichtprüfungen (Wartezeit,
+   * Doppelantwort, Empfänger, Prüfsumme, Modus). Pro Aktion idempotent; bereits ausgeführte Aktionen werden
+   * übersprungen. Kein Doppelversand, keine Umgehung des Gates. Behebt „freigegeben aber nie versendet"
+   * (z. B. FT-0136/FT-1185) und holt fehlende Einzelaktionen von Mehrfach-Freigaben nach (FT-1304/0886/1273).
+   */
+  async executeDueApprovalsServerSide(orgId: string): Promise<{ attempted: number; executed: number; blocked: number }> {
+    const s = await this.prisma.csSettings.findUnique({ where: { orgId }, select: { autoOrchestration: true } });
+    if (!s?.autoOrchestration) return { attempted: 0, executed: 0, blocked: 0 };
+    const leaCred = await this.prisma.csBotCredential.findFirst({ where: { orgId, botRole: 'lea', active: true, revokedAt: null }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true } }).catch(() => null);
+    const leaCtx = { orgId, botId: leaCred?.id ?? '00000000-0000-0000-0000-000000000000', name: leaCred?.name ?? 'Hub-Nachholung', role: 'lea', scopes: ['action:request'] };
+    const cutoffAge = new Date(Date.now() - 20 * 60000); // Lea bekommt zuerst ~20 Min Vorrang
+    const rows = await this.prisma.csApproval.findMany({
+      where: { orgId, decision: 'approved', valid: true, usedAt: null, createdAt: { lt: cutoffAge } },
+      select: { id: true, ticketId: true, draftId: true, approvedActions: true, executedActions: true },
+      orderBy: { createdAt: 'asc' }, take: 30,
+    });
+    let attempted = 0; let executed = 0; let blocked = 0;
+    for (const a of rows) {
+      if (executed >= 15) break;
+      const actions = Array.isArray(a.approvedActions) ? (a.approvedActions as any[]) : [];
+      const done: string[] = Array.isArray(a.executedActions) ? (a.executedActions as string[]) : [];
+      for (let idx = 0; idx < actions.length; idx++) {
+        const act = actions[idx];
+        if (!act?.type) continue;
+        const disc = String(act?.params?.to ?? act?.params?.sourceMessageId ?? act?.params?.orderExternalId ?? act?.params?.orderNumber ?? '').toLowerCase();
+        const key = `${idx}:${act.type}:${disc}`;
+        if (done.includes(key)) continue; // bereits ausgeführt → überspringen (kein Doppelversand)
+        attempted++;
+        try {
+          const r: any = await this.approvals.requestExecution(leaCtx as any, { ticketId: a.ticketId!, draftId: a.draftId!, approvalId: a.id, actionType: act.type, idempotencyKey: `srv:${a.id}:${idx}`, actionIndex: idx });
+          if (r?.allowed || r?.idempotent) executed++; else blocked++;
+        } catch { blocked++; }
+      }
+    }
+    if (executed || blocked) await this.audit.log(orgId, { actorType: 'system', action: 'execution.server_side_nachhol', entityType: 'approval', summary: `Serverseitige Ausführungs-Absicherung: ${executed} Aktion(en) ausgeführt/idempotent, ${blocked} (noch) blockiert (reguläre Pflichtprüfungen) von ${attempted} geprüft` });
+    return { attempted, executed, blocked };
+  }
 
   @Cron(CronExpression.EVERY_5_MINUTES, { name: 'cs-orchestration-tick' })
   async scheduledTick() {
@@ -75,6 +119,9 @@ export class CsSchedulerService {
     const staffObsolete = await this.obsoleteStaleStaffRequests(orgId).catch(() => ({ obsoleted: 0 }));
     const contactFix = await this.fixContactFormCustomers(orgId).catch(() => ({ checked: 0, fixed: 0 }));
     const dueExecutions = await this.enqueueDueExecutions(orgId);
+    // AB5/AB15: serverseitige Ausführungs-Absicherung — gültige, fällige, nicht ausgeführte Aktionen nach
+    // Karenzzeit selbst über den Gate ausführen (falls ein Bot nur bestätigt, ohne /execute aufzurufen).
+    const serverSideExec = await this.executeDueApprovalsServerSide(orgId).catch(() => ({ attempted: 0, executed: 0, blocked: 0 }));
     // Posteingang abrufen — intern streng gated (nur Produktiv + freigeschaltet).
     const inbox = await this.outlook.ingestInbox(orgId).catch(() => ({ ingested: 0, reason: 'error' }));
     // Importlücke heilen: aktive Tickets ohne importierte Kundennachricht aus dem bekannten Outlook-Thread
@@ -109,7 +156,7 @@ export class CsSchedulerService {
     const pumpLea = await this.orchestrator.pumpRole(orgId, 'lea').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const pumpGrok = await this.orchestrator.pumpRole(orgId, 'grokbot').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, contactFix, recoveredMsgs, autoClosed, reopened, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, stateReconciled, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
+    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, contactFix, recoveredMsgs, autoClosed, reopened, dueExecutions, serverSideExec, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, stateReconciled, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
   }
 
   /**
