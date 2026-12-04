@@ -77,6 +77,11 @@ export class CsSchedulerService {
     const dueExecutions = await this.enqueueDueExecutions(orgId);
     // Posteingang abrufen — intern streng gated (nur Produktiv + freigeschaltet).
     const inbox = await this.outlook.ingestInbox(orgId).catch(() => ({ ingested: 0, reason: 'error' }));
+    // Importlücke heilen: aktive Tickets ohne importierte Kundennachricht aus dem bekannten Outlook-Thread
+    // nachladen (verhindert leere Tickets mit Endlos-Entwurfsaufträgen, z. B. FT-0763). Vor der Übergabe an Lea.
+    const recoveredMsgs = await this.outlook.recoverMissingInboundMessages(orgId, { max: 10 }).catch(() => ({ candidates: 0, recovered: 0, stillEmpty: 0 }));
+    // Verifizierter Auto-Abschluss (Punkt 4): nur nachweisbar beantwortete / Grokbot-freigegebene No-Reply-Fälle.
+    const autoClosed = await this.autoCloseVerified(orgId).catch(() => ({ closedCovered: 0, closedNoReply: 0 }));
     // Neue/offene Tickets an Lea übergeben (draft_request, FIFO, dedupliziert) — nur im Live-Betrieb.
     const activated = await this.orchestrator.activateNewTickets(orgId).catch(() => ({ activated: 0, reason: 'error' }));
     // Fehlende Mitarbeiterbenachrichtigungen nachziehen, dann real zustellen (Produktiv + Not-Aus aus).
@@ -99,7 +104,7 @@ export class CsSchedulerService {
     const pumpLea = await this.orchestrator.pumpRole(orgId, 'lea').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const pumpGrok = await this.orchestrator.pumpRole(orgId, 'grokbot').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);
-    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, contactFix, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
+    return { reclaimed, backfill, reReviewed, reclass, reclassRepair, aged, staffObsolete, contactFix, recoveredMsgs, autoClosed, dueExecutions, inbox, activated, staffNotifyEnsured, staffNotified, reconciled, outboundBackfill, attachments, pumpLea, pumpGrok, backlog, dailyReport };
   }
 
   /**
@@ -221,6 +226,45 @@ export class CsSchedulerService {
     await this.prisma.csFollowup.updateMany({ where: { orgId, staffRequestId: { in: ids }, status: 'pending' }, data: { status: 'cancelled' } }).catch(() => undefined);
     await this.audit.log(orgId, { actorType: 'system', action: 'staff_request.obsoleted_age', entityType: 'staff_request', summary: `${ids.length} überholte Mitarbeiteranfrage(n) (Ticket älter als ${CS_MAX_TICKET_AGE_DAYS} Tage/ausgeschlossen) aus der aktiven Liste genommen (Verlauf bleibt erhalten)` });
     return { obsoleted: ids.length };
+  }
+
+  /**
+   * VERIFIZIERTER Auto-Abschluss (Punkt 4): schließt ein Ticket NUR mit konkretem Nachweis.
+   *  (a) Grokbot hat den Abschluss ohne Antwortbedarf freigegeben (Audit `ticket.closed_no_reply`), der
+   *      Ticketstatus wurde aber nicht fortgeschrieben → nachziehen (fehlerhafte Statusfortschreibung).
+   *  (b) Das Ticket ist durch eine TATSÄCHLICH VERSENDETE gemeinsame Antwort abgedeckt: es steht in den
+   *      coveredTicketIds eines versendeten Entwurfs, dessen Hauptticket einen erfolgreichen send_email hat.
+   * KEINE pauschale Schließung wegen fehlendem Entwurf; ein erledigter Bot-Auftrag oder eine reine interne
+   * Weiterleitung genügen NICHT. Keine Schließung, wenn NACH dem Nachweis eine neue Kundennachricht kam.
+   */
+  async autoCloseVerified(orgId: string): Promise<{ closedCovered: number; closedNoReply: number }> {
+    const noReply = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT DISTINCT t.id FROM cs_tickets t
+      JOIN cs_audit_logs a ON a.entity_id = t.id AND a.action = 'ticket.closed_no_reply'
+      WHERE t.org_id = ${orgId}::uuid AND t.status NOT IN ('resolved','age_excluded')
+        AND NOT EXISTS (SELECT 1 FROM cs_ticket_messages m WHERE m.ticket_id = t.id AND m.direction = 'inbound' AND m.created_at > a.created_at)
+      LIMIT 200`;
+    let closedNoReply = 0;
+    for (const r of noReply) {
+      await this.prisma.csTicket.update({ where: { id: r.id }, data: { status: 'resolved', resolvedAt: new Date(), resolvedReason: 'no_reply_needed', assignee: null } }).catch(() => undefined);
+      await this.prisma.csBotTask.updateMany({ where: { orgId, ticketId: r.id, status: { in: ['queued', 'claimed', 'processing'] } }, data: { status: 'cancelled', lastError: 'closed_no_reply' } }).catch(() => undefined);
+      closedNoReply++;
+    }
+    const covered = await this.prisma.$queryRaw<Array<{ id: string; main: string }>>`
+      SELECT DISTINCT t.id, d.ticket_id AS main FROM cs_tickets t
+      JOIN cs_drafts d ON t.id = ANY(d.covered_ticket_ids) AND d.status = 'sent' AND d.org_id = ${orgId}::uuid
+      JOIN cs_executions e ON e.ticket_id = d.ticket_id AND e.action_type = 'send_email' AND e.status = 'succeeded'
+      WHERE t.org_id = ${orgId}::uuid AND t.status NOT IN ('resolved','age_excluded') AND t.id <> d.ticket_id
+        AND NOT EXISTS (SELECT 1 FROM cs_ticket_messages m WHERE m.ticket_id = t.id AND m.direction = 'inbound' AND m.created_at > COALESCE(e.completed_at, e.created_at))
+      LIMIT 200`;
+    let closedCovered = 0;
+    for (const r of covered) {
+      await this.prisma.csTicket.update({ where: { id: r.id }, data: { status: 'resolved', resolvedAt: new Date(), resolvedByTicketId: r.main, resolvedReason: 'covered_by_common_answer', assignee: null } }).catch(() => undefined);
+      await this.prisma.csBotTask.updateMany({ where: { orgId, ticketId: r.id, status: { in: ['queued', 'claimed', 'processing'] } }, data: { status: 'cancelled', lastError: 'covered_by_common_answer' } }).catch(() => undefined);
+      closedCovered++;
+    }
+    if (closedNoReply || closedCovered) await this.audit.log(orgId, { actorType: 'system', action: 'ticket.auto_closed_verified', entityType: 'ticket', summary: `Verifizierter Auto-Abschluss: ${closedNoReply}× No-Reply (Grokbot-freigegeben), ${closedCovered}× durch versendete gemeinsame Antwort abgedeckt` });
+    return { closedCovered, closedNoReply };
   }
 
   /**

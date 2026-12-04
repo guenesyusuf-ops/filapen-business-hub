@@ -97,6 +97,8 @@ export function isRecheckableBlockReason(reason: string | undefined | null, s: {
     case 'thread_status_unklar': return true; // vorübergehender Graph-Fehler
     case 'nachricht_unvollstaendig': return true; // Vollinhalt wird per Backfill nachgeladen
     case 'adressaenderung_noch_nicht_erfolgt': return true; // Bestätigung erst nach erfolgter Adressänderung
+    case 'bestellnotizen_deaktiviert': return true; // sobald der Bestellnotizen-Schalter aktiviert wird
+    case 'einrichtungsmodus_kein_schreibzugriff': return s?.mode !== 'setup'; // Produktiv-/Testmodus verlassen Setup
     case 'bedingung_nicht_erfuellt': return false; // nur via confirmCondition
     default: return false; // dauerhaft/unbekannt → keine automatische Wiederholung
   }

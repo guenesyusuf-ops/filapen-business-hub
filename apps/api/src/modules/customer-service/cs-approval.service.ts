@@ -457,6 +457,88 @@ export class CsApprovalService {
   }
 
   /**
+   * SHOPIFY-BESTELLNOTIZ ausführen. Lea erstellt die Aktion (plannedAction `shopify_add_order_note`),
+   * Grokbot gibt sie frei, der Hub führt sie aus. Schreibt AUSSCHLIESSLICH in das Order-Note-Feld,
+   * wenn der EIGENE Schalter (shopifyOrderNotesEnabled) aktiv ist — niemals andere Shopify-Schreibfunktionen.
+   * Bestehende Notizen bleiben erhalten, Dubletten werden verhindert, das Ergebnis wird verifiziert.
+   */
+  private async executeOrderNoteAction(
+    bot: CsBotContext,
+    input: { ticketId: string; draftId: string; actionType: string; idempotencyKey: string },
+    ctx: { ticket: any; draft: any; approval: any; settings: any; execId: string; checks: Record<string, boolean> },
+  ): Promise<any> {
+    const { ticket, draft, approval, settings, execId, checks } = ctx;
+    const block = async (reason: string) => {
+      await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'blocked', simulated: true, detail: { reason, orderNote: true, checks }, completedAt: new Date() } }).catch(() => undefined);
+      await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.blocked', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: reason });
+      return { allowed: false, reason, checks, executionId: execId };
+    };
+
+    const approvedActions = Array.isArray(approval.approvedActions) ? (approval.approvedActions as any[]) : [];
+    const act = approvedActions.find((a) => a?.type === 'shopify_add_order_note') ?? null;
+    checks.actionApproved = !!act;
+    if (!act) return block('aktion_nicht_freigegeben');
+
+    const description = String(act?.params?.text ?? act?.params?.note ?? act?.params?.description ?? '').trim();
+    checks.noteTextPresent = description.length > 0;
+    if (!description) return block('bestellnotiz_text_fehlt');
+
+    // Shopify-Order-ID bestimmen (bevorzugt direkt, sonst über die Bestellnummer auflösen).
+    let orderExternalId = String(act?.params?.orderExternalId ?? act?.params?.orderId ?? '').replace(/[^0-9]/g, '');
+    const orderNumber = String(act?.params?.orderNumber ?? ticket.orderNumber ?? '').trim();
+    if (!orderExternalId && orderNumber) {
+      const found = await this.shopify.findOrders(bot.orgId, { orderNumber, limit: 1 }).catch(() => null);
+      orderExternalId = String((found as any)?.orders?.[0]?.id ?? '').replace(/[^0-9]/g, '');
+    }
+    checks.orderResolved = orderExternalId.length > 0;
+    if (!orderExternalId) return block('bestellung_nicht_bestimmbar');
+
+    checks.operatingModeAllows = settings?.mode === 'test' || settings?.mode === 'production';
+    if (!checks.operatingModeAllows) return block('einrichtungsmodus_kein_schreibzugriff');
+
+    // EIGENER Schalter: im Produktivbetrieb wird OHNE aktivierten Bestellnotizen-Schalter NICHT geschrieben.
+    // Rückstellbare Sperre (die Freigabe wird NICHT verbraucht) → sobald der Schalter an ist, läuft dieselbe
+    // Ausführung automatisch durch. Im Testmodus wird wie üblich simuliert.
+    checks.orderNotesEnabled = settings?.shopifyOrderNotesEnabled === true;
+    if (settings?.mode === 'production' && !checks.orderNotesEnabled) return block('bestellnotizen_deaktiviert');
+
+    const consume = await this.prisma.csApproval.updateMany({ where: { id: approval.id, valid: true, usedAt: null }, data: { usedAt: new Date() } });
+    checks.approvalNotUsed = consume.count === 1;
+    if (!checks.approvalNotUsed) return block('freigabe_bereits_verwendet');
+
+    // Eintrag aufbauen: Datum/Uhrzeit · „Lea – Filapen Kundenservice" · Ticketnummer · Beschreibung · Dublettenmarker.
+    const now = new Date();
+    const dateStr = now.toLocaleString('de-DE', { timeZone: 'Europe/Berlin', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    const hash8 = createHash('sha256').update(`${ticket.ticketNo}|${description}`).digest('hex').slice(0, 8);
+    const marker = `{#${hash8}}`; // identischer Eintrag (gleiches Ticket + gleiche Beschreibung) → kein Doppeleintrag
+    const text = `[${dateStr}] Lea – Filapen Kundenservice · ${ticket.ticketNo} · ${description} ${marker}`;
+
+    const canReal = settings?.mode === 'production' && ticket.simulated === false && checks.orderNotesEnabled;
+    let simulated = true; let result: any = null;
+    if (canReal) {
+      const hasScope = await this.shopify.hasWriteOrders(bot.orgId).catch(() => false);
+      checks.writeOrdersScope = hasScope;
+      if (!hasScope) { await this.prisma.csApproval.updateMany({ where: { id: approval.id }, data: { usedAt: null } }).catch(() => undefined); return block('write_orders_scope_fehlt'); }
+      const r = await this.shopify.addOrderNote(bot.orgId, orderExternalId, { marker, text }, { botId: bot.botId, name: bot.name });
+      if (!r.ok) {
+        await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'failed', simulated: false, approvalId: approval.id, detail: { reason: r.scopeMissing ? 'write_orders_scope_fehlt' : 'bestellnotiz_fehlgeschlagen', error: r.error, orderNote: true, orderExternalId, checks }, completedAt: new Date() } });
+        await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: 'execution.failed', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: `Bestellnotiz fehlgeschlagen: ${r.error}` });
+        return { allowed: false, failed: true, reason: r.scopeMissing ? 'write_orders_scope_fehlt' : 'bestellnotiz_fehlgeschlagen', error: r.error, executionId: execId, checks };
+      }
+      simulated = false;
+      result = { orderExternalId, alreadyPresent: !!r.alreadyPresent };
+    } else {
+      result = { orderExternalId, simulatedOnly: true };
+    }
+
+    await this.prisma.csExecution.update({ where: { id: execId }, data: { status: 'succeeded', simulated, approvalId: approval.id, detail: { reason: simulated ? 'bestellnotiz_simuliert' : 'bestellnotiz_ergaenzt', orderNote: true, actionType: input.actionType, orderExternalId, result, checks }, completedAt: new Date() } });
+    // Interner Verlaufseintrag (KEINE Kundenantwort): dokumentiert die Notiz im Ticketverlauf.
+    await this.prisma.csTicketMessage.create({ data: { orgId: bot.orgId, ticketId: input.ticketId, direction: 'internal', author: 'bot', fromAddress: 'shopify', subject: `Shopify-Bestellnotiz (Bestellung ${orderExternalId})${simulated ? ' — simuliert' : ''}`.slice(0, 500), body: text, receivedAt: new Date() } }).catch(() => undefined);
+    await this.audit.log(bot.orgId, { actorType: 'bot', actorId: bot.botId, actorName: bot.name, action: simulated ? 'execution.order_note_simulated' : 'execution.order_note_added', entityType: 'execution', entityId: execId, ticketId: input.ticketId, summary: `Bestellnotiz ${simulated ? 'simuliert' : 'ergänzt'} (Bestellung ${orderExternalId})`, metadata: { orderNote: true, orderExternalId } });
+    return { allowed: true, simulated, orderNote: true, executionId: execId, checks };
+  }
+
+  /**
    * SERVERSEITIGE FREIGABEKONTROLLE. Prüft vor jeder externen Aktion 11 Bedingungen,
    * erzwingt Idempotenz und verhindert doppelte/parallele Ausführung. Lea-only.
    * In Phase 1A (Einrichtung/Test, keine Integrationen) ist jede Ausführung simuliert.
@@ -545,6 +627,14 @@ export class CsApprovalService {
     // Altersgrenze, neue Kundennachricht) — und zählen NIEMALS als Kundenantwort.
     if (INTERNAL_EMAIL_ACTIONS.has(input.actionType)) {
       return await this.executeInternalEmailAction(bot, input, { ticket: ticket!, draft: draft!, approval: approval!, settings, execId, checks });
+    }
+
+    // SHOPIFY-BESTELLNOTIZ (shopify_add_order_note): KEINE Kundenaktion, sondern eine Dokumentation im
+    // Order-Note-Feld. Läuft durch dieselbe Freigabekontrolle (gültige Grokbot-Freigabe, Prüfsumme,
+    // einmaliger Verbrauch), aber mit EIGENEM Aktivierungsschalter und ohne kundenspezifische Prüfungen.
+    // Zählt NIEMALS als Kundenantwort.
+    if (input.actionType === 'shopify_add_order_note') {
+      return await this.executeOrderNoteAction(bot, input, { ticket: ticket!, draft: draft!, approval: approval!, settings, execId, checks });
     }
 
     // 5. Keine neue Kundennachricht seit der Freigabe

@@ -47,4 +47,24 @@ export class CsShopifyService {
     });
     return res;
   }
+
+  /** write_orders-Scope tatsächlich erteilt? (für die Freigabekontrolle vor einer Bestellnotiz). */
+  hasWriteOrders(orgId: string) {
+    return this.shopify.csHasWriteOrders(orgId);
+  }
+
+  /**
+   * Bestellnotiz ergänzen — NUR aus der Freigabekontrolle. Hängt einen Eintrag an die Shopify-Order-Note
+   * an (bestehende Notizen bleiben erhalten, keine Dubletten, Re-Read-Verifikation). Dokumentiert die Aktion.
+   */
+  async addOrderNote(orgId: string, orderExternalId: string, entry: { marker: string; text: string }, actor: { botId?: string; name?: string }) {
+    const res = await this.shopify.csAddOrderNote(orgId, orderExternalId, entry);
+    await this.audit.log(orgId, {
+      actorType: 'bot', actorId: actor.botId, actorName: actor.name,
+      action: res.ok ? 'shopify.order_note_added' : 'shopify.order_note_failed',
+      entityType: 'order', entityId: String(orderExternalId),
+      summary: res.ok ? (res.alreadyPresent ? `Bestellnotiz bereits vorhanden (Bestellung ${orderExternalId}) — kein Doppeleintrag` : `Bestellnotiz ergänzt (Bestellung ${orderExternalId})`) : `Bestellnotiz fehlgeschlagen: ${res.error}`,
+    });
+    return res;
+  }
 }

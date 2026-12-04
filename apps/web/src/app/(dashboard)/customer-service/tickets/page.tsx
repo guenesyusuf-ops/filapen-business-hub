@@ -55,6 +55,13 @@ export default function CsTicketsPage() {
     setRestored(true);
   }, []);
   useEffect(() => { load(); }, [load]);
+  // Scrollposition beim Zurückkehren wiederherstellen (nach dem ersten Laden der Zeilen).
+  useEffect(() => {
+    if (!restored || loading || typeof window === 'undefined') return;
+    const y = sessionStorage.getItem('cs-tickets-scroll');
+    if (y) { window.scrollTo(0, parseInt(y, 10) || 0); sessionStorage.removeItem('cs-tickets-scroll'); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, restored]);
   // Aktuellen Filterzustand in die URL schreiben (ohne Navigation) → Browser-Zurück landet exakt hier.
   useEffect(() => {
     if (!restored || typeof window === 'undefined') return;
@@ -121,7 +128,7 @@ export default function CsTicketsPage() {
         rows={loading ? [] : rows}
         rowKey={(t) => t.id}
         minWidth={820}
-        onRowClick={(t) => router.push(`/customer-service/tickets/${t.id}`)}
+        onRowClick={(t) => { try { sessionStorage.setItem('cs-tickets-scroll', String(window.scrollY)); } catch { /* ignore */ } router.push(`/customer-service/tickets/${t.id}`); }}
         empty={<EmptyState icon={<Inbox size={28} />} title={loading ? 'Lädt …' : 'Keine Tickets'} description={loading ? undefined : 'In diesem Filter gibt es keine Tickets.'} />}
       />
     </div>

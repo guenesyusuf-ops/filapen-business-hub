@@ -304,6 +304,38 @@ export default function CsTicketDetailPage() {
         </CardBody>
       </Card>
 
+      {/* Zusammenfassung des Tickets (Punkt 2) — automatisch aus dem Verlauf, immer aktuell, oberhalb der Mitarbeiteranfragen */}
+      {t.summary && (
+        <Card>
+          <CardHeader title="Zusammenfassung des Tickets" meta="automatisch" />
+          <CardBody>
+            <div className="flex flex-col gap-3 text-[13px]">
+              {t.summary.wants && (
+                <div>
+                  <div className="text-[12px] font-medium text-[var(--text-tertiary)] uppercase tracking-wide">Was möchte der Kunde?</div>
+                  <div className="text-[var(--text-primary)] mt-0.5">{t.summary.wants}</div>
+                </div>
+              )}
+              {([
+                ['Was ist bisher passiert?', t.summary.history],
+                ['Was wurde dem Kunden geantwortet?', t.summary.answered],
+                ['Durchgeführte Maßnahmen', t.summary.measures],
+                ['Mitarbeiterentscheidungen & Anweisungen', t.summary.staffDecisions],
+                ['Was ist noch offen?', t.summary.open],
+                ['Fristen & Zusagen', t.summary.deadlines],
+              ] as [string, string[]][]).filter(([, items]) => items && items.length > 0).map(([label, items]) => (
+                <div key={label}>
+                  <div className="text-[12px] font-medium text-[var(--text-tertiary)] uppercase tracking-wide">{label}</div>
+                  <ul className="mt-0.5 list-disc pl-5 text-[var(--text-primary)] flex flex-col gap-0.5">
+                    {items.map((x, i) => <li key={i}>{x}</li>)}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          </CardBody>
+        </Card>
+      )}
+
       {/* Mitarbeiteranfragen */}
       {t.staffRequests.length > 0 && (
         <Card>

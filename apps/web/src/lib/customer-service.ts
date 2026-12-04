@@ -43,7 +43,7 @@ export const CS_STATUS_LABELS: Record<CsTicketStatus, string> = {
 export interface CsSettings {
   mode: CsMode; killSwitch: boolean; emailSendEnabled: boolean;
   waitMinutes: number; firstReminderHours: number; reminderIntervalHours?: number; reminderIntervalsEnabled: boolean;
-  autoOrchestration?: boolean; simulatedAutomation?: boolean; sandboxAutomation?: boolean; backlogEnabled?: boolean; shopifyWriteEnabled?: boolean; marketingPaused?: boolean;
+  autoOrchestration?: boolean; simulatedAutomation?: boolean; sandboxAutomation?: boolean; backlogEnabled?: boolean; shopifyWriteEnabled?: boolean; shopifyOrderNotesEnabled?: boolean; marketingPaused?: boolean;
   updatedByName: string | null; updatedAt: string;
 }
 
@@ -105,7 +105,8 @@ export interface CsMessage { id: string; direction: string; author: string; exte
 export interface CsDraft { id: string; draftGroupId: string; versionNum: number; customerMessageId: string | null; subject: string | null; body: string | null; recipients: any; attachments: any; plannedActions: any; knowledgeRefs: any; checksum: string; status: string; createdByBotId: string | null; createdAt: string; }
 export interface CsApproval { id: string; draftId: string; draftGroupId: string; draftVersionNum: number; decision: string; checksum: string | null; approvedActions: any; reviewedKnowledge: any; requiredConditions: any; reviewerBotRole: string | null; correctionNotes: string | null; valid: boolean; invalidatedReason: string | null; usedAt: string | null; createdAt: string; kcReleaseSig?: string | null; waitExemption?: boolean; waitExemptionReason?: string | null; }
 export interface CsExecution { id: string; approvalId: string | null; idempotencyKey: string; actionType: string; status: string; simulated: boolean; detail: any; createdAt: string; completedAt: string | null; }
-export interface CsTicketDetail extends CsTicket { messages: CsMessage[]; drafts: CsDraft[]; approvals: CsApproval[]; staffRequests: CsStaffRequest[]; executions: CsExecution[]; }
+export interface CsTicketSummary { wants: string | null; history: string[]; answered: string[]; measures: string[]; staffDecisions: string[]; open: string[]; deadlines: string[]; }
+export interface CsTicketDetail extends CsTicket { messages: CsMessage[]; drafts: CsDraft[]; approvals: CsApproval[]; staffRequests: CsStaffRequest[]; executions: CsExecution[]; summary?: CsTicketSummary; }
 
 export interface CsStaffRequestBrief { customerWants?: string; history?: string; decision?: string; deadline?: string; order?: string; }
 export interface CsStaffRequest { id: string; ticketId: string; assignee: string; reason: string | null; summary: string | null; customerHistory: string | null; question: string | null; brief?: CsStaffRequestBrief | null; notifyByEmail?: boolean; urgency: string; status: string; answer: string | null; answeredBy: string | null; answeredAt: string | null; notifiedAt?: string | null; notifiedTo?: string | null; notifyError?: string | null; createdAt: string; updatedAt: string; }
@@ -125,7 +126,7 @@ export const csApi = {
   getSettings: () => call<CsSettings>('/settings'),
   setMode: (mode: CsMode) => call<CsSettings>('/settings/mode', { method: 'POST', body: JSON.stringify({ mode }) }),
   setKillSwitch: (on: boolean) => call<CsSettings>('/settings/kill-switch', { method: 'POST', body: JSON.stringify({ on }) }),
-  updateConfig: (body: Partial<Pick<CsSettings, 'waitMinutes' | 'firstReminderHours' | 'reminderIntervalHours' | 'reminderIntervalsEnabled' | 'emailSendEnabled' | 'autoOrchestration' | 'simulatedAutomation' | 'sandboxAutomation' | 'backlogEnabled' | 'shopifyWriteEnabled' | 'marketingPaused'>>) =>
+  updateConfig: (body: Partial<Pick<CsSettings, 'waitMinutes' | 'firstReminderHours' | 'reminderIntervalHours' | 'reminderIntervalsEnabled' | 'emailSendEnabled' | 'autoOrchestration' | 'simulatedAutomation' | 'sandboxAutomation' | 'backlogEnabled' | 'shopifyWriteEnabled' | 'shopifyOrderNotesEnabled' | 'marketingPaused'>>) =>
     call<CsSettings>('/settings/config', { method: 'POST', body: JSON.stringify(body) }),
   systemStatus: () => call<CsSystemStatus>('/system-status'),
   orchestrationTasks: (filter: { status?: string; targetRole?: string; ticketId?: string } = {}) => call<CsBotTask[]>(`/orchestration/tasks${qs(filter)}`),

@@ -128,7 +128,7 @@ export class CsService {
     return updated;
   }
 
-  async updateConfig(ctx: CsAuthContext, data: { waitMinutes?: number; firstReminderHours?: number; reminderIntervalHours?: number; reminderIntervalsEnabled?: boolean; emailSendEnabled?: boolean; autoOrchestration?: boolean; simulatedAutomation?: boolean; sandboxAutomation?: boolean; backlogEnabled?: boolean; shopifyWriteEnabled?: boolean; marketingPaused?: boolean }) {
+  async updateConfig(ctx: CsAuthContext, data: { waitMinutes?: number; firstReminderHours?: number; reminderIntervalHours?: number; reminderIntervalsEnabled?: boolean; emailSendEnabled?: boolean; autoOrchestration?: boolean; simulatedAutomation?: boolean; sandboxAutomation?: boolean; backlogEnabled?: boolean; shopifyWriteEnabled?: boolean; shopifyOrderNotesEnabled?: boolean; marketingPaused?: boolean }) {
     await this.ensureSettings(ctx.orgId);
     const updated = await this.prisma.csSettings.update({
       where: { orgId: ctx.orgId },
@@ -143,6 +143,7 @@ export class CsService {
         sandboxAutomation: data.sandboxAutomation,
         backlogEnabled: data.backlogEnabled,
         shopifyWriteEnabled: data.shopifyWriteEnabled,
+        shopifyOrderNotesEnabled: data.shopifyOrderNotesEnabled,
         marketingPaused: data.marketingPaused,
         updatedBy: ctx.userId,
         updatedByName: ctx.name,

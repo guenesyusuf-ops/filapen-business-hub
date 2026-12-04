@@ -113,6 +113,13 @@ export class CsOrchestratorService {
       WHERE t.org_id = ${orgId}::uuid
         AND t.last_customer_message_at >= ${cutoff}
         AND t.status <> 'age_excluded'
+        -- Ohne importierte Kundennachricht ist KEIN regelkonformer Entwurf möglich. Solche Tickets (z. B.
+        -- Importlücke) NICHT an Lea übergeben — sonst entsteht eine Endlosschleife aus sterbenden
+        -- draft_request-Aufträgen (tote Tasks blockieren die Neuübergabe nicht). Sobald die Nachricht
+        -- (per Recovery/ingest) vorliegt, wird das Ticket automatisch wieder berücksichtigt.
+        AND EXISTS (
+          SELECT 1 FROM cs_ticket_messages m
+          WHERE m.ticket_id = t.id AND m.direction = 'inbound' )
         AND NOT EXISTS (
           SELECT 1 FROM cs_bot_tasks b
           WHERE b.ticket_id = t.id AND b.type = 'draft_request'
@@ -345,6 +352,19 @@ export class CsOrchestratorService {
     if (bad) return { ok: false, reason: bad };
     await this.prisma.csBotTask.update({ where: { id: taskId }, data: { status: 'done', result: result ?? undefined, leaseExpiresAt: null } });
     await this.audit.log(orgId, { actorType: 'bot', actorName: claimedBy, action: 'task.done', entityType: 'task', entityId: taskId, ticketId: t.ticketId ?? undefined, summary: t.type });
+    // No-Reply aus dem Entwurfsauftrag: schließt Lea eine Anfrage OHNE Entwurf ab, weil keine Kundenantwort
+    // nötig ist (reine Dankes-/Systemnachricht, durch gemeinsame Antwort abgedeckt), meldet sie dies über
+    // result.closeProposed=true (bzw. outcome='no_reply_needed'). Dann wird AUTOMATISCH eine UNABHÄNGIGE
+    // Grokbot-Prüfung (close_review) angestoßen — KEIN Auto-Abschluss ohne Grokbot. Verhindert, dass
+    // „kein Antwortbedarf"-Tickets dauerhaft in 'neu' hängen bleiben (Statusfortschreibung, Punkt 4).
+    if (t.type === 'draft_request' && t.ticketId && result && (result.closeProposed === true || result.outcome === 'no_reply_needed')) {
+      const tk = await this.prisma.csTicket.findFirst({ where: { id: t.ticketId, orgId }, select: { status: true, resolvedAt: true } });
+      const sent = await this.prisma.csExecution.findFirst({ where: { orgId, ticketId: t.ticketId, actionType: 'send_email', status: 'succeeded' }, select: { id: true } });
+      if (tk && !tk.resolvedAt && !sent && tk.status !== 'age_excluded') {
+        await this.enqueue(orgId, { type: 'close_review', targetRole: 'grokbot', ticketId: t.ticketId, dedupKey: `closereview:${t.ticketId}`, payload: { reason: result.reason ?? result.grund ?? result.befund ?? null, source: 'lea_ack' } }).catch(() => undefined);
+        await this.wakeRole(orgId, 'grokbot').catch(() => undefined);
+      }
+    }
     return { ok: true };
   }
 

@@ -396,7 +396,78 @@ export class CsTicketService {
       resolvedByTicketNo = main?.ticketNo ?? null;
     }
     const related = await this.relatedCases(orgId, id).catch(() => ({ siblings: [] as any[] }));
-    return { ...ticket, resolvedByTicketNo, related: (related as any).siblings ?? [], messages, drafts, approvals, staffRequests, executions };
+    const siblings = (related as any).siblings ?? [];
+    const summary = this.summarize({ ...ticket, resolvedByTicketNo }, messages, drafts, approvals, staffRequests, executions, siblings);
+    return { ...ticket, resolvedByTicketNo, related: siblings, summary, messages, drafts, approvals, staffRequests, executions };
+  }
+
+  /**
+   * ZUSAMMENFASSUNG DES TICKETS (Punkt 2): automatisch aus dem vorhandenen Verlauf berechnet (keine
+   * gespeicherte Momentaufnahme → immer aktuell, auch für bestehende Tickets). Kurze deutsche Stichpunkte,
+   * OHNE technische IDs, Prüfsummen, KC-Versionen oder lange Fließtexte. Berücksichtigt Kundennachrichten,
+   * TATSÄCHLICH versendete Antworten, durchgeführte Maßnahmen, Mitarbeiterentscheidungen, offene Punkte,
+   * Fristen/Zusagen und zusammengehörige Tickets. Gibt NICHT nur die Mitarbeiteranfrage wieder.
+   */
+  private summarize(ticket: any, messages: any[], drafts: any[], approvals: any[], staffRequests: any[], executions: any[], related: any[]): {
+    wants: string | null; history: string[]; answered: string[]; measures: string[]; staffDecisions: string[]; open: string[]; deadlines: string[];
+  } {
+    const fmt = (d: any) => d ? new Date(d).toLocaleString('de-DE', { timeZone: 'Europe/Berlin', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+    const fmtDate = (d: any) => d ? new Date(d).toLocaleDateString('de-DE', { timeZone: 'Europe/Berlin' }) : '';
+    const clean = (s: any) => String(s ?? '').replace(/<[^>]+>/g, ' ').replace(/&[a-z]+;/gi, ' ').replace(/\s+/g, ' ').trim();
+    const short = (s: any, n = 160) => { const c = clean(s); return c.length > n ? `${c.slice(0, n).trim()}…` : c; };
+    const reasonLabel: Record<string, string> = { answered_complete: 'beantwortet', no_reply_needed: 'kein Antwortbedarf', covered_by_common_answer: 'durch gemeinsame Antwort', answered_by_staff: 'durch Mitarbeiter beantwortet', age_excluded: 'Altersausschluss (>30 Tage)' };
+
+    const inbound = messages.filter((m) => m.direction === 'inbound').sort((a, b) => +new Date(a.receivedAt ?? a.createdAt) - +new Date(b.receivedAt ?? b.createdAt));
+    const outbound = messages.filter((m) => m.direction === 'outbound').sort((a, b) => +new Date(a.receivedAt ?? a.createdAt) - +new Date(b.receivedAt ?? b.createdAt));
+    const realSends = executions.filter((e) => e.actionType === 'send_email' && e.status === 'succeeded');
+
+    let wants: string | null = null;
+    if (inbound[0]) wants = [clean(inbound[0].subject), short(inbound[0].body, 200)].filter(Boolean).join(' — ') || null;
+    if (!wants && ticket.subject) wants = clean(ticket.subject);
+
+    const history: string[] = [];
+    if (inbound[0]) history.push(`Erstkontakt am ${fmtDate(inbound[0].receivedAt ?? inbound[0].createdAt)}${ticket.mailbox ? ` über ${ticket.mailbox}` : ''}.`);
+    if (inbound.length > 1) history.push(`${inbound.length} Kundennachrichten insgesamt (zuletzt ${fmtDate(inbound[inbound.length - 1].receivedAt ?? inbound[inbound.length - 1].createdAt)}).`);
+    if (ticket.orderNumber) history.push(`Bezug zu Bestellung ${ticket.orderNumber}.`);
+    const relNos = (related ?? []).map((r) => r.ticketNo).filter(Boolean);
+    if (relNos.length) history.push(`Zusammengehörige Tickets: ${relNos.join(', ')}.`);
+
+    const answered: string[] = [];
+    for (const e of realSends) answered.push(`Antwort an die Kundin/den Kunden versendet am ${fmt(e.completedAt ?? e.createdAt)}${e.simulated ? ' (simuliert)' : ''}.`);
+    if (!realSends.length && outbound.length) { const last = outbound[outbound.length - 1]; answered.push(`Antwort im Postfach vorhanden (${fmtDate(last.receivedAt ?? last.createdAt)})${clean(last.subject) ? ` – Betreff „${short(last.subject, 80)}"` : ''}.`); }
+    if (ticket.resolvedByTicketNo) answered.push(`Gemeinsam mit Ticket ${ticket.resolvedByTicketNo} beantwortet.`);
+    if (!answered.length) answered.push('Noch keine Kundenantwort versendet.');
+
+    const measures: string[] = [];
+    const measureLabel: Record<string, string> = { shopify_address_change: 'Lieferadresse in Shopify geändert', address_change: 'Lieferadresse geändert', forward_email: 'Vorgang intern weitergeleitet', send_internal_email: 'Interne E-Mail versendet', shopify_add_order_note: 'Bestellnotiz in Shopify ergänzt', dhl_label: 'DHL-Versandlabel erstellt' };
+    for (const e of executions.filter((e) => e.status === 'succeeded' && e.actionType !== 'send_email')) {
+      const lbl = measureLabel[e.actionType] ?? e.actionType;
+      const to = (e.detail as any)?.to ? ` an ${(e.detail as any).to}` : '';
+      measures.push(`${lbl}${to} am ${fmt(e.completedAt ?? e.createdAt)}${e.simulated ? ' (simuliert)' : ''}.`);
+    }
+
+    const staffDecisions: string[] = [];
+    for (const s of staffRequests.filter((s) => s.status === 'answered' && s.answer)) staffDecisions.push(`${s.assignee ? `${s.assignee}: ` : ''}${short(s.answer, 200)}`);
+    for (const a of approvals.filter((a) => a.decision === 'escalate_kris' || a.decision === 'escalate_yusuf')) staffDecisions.push(`An ${a.decision === 'escalate_kris' ? 'Kris' : 'Yusuf'} eskaliert.`);
+
+    const open: string[] = [];
+    if (ticket.status === 'resolved') {
+      open.push(`Abgeschlossen${ticket.resolvedReason ? ` (${reasonLabel[ticket.resolvedReason] ?? ticket.resolvedReason})` : ''}.`);
+    } else {
+      for (const s of staffRequests.filter((s) => s.status === 'open')) open.push(`Wartet auf Mitarbeiter${s.assignee ? ` (${s.assignee})` : ''}${s.question || s.summary ? `: ${short(s.question || s.summary, 140)}` : ''}.`);
+      if (approvals.some((a) => a.decision === 'approved' && a.valid && !a.usedAt)) open.push('Antwort freigegeben – Versand steht noch aus.');
+      if (ticket.status === 'waiting_for_customer') open.push('Wartet auf Rückmeldung der Kundin/des Kunden.');
+      else if ((ticket.status === 'new' || ticket.status === 'in_progress') && !realSends.length && !open.length) open.push('In Bearbeitung – Entwurf/Antwort ausstehend.');
+      if (!open.length) open.push('Keine offenen Punkte erkennbar.');
+    }
+
+    const deadlines: string[] = [];
+    const scanText = [...outbound.map((m) => m.body), ...staffRequests.map((s) => s.answer)].filter(Boolean).map((t) => clean(t)).join(' ');
+    const re = /([^.?!]*\b(bis zum|bis spätestens|spätestens|innerhalb von|innerhalb|werktage|zugesagt|zugesichert)\b[^.?!]*[.?!])/gi;
+    let mm: RegExpExecArray | null; let c = 0;
+    while ((mm = re.exec(scanText)) !== null && c < 3) { const s = short(mm[1], 160); if (s && s.length > 8) { deadlines.push(s); c++; } }
+
+    return { wants, history, answered, measures, staffDecisions, open, deadlines };
   }
 
   async setStatus(orgId: string, id: string, status: string, actor: { name?: string | null; type?: 'user' | 'bot' }) {

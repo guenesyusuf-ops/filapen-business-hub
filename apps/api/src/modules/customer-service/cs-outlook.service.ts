@@ -250,6 +250,61 @@ export class CsOutlookService {
   }
 
   /**
+   * RECOVERY (Importlücke): Aktive Tickets OHNE importierte Kundennachricht, aber mit bekanntem Outlook-Thread,
+   * erneut aus Outlook nachladen. Verhindert „leere" Tickets, die endlos Entwurfsaufträge erzeugen
+   * (z. B. FT-0763). Lädt NUR eingehende (nicht eigene) Nachrichten des Threads und hängt sie am
+   * bestehenden Ticket an (createOrAppend, Thread-Dedup). Keine Reaktivierung, keine Löschung.
+   * Existiert in Outlook keine passende Nachricht, bleibt das Ticket ohne Nachricht → wird von der
+   * Entwurfsübergabe ausgeschlossen (kein erneuter Auftrag).
+   */
+  async recoverMissingInboundMessages(orgId: string, opts: { max?: number } = {}): Promise<{ candidates: number; recovered: number; stillEmpty: number }> {
+    if (!this.appConfigured()) return { candidates: 0, recovered: 0, stillEmpty: 0 };
+    const max = Math.max(1, Math.min(opts.max ?? 10, 30));
+    const cutoff = ticketAgeCutoff();
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; mailbox: string; thread: string }>>`
+      SELECT t.id, t.mailbox, t.external_thread_id AS thread
+      FROM cs_tickets t
+      WHERE t.org_id = ${orgId}::uuid
+        AND t.status NOT IN ('resolved','age_excluded')
+        AND t.mailbox IS NOT NULL AND t.external_thread_id IS NOT NULL
+        AND t.last_customer_message_at >= ${cutoff}
+        AND NOT EXISTS (SELECT 1 FROM cs_ticket_messages m WHERE m.ticket_id = t.id AND m.direction = 'inbound')
+      ORDER BY t.last_customer_message_at DESC
+      LIMIT ${max}`;
+    if (!rows.length) return { candidates: 0, recovered: 0, stillEmpty: 0 };
+    const ownAddrs = await this.ownMailboxAddresses(orgId);
+    const ageCut = ticketAgeCutoff().getTime();
+    let recovered = 0; let stillEmpty = 0;
+    for (const r of rows) {
+      let imported = 0;
+      try {
+        const filter = encodeURIComponent(`conversationId eq '${r.thread}'`);
+        const d = await this.graph('GET', `/users/${encodeURIComponent(r.mailbox)}/messages?$filter=${filter}&$top=50&$select=id,conversationId,subject,from,toRecipients,receivedDateTime,body,bodyPreview,internetMessageId`, undefined, { Prefer: 'outlook.body-content-type="text"' });
+        const msgs: any[] = (d?.value ?? []).sort((a: any, b: any) => new Date(a.receivedDateTime).getTime() - new Date(b.receivedDateTime).getTime());
+        for (const m of msgs) {
+          const from = m.from?.emailAddress ?? {};
+          const sender = (from.address ?? '').toLowerCase();
+          if (!sender || ownAddrs.has(sender)) continue; // eigene ausgehende Nachrichten nie als Kundennachricht
+          if (new Date(m.receivedDateTime).getTime() < ageCut) continue; // Altersgrenze wahren
+          const bodyText = (m.body?.content ?? m.bodyPreview) ?? '';
+          const realCustomerEmail = isTechnicalSender(from.address) ? extractCustomerEmailFromText(bodyText) : null;
+          await this.tickets.createOrAppend(
+            orgId,
+            { channel: 'email', mailbox: r.mailbox, customerName: from.name ?? undefined, customerEmail: (realCustomerEmail ?? from.address) ?? undefined, fromAddress: from.address ?? undefined, subject: m.subject ?? undefined, body: bodyText || undefined, externalThreadId: m.conversationId ?? r.thread, externalMessageId: m.id, receivedAt: m.receivedDateTime },
+            { name: 'Outlook-Recovery' },
+            false,
+            { trusted: true },
+          );
+          imported++;
+        }
+      } catch { /* vorübergehender Graph-Fehler → nächster Takt */ }
+      if (imported > 0) recovered++; else stillEmpty++;
+    }
+    await this.audit.log(orgId, { actorType: 'system', action: 'email.recovered_missing', entityType: 'email', summary: `Importlücke geprüft: ${rows.length} Ticket(s) ohne Kundennachricht, ${recovered} nachgeladen, ${stillEmpty} weiterhin ohne Nachricht in Outlook` }).catch(() => undefined);
+    return { candidates: rows.length, recovered, stillEmpty };
+  }
+
+  /**
    * Konversation analysieren: welche eingehenden Nachrichten sind NOCH NICHT beantwortet?
    * „Beantwortet" = es gibt eine spätere vom Postfach SELBST gesendete Nachricht im Thread
    * (auch durch einen Mitarbeiter in Outlook — nicht nur Gelesen/Ungelesen). Nachrichten NACH

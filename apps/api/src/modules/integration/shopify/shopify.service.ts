@@ -2426,6 +2426,63 @@ export class ShopifyService {
   }
 
   /**
+   * CS: Eintrag in die Shopify-Bestellnotiz (Order-Note-Feld) ergänzen — ECHTER Schreibzugriff über die
+   * offizielle GraphQL Admin API (orderUpdate), write_orders-Scope nötig. Wird AUSSCHLIESSLICH von der
+   * zentralen Freigabekontrolle (cs-approval) aufgerufen, niemals direkt von Bots.
+   *
+   * Regeln (laut Auftrag):
+   *  - Bestehende Notiz bleibt VOLLSTÄNDIG erhalten; der neue Eintrag wird ANGEHÄNGT, nie überschrieben.
+   *  - Doppelte Einträge verhindern: enthält die aktuelle Notiz den eindeutigen `marker` bereits →
+   *    kein erneutes Schreiben (alreadyPresent).
+   *  - Gleichzeitige Änderungen berücksichtigen: die Notiz wird UNMITTELBAR vor dem Schreiben frisch
+   *    gelesen und der neue Eintrag darauf aufgesetzt (minimales Fenster; das Note-Feld kennt kein CAS).
+   *  - Nach dem Schreiben wird per Re-Read verifiziert, dass der Eintrag tatsächlich gespeichert wurde.
+   */
+  async csAddOrderNote(orgId: string, orderExternalId: string, entry: { marker: string; text: string }): Promise<{ ok: boolean; alreadyPresent?: boolean; note?: string; error?: string; scopeMissing?: boolean }> {
+    const creds = await this.csCreds(orgId);
+    if (!creds) return { ok: false, error: 'not_connected' };
+    const id = String(orderExternalId).replace(/[^0-9]/g, '');
+    if (!id) return { ok: false, error: 'invalid_order_id' };
+    const gid = `gid://shopify/Order/${id}`;
+    const gql = async (query: string, variables: any) =>
+      this.shopifyApiPost<any>(creds.shopDomain, creds.accessToken, '/admin/api/2024-01/graphql.json', { query, variables });
+    const permission = (e: any) => {
+      const msg = JSON.stringify(e ?? '').toLowerCase();
+      return msg.includes('access denied') || msg.includes('write_orders') || msg.includes('not approved') || msg.includes('merchant');
+    };
+    try {
+      // 1. Notiz FRISCH lesen (unmittelbar vor dem Schreiben → gleichzeitige Änderungen berücksichtigen)
+      const read = await gql('query($id:ID!){order(id:$id){id note}}', { id: gid });
+      if (read?.errors?.length) return { ok: false, error: JSON.stringify(read.errors).slice(0, 200), scopeMissing: permission(read.errors) };
+      if (!read?.data?.order) return { ok: false, error: 'order_not_found' };
+      const existing: string = read.data.order.note ?? '';
+      // 2. Dubletten verhindern
+      if (existing && existing.includes(entry.marker)) return { ok: true, alreadyPresent: true, note: existing };
+      // 3. Anhängen (bestehende Notiz bleibt vollständig erhalten)
+      let newNote = existing && existing.trim().length ? `${existing}\n${entry.text}` : entry.text;
+      if (newNote.length > 65000) newNote = newNote.slice(newNote.length - 65000); // Shopify-Limit (~65535) absichern
+      // 4. Schreiben
+      const upd = await gql('mutation($input:OrderInput!){orderUpdate(input:$input){order{id note} userErrors{field message}}}', { input: { id: gid, note: newNote } });
+      if (upd?.errors?.length) return { ok: false, error: JSON.stringify(upd.errors).slice(0, 200), scopeMissing: permission(upd.errors) };
+      const userErrors = upd?.data?.orderUpdate?.userErrors ?? [];
+      if (userErrors.length) return { ok: false, error: userErrors.map((u: any) => u.message).join('; ').slice(0, 200), scopeMissing: permission(userErrors) };
+      // 5. Verifizieren (Re-Read): ist der Eintrag jetzt tatsächlich gespeichert?
+      const verify = await gql('query($id:ID!){order(id:$id){id note}}', { id: gid });
+      const finalNote: string = verify?.data?.order?.note ?? upd?.data?.orderUpdate?.order?.note ?? '';
+      if (!finalNote.includes(entry.marker)) return { ok: false, error: 'verifikation_fehlgeschlagen', note: finalNote };
+      return { ok: true, note: finalNote };
+    } catch (e: any) {
+      return { ok: false, error: String(e?.message ?? e).slice(0, 200), scopeMissing: permission(String(e?.message ?? e)) };
+    }
+  }
+
+  /** CS: prüft, ob der write_orders-Scope tatsächlich erteilt ist (für die Freigabekontrolle). */
+  async csHasWriteOrders(orgId: string): Promise<boolean> {
+    const r = await this.csTestConnection(orgId);
+    return !!r.writeOrdersGranted;
+  }
+
+  /**
    * CS: Verbindungstest (nur lesend). Prüft Shop-Erreichbarkeit (shop.json) und liest die
    * TATSÄCHLICH erteilten OAuth-Scopes (access_scopes.json) — authoritativ, nicht der gespeicherte Stand.
    */
