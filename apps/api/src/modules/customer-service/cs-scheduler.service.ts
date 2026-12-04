@@ -170,7 +170,7 @@ export class CsSchedulerService {
     const pumpLea = await this.orchestrator.pumpRole(orgId, 'lea').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     const pumpGrok = await this.orchestrator.pumpRole(orgId, 'grokbot').catch(() => ({ pinged: 0, queuedDue: 0, inflight: 0 }));
     // AB14: erkannte Bestellnummern gegen Shopify + Kundenidentität verifizieren (nur lesend, ratenbegrenzt).
-    const orderVerify = await this.csShopify.verifyBatch(orgId, 5).catch(() => ({ verified: 0, checked: 0 }));
+    const orderVerify = await this.csShopify.verifyBatch(orgId, 10).catch(() => ({ verified: 0, checked: 0 }));
     // AB14: inhaltliche KI-Zusammenfassungen aktuell halten (ratenbegrenzt, nur bei Verlaufsänderung).
     const summaries = await this.summaries.refreshBatch(orgId, 4).catch(() => ({ generated: 0, checked: 0 }));
     const dailyReport = await this.reports.ensureDailyDue(orgId);

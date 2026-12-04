@@ -32,9 +32,9 @@ export class CsSummaryService {
   }
 
   /** Signatur des relevanten Verlaufs → Neuerzeugung nur bei Änderung. */
-  private signature(parts: { msgs: any[]; execs: any[]; apps: any[]; staff: any[]; status: string; order: string | null }): string {
+  private signature(parts: { msgs: any[]; execs: any[]; apps: any[]; staff: any[]; status: string; order: string | null; orderVerified?: string }): string {
     const h = createHash('sha256');
-    h.update(parts.status + '|' + (parts.order ?? ''));
+    h.update(parts.status + '|' + (parts.order ?? '') + '|' + (parts.orderVerified ?? ''));
     for (const m of parts.msgs) h.update(`m:${m.id}:${m.direction}`);
     for (const e of parts.execs) h.update(`e:${e.id}:${e.status}`);
     for (const a of parts.apps) h.update(`a:${a.id}:${a.decision}:${a.valid}:${a.usedAt ? 1 : 0}`);
@@ -53,7 +53,7 @@ export class CsSummaryService {
       this.prisma.csApproval.findMany({ where: { ticketId, orgId }, orderBy: { createdAt: 'asc' }, select: { id: true, decision: true, valid: true, usedAt: true, correctionNotes: true, closesTicket: true, awaitsCustomer: true } }),
       this.prisma.csStaffRequest.findMany({ where: { ticketId, orgId }, orderBy: { createdAt: 'asc' }, select: { id: true, assignee: true, status: true, question: true, answer: true, answeredBy: true } }),
     ]);
-    const sig = this.signature({ msgs: messages, execs, apps, staff, status: ticket.status, order: ticket.orderNumber });
+    const sig = this.signature({ msgs: messages, execs, apps, staff, status: ticket.status, order: ticket.orderNumber, orderVerified: `${ticket.orderNumberVerified ? 1 : 0}:${ticket.orderVerifiedAt ? +ticket.orderVerifiedAt : 0}` });
     if (!opts.force && ticket.aiSummarySig === sig && ticket.aiSummary) return { generated: false, reason: 'unchanged' };
 
     // Kompakten, aber VOLLSTÄNDIGEN Verlauf als Fakten an das Modell geben (keine abgeschnittene Einzelnachricht).
