@@ -173,8 +173,12 @@ export class CsStaffService {
 
     // AUTOMATISCHE AUFTRAGSSTEUERUNG: Mitarbeiterentscheidung liegt vor → Lea aktivieren,
     // damit sie den Entwurf mit der neuen Information fortführt (best-effort; Aktivierung nur).
+    // §5.1: Ausdrückliche Vorlagenbitte INNERHALB der Mitarbeiterantwort erkennen → templateOnly an Lea
+    // weitergeben (kein automatischer Versand; Lea erstellt eine Vorlage, die auf einen ausdrücklichen
+    // Versandauftrag wartet). Greift genauso wie bei der Owner-Anweisung (adminInstruct).
+    const templateOnly = /\b(nur\s+(eine\s+)?(vorlage|entwurf)|erstelle?\s+(mir\s+)?(nur\s+)?(eine\s+)?(vorlage|entwurf)|als\s+vorlage|template\s*only|nicht\s+(ab)?senden)\b/i.test(answer);
     try {
-      const t = await this.orchestrator.enqueue(ctx.orgId, { type: 'staff_answered', targetRole: 'lea', ticketId: req.ticketId, dedupKey: `staffanswer:${id}`, payload: { staffRequestId: id } });
+      const t = await this.orchestrator.enqueue(ctx.orgId, { type: 'staff_answered', targetRole: 'lea', ticketId: req.ticketId, dedupKey: `staffanswer:${id}`, payload: { staffRequestId: id, templateOnly } });
       await this.orchestrator.dispatchWebhook(ctx.orgId, 'lea', t.id);
     } catch { /* Orchestrierung best-effort */ }
 
