@@ -96,6 +96,21 @@ export function extractOrderNumber(...texts: Array<string | null | undefined>): 
 }
 
 /**
+ * AB6/#5: Ist diese eingehende E-Mail eine Unzustellbarkeitsmeldung (NDR/Bounce)? Erkennung NUR am
+ * Mailserver-ABSENDER (postmaster/mailer-daemon/microsoftexchange) oder an maschinellen Betreff-FORMATEN
+ * (Exchange/Postfix/DSN). BEWUSST NICHT an Kunden-Formulierungen wie „nicht zugestellte Bestellung" oder
+ * „unzustellbar" — das sind echte Kundenanfragen und dürfen kein Ticket verlieren.
+ */
+export function isNdrMail(fromAddress?: string | null, subject?: string | null): boolean {
+  const sender = (fromAddress ?? '').toLowerCase();
+  if (sender.startsWith('postmaster@') || sender.startsWith('mailer-daemon@') || sender.includes('microsoftexchange')) return true;
+  const s = (subject ?? '').toLowerCase().trim();
+  if (/^(undeliverable:|delivery status notification|mail delivery (failed|subsystem)|returned mail|mail delivery failed|delivery has failed)/.test(s)) return true;
+  if (/delivery has failed to these recipients|die nachricht konnte nicht an .* zugestellt werden/.test(s)) return true;
+  return false;
+}
+
+/**
  * Darf eine zuvor BLOCKIERTE Ausführung erneut geprüft werden? true NUR, wenn die Sperre
  * vorübergehend war (Ursache kann entfallen). Dauerhafte/fachliche Sperren → false (keine
  * Endlosschleife). EINZIGE gemeinsame Grundlage für Scheduler (enqueueDueExecutions) UND

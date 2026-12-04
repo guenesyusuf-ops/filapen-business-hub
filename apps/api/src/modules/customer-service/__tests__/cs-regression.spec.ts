@@ -1,0 +1,109 @@
+import { describe, it, expect } from 'vitest';
+import {
+  extractOrderNumber,
+  isNdrMail,
+  extractCustomerEmailFromText,
+  isRecheckableBlockReason,
+} from '../cs-wait.util';
+
+/**
+ * AB15/AB16 — Regressionstests für die kritischen, zuvor fehlerhaften Logikbausteine der
+ * KI-Kundenservice-Leitstelle. Reine Funktionen (kein DB-/Netzzugriff), damit sie die festen
+ * Garantien dauerhaft absichern:
+ *  - Bestellnummernerkennung (AB14) ohne Fehlgriffe bei Datum/Telefon/PLZ
+ *  - NDR-/Bounce-Erkennung (AB6/#5), die KUNDENANFRAGEN niemals verschluckt
+ *  - Kundenadressermittlung schließt interne/technische Absender aus
+ *  - Wiederholbarkeit blockierter Ausführungen: nur vorübergehende Sperren
+ */
+describe('AB14 — Bestellnummernerkennung (extractOrderNumber)', () => {
+  it('erkennt "Re: Bestellung #111640 bestätigt"', () => {
+    expect(extractOrderNumber('Re: Bestellung #111640 bestätigt')).toBe('111640');
+  });
+  it('erkennt "Bestellnummer 111640" ohne Raute', () => {
+    expect(extractOrderNumber('Meine Bestellnummer 111640 fehlt')).toBe('111640');
+  });
+  it('erkennt "Order #111640" (englisch)', () => {
+    expect(extractOrderNumber('Order #111640 status?')).toBe('111640');
+  });
+  it('erkennt Großschreibung "BESTELLUNG #110119"', () => {
+    expect(extractOrderNumber('BESTELLUNG #110119')).toBe('110119');
+  });
+  it('erkennt eine freistehende #-Nummer', () => {
+    expect(extractOrderNumber('Betreff zu #111537 bitte')).toBe('111537');
+  });
+  it('nutzt den Body als Rückfallquelle, wenn der Betreff nichts enthält', () => {
+    expect(extractOrderNumber('Frage', 'Es geht um Bestellung #111640.')).toBe('111640');
+  });
+  it('erkennt KEINE Telefonnummer ohne Kontext/Raute', () => {
+    expect(extractOrderNumber('Rufen Sie mich an unter 017612345678')).toBeNull();
+  });
+  it('erkennt KEIN Datum als Bestellnummer', () => {
+    expect(extractOrderNumber('Bestellt am 12.03.2026')).toBeNull();
+  });
+  it('erkennt KEINE zu kurze (4-stellige) Zahl', () => {
+    expect(extractOrderNumber('Artikel 1234 defekt')).toBeNull();
+  });
+});
+
+describe('AB6/#5 — NDR-/Bounce-Erkennung (isNdrMail)', () => {
+  it('erkennt mailer-daemon-Absender als NDR', () => {
+    expect(isNdrMail('MAILER-DAEMON@mx0a-00082601.pphosted.com', 'Undeliverable: Meta Pro Team')).toBe(true);
+  });
+  it('erkennt postmaster-Absender als NDR', () => {
+    expect(isNdrMail('postmaster@outlook.com', 'irgendein Betreff')).toBe(true);
+  });
+  it('erkennt microsoftexchange-Systemabsender als NDR', () => {
+    expect(isNdrMail('x@microsoftexchange329e71ec88ae4615bbc36ab6ce41109e.onmicrosoft.com', 'x')).toBe(true);
+  });
+  it('erkennt den Exchange-Betreff "Undeliverable:" als NDR', () => {
+    expect(isNdrMail('noreply@fremd.de', 'Undeliverable: Ihre Nachricht')).toBe(true);
+  });
+  it('erkennt den Postfix-Betreff "Mail delivery failed" als NDR', () => {
+    expect(isNdrMail('x@y.com', 'Mail delivery failed: returning message to sender')).toBe(true);
+  });
+  it('KRITISCH: "Nicht zugestellte Bestellung" von einem Kunden ist KEIN NDR', () => {
+    expect(isNdrMail('janaklaus90@googlemail.com', 'Nicht zugestellte Bestellung')).toBe(false);
+  });
+  it('KRITISCH: "Meine Bestellung ist unzustellbar" von einem Kunden ist KEIN NDR', () => {
+    expect(isNdrMail('kunde@web.de', 'Meine Bestellung ist unzustellbar')).toBe(false);
+  });
+  it('normale Kundenmail ist kein NDR', () => {
+    expect(isNdrMail('kunde@gmail.com', 'Frage zur Lieferung')).toBe(false);
+  });
+});
+
+describe('Kundenadressermittlung (extractCustomerEmailFromText)', () => {
+  it('liefert eine normale Kundenadresse', () => {
+    expect(extractCustomerEmailFromText('Bitte antworten an kunde@example.com')).toBe('kunde@example.com');
+  });
+  it('bevorzugt die beschriftete E-Mail aus dem Kontaktformular', () => {
+    expect(extractCustomerEmailFromText('E-Mail:\n  max.mustermann@gmx.de')).toBe('max.mustermann@gmx.de');
+  });
+  it('ignoriert eine Firmenadresse (filapen.de)', () => {
+    expect(extractCustomerEmailFromText('Schreiben Sie an support@filapen.de')).toBeNull();
+  });
+  it('liefert null, wenn gar keine Adresse enthalten ist', () => {
+    expect(extractCustomerEmailFromText('Kein Kontakt angegeben')).toBeNull();
+  });
+});
+
+describe('Wiederholbarkeit blockierter Ausführungen (isRecheckableBlockReason)', () => {
+  it('abgelaufene Wartezeit ist wiederholbar (Frist läuft weiter)', () => {
+    expect(isRecheckableBlockReason('wartezeit_nicht_abgelaufen', { killSwitch: false, mode: 'live' })).toBe(true);
+  });
+  it('Not-Aus bleibt blockiert, solange der Killswitch aktiv ist', () => {
+    expect(isRecheckableBlockReason('not_aus_aktiv', { killSwitch: true, mode: 'live' })).toBe(false);
+  });
+  it('Not-Aus wird wiederholbar, sobald der Killswitch aufgehoben ist', () => {
+    expect(isRecheckableBlockReason('not_aus_aktiv', { killSwitch: false, mode: 'live' })).toBe(true);
+  });
+  it('Einrichtungsmodus bleibt blockiert, solange mode=setup', () => {
+    expect(isRecheckableBlockReason('einrichtungsmodus_kein_versand', { killSwitch: false, mode: 'setup' })).toBe(false);
+  });
+  it('fachliche Sperre (bedingung_nicht_erfuellt) ist NICHT automatisch wiederholbar', () => {
+    expect(isRecheckableBlockReason('bedingung_nicht_erfuellt', { killSwitch: false, mode: 'live' })).toBe(false);
+  });
+  it('unbekannter Grund ist nicht automatisch wiederholbar', () => {
+    expect(isRecheckableBlockReason('irgendwas_dauerhaftes', { killSwitch: false, mode: 'live' })).toBe(false);
+  });
+});

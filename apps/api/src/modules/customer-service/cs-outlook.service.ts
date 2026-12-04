@@ -5,7 +5,7 @@ import { CsTicketService } from './cs-ticket.service';
 import { CsOrchestratorService } from './cs-orchestrator.service';
 import { CsAuthContext } from './cs-auth';
 import { renderCustomerEmailHtml } from './cs-email-format';
-import { ticketAgeCutoff, isCompanyAddress, isTechnicalSender, extractCustomerEmailFromText, MARKETING_MAILBOX } from './cs-wait.util';
+import { ticketAgeCutoff, isCompanyAddress, isTechnicalSender, extractCustomerEmailFromText, isNdrMail, MARKETING_MAILBOX } from './cs-wait.util';
 
 /**
  * Zentrale Outlook-Anbindung über Microsoft Graph (App-only / Client-Credentials).
@@ -247,15 +247,8 @@ export class CsOutlookService {
           // Versand wird NICHT als erfolgreich zugestellt behandelt: wir ordnen die Meldung – soweit die
           // fehlgeschlagene Adresse im Text erkennbar ist – dem betreffenden Ticket zu und setzen es wieder
           // in Bearbeitung (Zustellung nicht bestätigt).
-          const subjLow = (m.subject ?? '').toLowerCase().trim();
-          // WICHTIG: nicht auf Kunden-Formulierungen hereinfallen. „Nicht zugestellte Bestellung",
-          // „meine Bestellung ist unzustellbar" o. Ä. sind KUNDENANFRAGEN, keine NDRs. Ein NDR wird nur
-          // am Mailserver-ABSENDER (postmaster/mailer-daemon) oder an maschinellen Betreff-FORMATEN
-          // erkannt, die Kunden nicht selbst schreiben (Exchange/Postfix/DSN).
-          const isNdr = sender.startsWith('postmaster@') || sender.startsWith('mailer-daemon@') || sender.includes('microsoftexchange') ||
-            /^(undeliverable:|delivery status notification|mail delivery (failed|subsystem)|returned mail|mail delivery failed|delivery has failed)/.test(subjLow) ||
-            /delivery has failed to these recipients|die nachricht konnte nicht an .* zugestellt werden/.test(subjLow);
-          if (isNdr) {
+          // WICHTIG: nicht auf Kunden-Formulierungen hereinfallen (siehe isNdrMail).
+          if (isNdrMail(from.address, m.subject)) {
             const ndrBody = (m.body?.content ?? m.bodyPreview) ?? '';
             const failed = extractCustomerEmailFromText(ndrBody) ?? (ndrBody.match(/[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}/i)?.[0] ?? null);
             if (failed) {
