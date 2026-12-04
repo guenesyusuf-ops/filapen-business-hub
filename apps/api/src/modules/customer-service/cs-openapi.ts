@@ -9,7 +9,7 @@ export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-
     openapi: '3.1.0',
     info: {
       title: 'Filapen KI-Kundenservice — Bot API (Lea + Grokbot)',
-      version: '1.36.0-instruct-templates',
+      version: '1.37.0-answered-by-staff-fix',
       description:
         'Getrennte Bot-Identitäten (csb_-Token, nur SHA-256-Hash gespeichert). Identität kommt ausschließlich aus dem Token. ' +
         'Lea (Rolle lea): operativer Service — Tickets, Entwürfe, Prüfanforderung, Mitarbeiteranfragen, Aktionsanforderung, automatische Auftragsannahme. ' +

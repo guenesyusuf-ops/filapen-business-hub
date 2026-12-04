@@ -282,27 +282,48 @@ export class CsSchedulerService {
    * reaktiviert (auf den zuständigen Wartestatus), innerhalb der 30-Tage-Grenze. KEINE pauschale
    * Reaktivierung, KEIN Löschen, KEINE Kundenantwort.
    */
-  async reactivateWrongfullyClosed(orgId: string): Promise<{ reactivated: number }> {
+  async reactivateWrongfullyClosed(orgId: string): Promise<{ reactivated: number; reopenedOpenStaff: number; reopenedFalseStaffClose: number }> {
     const cutoff = ticketAgeCutoff();
-    const rows = await this.prisma.$queryRaw<Array<{ id: string; ticket_no: string; assignee: string | null }>>`
-      SELECT t.id, t.ticket_no,
-        (SELECT s.assignee FROM cs_staff_requests s WHERE s.ticket_id = t.id AND s.status = 'open' ORDER BY s.created_at ASC LIMIT 1) AS assignee
+    // Nachweis einer fehlerhaften Schließung (je Ticket geprüft, KEINE pauschale Reaktivierung), innerhalb
+    // der 30-Tage-Grenze. Zwei belegte Klassen:
+    //  (a) offene operative Mitarbeiteranfrage (Aufgabe nicht umgesetzt) → reaktivieren auf Wartestatus.
+    //  (b) als answered_by_staff geschlossen, aber NACHWEISLICH keine Kundenantwort versendet (kein echter
+    //      send_email UND keine ausgehende Nachricht im Verlauf) UND eine offene Kundennachricht liegt vor
+    //      → der answered_by_staff-Abschluss war eine Fehlinterpretation → regulär weiterbearbeiten.
+    // Doppelantwortschutz bleibt: bei (b) wurde nie eine Antwort gesendet, Lea erstellt die ERSTE Antwort.
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; ticket_no: string; assignee: string | null; reason: string | null; false_staff: boolean }>>`
+      SELECT t.id, t.ticket_no, t.resolved_reason AS reason,
+        (SELECT s.assignee FROM cs_staff_requests s WHERE s.ticket_id = t.id AND s.status = 'open' ORDER BY s.created_at ASC LIMIT 1) AS assignee,
+        (t.resolved_reason = 'answered_by_staff'
+          AND NOT EXISTS (SELECT 1 FROM cs_executions e WHERE e.ticket_id = t.id AND e.action_type = 'send_email' AND e.status = 'succeeded' AND e.simulated = false)
+          AND NOT EXISTS (SELECT 1 FROM cs_ticket_messages m WHERE m.ticket_id = t.id AND m.direction = 'outbound')
+          AND EXISTS (SELECT 1 FROM cs_ticket_messages m WHERE m.ticket_id = t.id AND m.direction = 'inbound')
+        ) AS false_staff
       FROM cs_tickets t
       WHERE t.org_id = ${orgId}::uuid AND t.status = 'resolved'
         AND t.last_customer_message_at >= ${cutoff}
-        AND EXISTS (SELECT 1 FROM cs_staff_requests s WHERE s.ticket_id = t.id AND s.status = 'open')
-      LIMIT 200`;
-    let reactivated = 0;
+        AND (
+          EXISTS (SELECT 1 FROM cs_staff_requests s WHERE s.ticket_id = t.id AND s.status = 'open')
+          OR (t.resolved_reason = 'answered_by_staff'
+              AND NOT EXISTS (SELECT 1 FROM cs_executions e WHERE e.ticket_id = t.id AND e.action_type = 'send_email' AND e.status = 'succeeded' AND e.simulated = false)
+              AND NOT EXISTS (SELECT 1 FROM cs_ticket_messages m WHERE m.ticket_id = t.id AND m.direction = 'outbound'))
+        )
+      LIMIT 300`;
+    let reopenedOpenStaff = 0; let reopenedFalseStaffClose = 0;
     for (const r of rows) {
       const a = (r.assignee ?? '').toLowerCase();
-      const status = a === 'kris' ? 'waiting_for_kris' : a === 'yusuf' || a === 'gf' ? 'waiting_for_yusuf' : a === 'lager' ? 'waiting_for_lager' : 'in_progress';
-      const assignee = a === 'kris' || a === 'yusuf' || a === 'lager' ? a : 'lea';
+      const hasStaff = a === 'kris' || a === 'yusuf' || a === 'lager';
+      // Offene Mitarbeiteranfrage hat Vorrang (operativer Blocker); sonst zurück in reguläre Lea-Bearbeitung.
+      const status = a === 'kris' ? 'waiting_for_kris' : a === 'yusuf' || a === 'gf' ? 'waiting_for_yusuf' : a === 'lager' ? 'waiting_for_lager' : (r.assignee ? 'in_progress' : 'new');
+      const assignee = hasStaff ? a : 'lea';
       await this.prisma.csTicket.update({ where: { id: r.id }, data: { status, assignee, resolvedAt: null, resolvedReason: null } }).catch(() => undefined);
-      await this.audit.log(orgId, { actorType: 'system', action: 'ticket.reopened_open_staff', entityType: 'ticket', entityId: r.id, ticketId: r.id, summary: `${r.ticket_no}: trotz offener Mitarbeiteranfrage abgeschlossen → reaktiviert als ${status} (Verlauf unverändert, keine Kundenantwort)` }).catch(() => undefined);
-      reactivated++;
+      if (r.false_staff && !r.assignee) reopenedFalseStaffClose++; else reopenedOpenStaff++;
+      const why = r.false_staff ? 'als „durch Mitarbeiter beantwortet" geschlossen, aber keine Kundenantwort nachweisbar' : 'trotz offener Mitarbeiteranfrage abgeschlossen';
+      await this.audit.log(orgId, { actorType: 'system', action: r.false_staff ? 'ticket.reopened_false_staff_close' : 'ticket.reopened_open_staff', entityType: 'ticket', entityId: r.id, ticketId: r.id, summary: `${r.ticket_no}: ${why} → reaktiviert als ${status} (Verlauf unverändert, keine Kundenantwort ausgelöst)` }).catch(() => undefined);
     }
-    if (reactivated) await this.audit.log(orgId, { actorType: 'system', action: 'ticket.reopened_batch', entityType: 'ticket', summary: `${reactivated} fälschlich abgeschlossene(s) Ticket(s) mit offener Mitarbeiteranfrage reaktiviert` });
-    return { reactivated };
+    const reactivated = reopenedOpenStaff + reopenedFalseStaffClose;
+    if (reactivated) await this.audit.log(orgId, { actorType: 'system', action: 'ticket.reopened_batch', entityType: 'ticket', summary: `${reactivated} fälschlich abgeschlossene(s) Ticket(s) reaktiviert (${reopenedOpenStaff}× offene Mitarbeiteranfrage, ${reopenedFalseStaffClose}× unbelegter answered_by_staff)` });
+    return { reactivated, reopenedOpenStaff, reopenedFalseStaffClose };
   }
 
   /**

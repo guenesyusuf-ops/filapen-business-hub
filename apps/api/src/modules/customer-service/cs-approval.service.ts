@@ -788,11 +788,15 @@ export class CsApprovalService {
             checks.threadStatusKnown = false;
             return block('thread_status_unklar', checks);
           }
-          // Nur blockieren, wenn im Thread MEHR ausgehende Nachrichten liegen als WIR selbst gesendet
-          // haben → dann hat ein Mitarbeiter zusätzlich geantwortet. Eigene Zwischenbescheide (gleiche
-          // Anzahl) blockieren die finale Antwort NICHT (behebt hängende Mehrrunden-Vorgänge).
+          // „Durch Mitarbeiter beantwortet" NUR annehmen, wenn die AKTUELLE Kundennachricht bereits
+          // beantwortet ist — d. h. die LETZTE Nachricht im Thread ist eine ausgehende Antwort (nicht die
+          // Kundennachricht) UND es gibt mehr ausgehende Antworten als WIR selbst gesendet haben.
+          // WICHTIG (Behebung answered_by_staff-Regression): Ist die letzte Thread-Nachricht die Kundennachricht
+          // (lastIsCustomer=true), wartet der Kunde → NICHT blockieren, auch wenn der Thread aus früheren Runden
+          // bereits eine ausgehende Antwort enthält (outboundCount aus Altrunden darf eine NEUE unbeantwortete
+          // Kundennachricht nicht fälschlich als „durch Mitarbeiter beantwortet" sperren).
           const ourSends = await this.prisma.csExecution.count({ where: { orgId: bot.orgId, ticketId: input.ticketId, actionType: 'send_email', status: { in: ['succeeded', 'sending'] }, simulated: false } });
-          const staffReplied = info.outboundCount > ourSends;
+          const staffReplied = !info.lastIsCustomer && info.outboundCount > ourSends;
           checks.notAnsweredByStaff = !staffReplied;
           if (staffReplied) {
             await this.markAnsweredByStaff(bot, input.ticketId, approval!.id);
