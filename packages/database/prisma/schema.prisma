@@ -5823,6 +5823,18 @@ model CsSettings {
   marketingPaused          Boolean  @default(false) @map("marketing_paused")
   lastActivationGrokbotAt  DateTime? @map("last_activation_grokbot_at") @db.Timestamptz
   lastActivationLeaAt      DateTime? @map("last_activation_lea_at") @db.Timestamptz
+  // KOSTENSCHUTZ (No-Progress-Breaker, deterministisch, keine KI). Letzte erfolgreiche Auftragsübernahme
+  // je Rolle; eine Übernahme setzt die Serie zurück und hebt eine aktive Sperre auf (Auto-Rückkehr).
+  lastClaimLeaAt               DateTime? @map("last_claim_lea_at") @db.Timestamptz
+  lastClaimGrokbotAt           DateTime? @map("last_claim_grokbot_at") @db.Timestamptz
+  // Serie aufeinanderfolgender Weckrufe OHNE Auftragsübernahme (je Rolle getrennt).
+  wakeNoClaimLea               Int       @default(0) @map("wake_no_claim_lea")
+  wakeNoClaimGrokbot           Int       @default(0) @map("wake_no_claim_grokbot")
+  // Vorübergehende Weckruf-Sperre bis Zeitpunkt X (= nächster kontrollierter Versuch); nie endlos.
+  wakeSuppressedUntilLeaAt     DateTime? @map("wake_suppressed_until_lea_at") @db.Timestamptz
+  wakeSuppressedUntilGrokbotAt DateTime? @map("wake_suppressed_until_grokbot_at") @db.Timestamptz
+  wakeSuppressReasonLea        String?   @map("wake_suppress_reason_lea") @db.VarChar(160)
+  wakeSuppressReasonGrokbot    String?   @map("wake_suppress_reason_grokbot") @db.VarChar(160)
   // Veraltet (Phase 1D): nicht mehr Konfigurationsquelle — Webhooks kommen aus der Serverumgebung.
   webhookLeaUrl            String?  @map("webhook_lea_url") @db.VarChar(500)
   webhookGrokbotUrl        String?  @map("webhook_grokbot_url") @db.VarChar(500)

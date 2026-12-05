@@ -229,6 +229,22 @@ export class CustomerServiceController {
     return this.cs.systemStatus(orgId);
   }
 
+  /** §3: kompakte, serverseitig berechnete KI-Aktivitätsübersicht je Bot (keine KI, keine erfundenen Kosten). */
+  @Get('metrics')
+  async metrics(@Headers('authorization') a: string) {
+    const { orgId } = extractAuthContext(a, this.auth);
+    return this.cs.csMetrics(orgId);
+  }
+
+  /** §1: manuelle Wiederaktivierung — hebt eine vorübergehende Kostenschutz-Weckruf-Sperre je Bot auf. */
+  @Post('cost-guard/:role/resume')
+  async resumeCostGuard(@Headers('authorization') a: string, @Param('role') role: string) {
+    const ctx = extractAuthContext(a, this.auth);
+    assertOwnerOrAdmin(ctx.role);
+    if (role !== 'lea' && role !== 'grokbot') throw new BadRequestException('role muss lea oder grokbot sein');
+    return this.orchestrator.resumeWakeGuard(ctx.orgId, role, ctx.name);
+  }
+
   /** Pflichtbedingung (manual_check) einer Freigabe bestätigen (Owner/Admin). */
   @Post('approvals/:id/confirm-condition')
   async confirmCondition(@Headers('authorization') a: string, @Param('id') id: string, @Body() body: { conditionKey: string; note?: string }) {

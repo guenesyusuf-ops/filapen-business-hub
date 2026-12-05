@@ -57,6 +57,11 @@ export class CsService {
       this.prisma.csAuditLog.count({ where: { orgId, action: 'task.claimed', createdAt: { gte: hourAgo } } }),
       this.prisma.csAuditLog.count({ where: { orgId, action: 'task.dispatched', createdAt: { gte: dayStart } } }),
     ]);
+    const settings = await this.ensureSettings(orgId);
+    const [leaBot, grokBot] = await Promise.all([
+      this.botMetrics(orgId, 'lea', settings, dayStart, hourAgo),
+      this.botMetrics(orgId, 'grokbot', settings, dayStart, hourAgo),
+    ]);
     return {
       serverTimeUtc: new Date().toISOString(),
       tickets: { newToday, activeOpen: strandedActive },
@@ -64,6 +69,58 @@ export class CsService {
       queue: { openTasks, pendingApprovals, deadTasks, blockedActionsLastHour: blockedRecent },
       // KI-Bot-Aktivität (im Hub messbar; die externen Token-/Credit-Kosten der Bot-Plattform sind hier NICHT einsehbar).
       botActivity: { claimsToday: botCallsToday, claimsLastHour: botCallsHour, dispatchesToday },
+      // §3: kompakte Übersicht je Bot — ausschließlich tatsächlich messbare, serverseitige Werte.
+      bots: { lea: leaBot, grokbot: grokBot },
+    };
+  }
+
+  /**
+   * §3: serverseitig berechnete Kennzahlen eines einzelnen Bots (keine KI, keine erfundenen Kosten).
+   * Aktivierungen/Fehlschläge aus den Dispatch-Audits; Übernahmen/Abschlüsse aus den rollenmarkierten
+   * Claim-/Done-Audits; Kostenschutz-Status aus den Settings.
+   */
+  private async botMetrics(orgId: string, role: 'lea' | 'grokbot', s: any, dayStart: Date, hourAgo: Date) {
+    const roleMark = `→ ${role}`;
+    const failMark = `[${role}]`;
+    const [actToday, actHour, failToday, claimsToday, claimsHour, doneToday, dueNow, inflight, lastDone] = await Promise.all([
+      this.prisma.csAuditLog.count({ where: { orgId, action: 'task.dispatched', summary: { contains: roleMark }, createdAt: { gte: dayStart } } }),
+      this.prisma.csAuditLog.count({ where: { orgId, action: 'task.dispatched', summary: { contains: roleMark }, createdAt: { gte: hourAgo } } }),
+      this.prisma.csAuditLog.count({ where: { orgId, action: 'task.dispatch_failed', summary: { contains: failMark }, createdAt: { gte: dayStart } } }),
+      this.prisma.csAuditLog.count({ where: { orgId, action: 'task.claimed', metadata: { path: ['role'], equals: role }, createdAt: { gte: dayStart } } }),
+      this.prisma.csAuditLog.count({ where: { orgId, action: 'task.claimed', metadata: { path: ['role'], equals: role }, createdAt: { gte: hourAgo } } }),
+      this.prisma.csAuditLog.count({ where: { orgId, action: 'task.done', metadata: { path: ['role'], equals: role }, createdAt: { gte: dayStart } } }),
+      this.prisma.csBotTask.count({ where: { orgId, targetRole: role, status: 'queued', availableAt: { lte: new Date() } } }),
+      this.prisma.csBotTask.count({ where: { orgId, targetRole: role, status: { in: ['claimed', 'processing'] } } }),
+      this.prisma.csBotTask.findFirst({ where: { orgId, targetRole: role, status: 'done' }, orderBy: { updatedAt: 'desc' }, select: { updatedAt: true } }),
+    ]);
+    const lastClaimAt = role === 'lea' ? s.lastClaimLeaAt : s.lastClaimGrokbotAt;
+    const noClaimStreak = role === 'lea' ? s.wakeNoClaimLea : s.wakeNoClaimGrokbot;
+    const suppressedUntil = role === 'lea' ? s.wakeSuppressedUntilLeaAt : s.wakeSuppressedUntilGrokbotAt;
+    const suppressReason = role === 'lea' ? s.wakeSuppressReasonLea : s.wakeSuppressReasonGrokbot;
+    const now = Date.now();
+    const suppressed = !!suppressedUntil && suppressedUntil.getTime() > now;
+    const avgTasksPerRun = actToday > 0 ? Math.round((claimsToday / actToday) * 100) / 100 : null;
+    const availability = suppressed ? 'gesperrt' : inflight > 0 ? 'aktiv' : lastClaimAt && now - lastClaimAt.getTime() < 15 * 60 * 1000 ? 'aktiv' : 'leerlauf';
+    return {
+      activationsLastHour: actHour,
+      activationsToday: actToday,
+      claimsLastHour: claimsHour,
+      claimsToday,
+      completedToday: doneToday,
+      avgTasksPerRun, // Übernahmen je Aktivierung (näherungsweise; null = keine Aktivierung heute)
+      noClaimStreak, // aktuelle Serie Weckrufe ohne Übernahme
+      failedActivationsToday: failToday,
+      dueNow,
+      inflight,
+      lastClaimAt: lastClaimAt ?? null,
+      lastDoneAt: lastDone?.updatedAt ?? null,
+      availability, // 'aktiv' | 'leerlauf' | 'gesperrt'
+      costGuard: {
+        suppressed,
+        status: suppressed ? 'aktiv_gesperrt' : 'ueberwachung',
+        reason: suppressed ? suppressReason : null,
+        nextAttemptAt: suppressed ? suppressedUntil : null,
+      },
     };
   }
 

@@ -6,6 +6,7 @@ import {
   extractCustomerNameFromText,
   isRecheckableBlockReason,
 } from '../cs-wait.util';
+import { decideWakeGuard, WakeGuardState } from '../cs-wakeguard.util';
 
 /**
  * AB15/AB16 — Regressionstests für die kritischen, zuvor fehlerhaften Logikbausteine der
@@ -150,5 +151,76 @@ describe('Wiederholbarkeit blockierter Ausführungen (isRecheckableBlockReason)'
   // §7: ein vorübergehender Verarbeitungsfehler muss erneut bewertet werden (keine verwaiste Ausführung).
   it('verarbeitungsfehler ist wiederholbar (vorübergehender technischer Fehler)', () => {
     expect(isRecheckableBlockReason('verarbeitungsfehler', { killSwitch: false, mode: 'production' })).toBe(true);
+  });
+});
+
+// Kostenschutz — No-Progress-Breaker (§1/§2). Deterministische Entscheidungslogik, keine KI.
+describe('Kostenschutz — decideWakeGuard', () => {
+  const LIMIT = 3;
+  const SUPP = 30 * 60 * 1000;
+  const t0 = Date.parse('2026-12-05T00:00:00Z');
+  const base: WakeGuardState = { noClaim: 0, suppressedUntil: null, reason: null, lastActivation: null, lastClaim: null };
+  const ctx = (over: Partial<{ now: number; inflight: number; dueCount: number }> = {}) =>
+    ({ now: over.now ?? t0, inflight: over.inflight ?? 0, dueCount: over.dueCount ?? 9, limit: LIMIT, suppressMs: SUPP });
+
+  it('erster Weckruf ist erlaubt (kein vorheriger)', () => {
+    const d = decideWakeGuard(base, ctx());
+    expect(d.allow).toBe(true);
+    expect(d.suppressed).toBe(false);
+  });
+
+  it('arbeitender Bot (inflight>0) wird nie gesperrt und setzt die Serie zurück', () => {
+    const s = { ...base, noClaim: 2, suppressedUntil: new Date(t0 + SUPP), reason: 'x', lastActivation: new Date(t0 - 1000), lastClaim: null };
+    const d = decideWakeGuard(s, ctx({ inflight: 2 }));
+    expect(d.allow).toBe(true);
+    expect(d.suppressed).toBe(false);
+    expect(d.patch).toEqual({ noClaim: 0, suppressedUntil: null, reason: null });
+  });
+
+  it('fruchtloser Vorlauf erhöht die Serie, erlaubt aber weiter (unter dem Limit)', () => {
+    const s = { ...base, noClaim: 1, lastActivation: new Date(t0 - 1000), lastClaim: null };
+    const d = decideWakeGuard(s, ctx());
+    expect(d.allow).toBe(true);
+    expect(d.patch?.noClaim).toBe(2);
+  });
+
+  it('beim Erreichen des Limits (3 fruchtlos) wird gesperrt', () => {
+    const s = { ...base, noClaim: 2, lastActivation: new Date(t0 - 1000), lastClaim: null };
+    const d = decideWakeGuard(s, ctx());
+    expect(d.allow).toBe(false);
+    expect(d.suppressed).toBe(true);
+    expect(d.patch?.suppressedUntil?.getTime()).toBe(t0 + SUPP);
+    expect(d.reason).toContain('3 Aktivierungen');
+  });
+
+  it('innerhalb des Sperrfensters: kein Weckruf', () => {
+    const s = { ...base, noClaim: 3, suppressedUntil: new Date(t0 + SUPP), reason: '3 Aktivierungen ohne Auftragsübernahme' };
+    const d = decideWakeGuard(s, ctx({ now: t0 + 60_000 }));
+    expect(d.allow).toBe(false);
+    expect(d.suppressed).toBe(true);
+    expect(d.patch).toBeNull();
+  });
+
+  it('nach Ablauf des Fensters: genau ein kontrollierter Versuch, Fenster neu armiert', () => {
+    const s = { ...base, noClaim: 3, suppressedUntil: new Date(t0), reason: '3 Aktivierungen ohne Auftragsübernahme' };
+    const now = t0 + 1;
+    const d = decideWakeGuard(s, ctx({ now }));
+    expect(d.allow).toBe(true);
+    expect(d.controlledRetry).toBe(true);
+    expect(d.patch?.suppressedUntil?.getTime()).toBe(now + SUPP);
+  });
+
+  it('keine fälligen Aufträge: ein Leer-Weckruf zählt NICHT als fruchtlos (keine Sperre)', () => {
+    const s = { ...base, noClaim: 2, lastActivation: new Date(t0 - 1000), lastClaim: null };
+    const d = decideWakeGuard(s, ctx({ dueCount: 0 }));
+    expect(d.allow).toBe(true);
+    expect(d.suppressed).toBe(false);
+  });
+
+  it('erfolgreiche Übernahme nach dem Weckruf gilt als Fortschritt (Serie zurückgesetzt)', () => {
+    const s = { ...base, noClaim: 2, lastActivation: new Date(t0 - 2000), lastClaim: new Date(t0 - 1000) };
+    const d = decideWakeGuard(s, ctx());
+    expect(d.allow).toBe(true);
+    expect(d.patch).toEqual({ noClaim: 0, suppressedUntil: null, reason: null });
   });
 });

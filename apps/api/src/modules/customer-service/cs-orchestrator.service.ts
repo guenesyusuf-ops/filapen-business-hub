@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { PrismaService } from '../../prisma/prisma.service';
 import { CsAuditService } from './cs-audit.service';
 import { ticketAgeCutoff, isTechnicalSender, MARKETING_MAILBOX } from './cs-wait.util';
+import { decideWakeGuard, WakeGuardState } from './cs-wakeguard.util';
 
 // Bearbeitungs-Lease: externe Bot-Läufe (LLM) können länger dauern; 10 Min reduziert unnötige
 // Neueinreihungen durch Lease-Ablauf. Doppelverarbeitung ist ohnehin durch Idempotenz
@@ -21,6 +22,11 @@ const MAX_INFLIGHT_PER_ROLE = Math.max(1, parseInt(process.env.CS_MAX_INFLIGHT_P
 // EINEM Weckruf zieht der Bot selbst alle fälligen Aufträge (claimNext, FIFO) bis MAX_INFLIGHT —
 // die parallele Bearbeitung echter Anfragen bleibt also unverändert erhalten.
 const WAKE_COOLDOWN_MS = Math.max(0, parseInt(process.env.CS_WAKE_COOLDOWN_MS ?? '120000', 10) || 120000);
+// KOSTENSCHUTZ No-Progress-Breaker (§1/§2): nach so vielen fruchtlosen Weckrufen (Weckruf erfolgt,
+// aber trotz fälliger Aufträge keine Übernahme) wird vorübergehend nicht mehr geweckt; nach der
+// Sperrdauer genau EIN kontrollierter Versuch. Eine erfolgreiche Übernahme setzt alles zurück.
+const NOPROGRESS_LIMIT = Math.max(1, parseInt(process.env.CS_NOPROGRESS_LIMIT ?? '3', 10) || 3);
+const NOPROGRESS_SUPPRESS_MS = Math.max(60000, (parseInt(process.env.CS_NOPROGRESS_SUPPRESS_MINUTES ?? '30', 10) || 30) * 60 * 1000);
 
 // Auftragspriorität je Typ. claimNext sortiert ORDER BY priority DESC, available_at ASC. Ohne
 // Priorität würden VERSANDaufträge (execute_check/decision_ready, availableAt=Freigabezeitpunkt)
@@ -378,6 +384,58 @@ export class CsOrchestratorService {
   }
 
   /**
+   * KOSTENSCHUTZ (§1/§2): deterministischer No-Progress-Breaker. Entscheidet, ob ein ohnehin
+   * anstehender Weckruf ausgelöst werden darf. Zählt nur FRUCHTLOSE Weckrufe (Weckruf erfolgt, aber
+   * trotz fälliger Aufträge keine Übernahme). Hohes Kundenaufkommen MIT Fortschritt löst nie eine
+   * Sperre aus; eine Übernahme (claimNext) setzt alles zurück. Lea/Grokbot getrennt. Keine KI.
+   */
+  private async evaluateWakeGuard(orgId: string, role: 'lea' | 'grokbot', inflight: number): Promise<{ allow: boolean; suppressed: boolean; reason: string | null }> {
+    const s = await this.prisma.csSettings.findUnique({
+      where: { orgId },
+      select: {
+        lastActivationLeaAt: true, lastActivationGrokbotAt: true, lastClaimLeaAt: true, lastClaimGrokbotAt: true,
+        wakeNoClaimLea: true, wakeNoClaimGrokbot: true, wakeSuppressedUntilLeaAt: true, wakeSuppressedUntilGrokbotAt: true,
+        wakeSuppressReasonLea: true, wakeSuppressReasonGrokbot: true,
+      },
+    });
+    if (!s) return { allow: true, suppressed: false, reason: null };
+    const dueCount = await this.prisma.csBotTask.count({ where: { orgId, targetRole: role, status: 'queued', availableAt: { lte: new Date() } } });
+    const state: WakeGuardState = role === 'lea'
+      ? { noClaim: s.wakeNoClaimLea, suppressedUntil: s.wakeSuppressedUntilLeaAt, reason: s.wakeSuppressReasonLea, lastActivation: s.lastActivationLeaAt, lastClaim: s.lastClaimLeaAt }
+      : { noClaim: s.wakeNoClaimGrokbot, suppressedUntil: s.wakeSuppressedUntilGrokbotAt, reason: s.wakeSuppressReasonGrokbot, lastActivation: s.lastActivationGrokbotAt, lastClaim: s.lastClaimGrokbotAt };
+    const d = decideWakeGuard(state, { now: Date.now(), inflight, dueCount, limit: NOPROGRESS_LIMIT, suppressMs: NOPROGRESS_SUPPRESS_MS });
+    if (d.patch) {
+      const p = d.patch;
+      const data: any = role === 'lea'
+        ? { ...(p.noClaim !== undefined ? { wakeNoClaimLea: p.noClaim } : {}), ...(p.suppressedUntil !== undefined ? { wakeSuppressedUntilLeaAt: p.suppressedUntil } : {}), ...(p.reason !== undefined ? { wakeSuppressReasonLea: p.reason } : {}) }
+        : { ...(p.noClaim !== undefined ? { wakeNoClaimGrokbot: p.noClaim } : {}), ...(p.suppressedUntil !== undefined ? { wakeSuppressedUntilGrokbotAt: p.suppressedUntil } : {}), ...(p.reason !== undefined ? { wakeSuppressReasonGrokbot: p.reason } : {}) };
+      if (Object.keys(data).length) await this.prisma.csSettings.update({ where: { orgId }, data }).catch(() => undefined);
+    }
+    // Beobachtbarkeit (deterministisch, keine KI): genau einmal beim Sperren bzw. beim kontrollierten Versuch.
+    if (!d.allow && d.suppressed && d.patch?.suppressedUntil) {
+      await this.audit.log(orgId, { actorType: 'system', action: 'wake.suppressed', entityType: 'bot', entityId: null, summary: `Kostenschutz: Weckrufe für ${role} vorübergehend ausgesetzt (${d.reason}); nächster kontrollierter Versuch in ~${Math.round(NOPROGRESS_SUPPRESS_MS / 60000)} Min`, metadata: { role, reason: d.reason } }).catch(() => undefined);
+    } else if (d.allow && d.controlledRetry) {
+      await this.audit.log(orgId, { actorType: 'system', action: 'wake.controlled_retry', entityType: 'bot', entityId: null, summary: `Kostenschutz: kontrollierter erneuter Weckruf für ${role}`, metadata: { role } }).catch(() => undefined);
+    }
+    return { allow: d.allow, suppressed: d.suppressed, reason: d.reason };
+  }
+
+  /**
+   * §1: manuelle Wiederaktivierung. Hebt eine vorübergehende Weckruf-Sperre auf, setzt die
+   * Fruchtlos-Serie zurück und löst sofort einen kontrollierten Weckruf aus. Je Rolle getrennt —
+   * der eine Bot bleibt unberührt.
+   */
+  async resumeWakeGuard(orgId: string, role: 'lea' | 'grokbot', actorName?: string | null) {
+    const data: any = role === 'lea'
+      ? { wakeNoClaimLea: 0, wakeSuppressedUntilLeaAt: null, wakeSuppressReasonLea: null }
+      : { wakeNoClaimGrokbot: 0, wakeSuppressedUntilGrokbotAt: null, wakeSuppressReasonGrokbot: null };
+    await this.prisma.csSettings.update({ where: { orgId }, data }).catch(() => undefined);
+    await this.audit.log(orgId, { actorType: 'user', actorName: actorName ?? null, action: 'wake.manual_resume', entityType: 'bot', entityId: null, summary: `Kostenschutz: Weckruf-Sperre für ${role} manuell aufgehoben`, metadata: { role } });
+    await this.wakeRole(orgId, role).catch(() => undefined);
+    return { ok: true, role };
+  }
+
+  /**
    * EIN gebündelter „Arbeit vorhanden"-Weckruf je Rolle — nur wenn Kapazität frei ist.
    * Ersetzt das frühere Weckruf-pro-Auftrag (Sturm → Rate-Limits/Abbrüche). Der Bot zieht
    * danach selbst so viele Aufträge, wie seine Routine erlaubt (claimNext, FIFO).
@@ -387,6 +445,8 @@ export class CsOrchestratorService {
       const inflight = await this.inflightCount(orgId, targetRole);
       if (inflight >= MAX_INFLIGHT_PER_ROLE) return; // Bot ist ausgelastet — nicht nachstürmen.
       if (await this.recentlyWoken(orgId, targetRole)) return; // Punkt 1/2: Weckruf bereits unterwegs — nicht erneut feuern.
+      const guard = await this.evaluateWakeGuard(orgId, targetRole, inflight); // Kostenschutz: No-Progress-Breaker.
+      if (!guard.allow) return;
       await this.dispatchWebhook(orgId, targetRole); // ohne taskId = reiner Weckruf
     } catch { /* Weckruf ist best-effort; der Scheduler weckt im nächsten Takt erneut. */ }
   }
@@ -408,6 +468,8 @@ export class CsOrchestratorService {
       // Punkt 2/3: Ein bereits ausgelöster, noch nicht beanspruchter Weckruf zählt als laufende
       // Aktivierung → dann NICHT erneut wecken (verhindert den Weckruf-Sturm für dieselben Aufträge).
       if (await this.recentlyWoken(orgId, targetRole)) return { pinged: 0, queuedDue, inflight };
+      const guard = await this.evaluateWakeGuard(orgId, targetRole, inflight); // Kostenschutz: No-Progress-Breaker.
+      if (!guard.allow) return { pinged: 0, queuedDue, inflight };
       // EIN gebündelter Weckruf genügt: der Bot zieht danach selbst alle fälligen Aufträge (claimNext,
       // FIFO) bis zur freien Kapazität. Kein Weckruf je Auftrag mehr (früher: Sturm → Leerläufe/Rate-Limits).
       const r = await this.dispatchWebhook(orgId, targetRole);
@@ -445,7 +507,17 @@ export class CsOrchestratorService {
       )
       RETURNING id, type, ticket_id AS "ticketId", draft_id AS "draftId", approval_id AS "approvalId", payload, attempts, max_attempts AS "maxAttempts", lease_expires_at AS "leaseExpiresAt";`;
     const task = rows[0] ?? null;
-    if (task) await this.audit.log(orgId, { actorType: 'bot', actorName: claimedBy, action: 'task.claimed', entityType: 'task', entityId: task.id, ticketId: task.ticketId ?? undefined, summary: `${task.type} (Versuch ${task.attempts}/${task.maxAttempts})` });
+    if (task) {
+      // KOSTENSCHUTZ Auto-Rückkehr: erfolgreiche Übernahme hebt eine Sperre auf und setzt die
+      // Fruchtlos-Serie der Rolle zurück → sofortiger Normalbetrieb (keine Verzögerung für gesunde Bots).
+      if (targetRole === 'lea' || targetRole === 'grokbot') {
+        const data: any = targetRole === 'lea'
+          ? { lastClaimLeaAt: new Date(), wakeNoClaimLea: 0, wakeSuppressedUntilLeaAt: null, wakeSuppressReasonLea: null }
+          : { lastClaimGrokbotAt: new Date(), wakeNoClaimGrokbot: 0, wakeSuppressedUntilGrokbotAt: null, wakeSuppressReasonGrokbot: null };
+        await this.prisma.csSettings.update({ where: { orgId }, data }).catch(() => undefined);
+      }
+      await this.audit.log(orgId, { actorType: 'bot', actorName: claimedBy, action: 'task.claimed', entityType: 'task', entityId: task.id, ticketId: task.ticketId ?? undefined, summary: `${task.type} (Versuch ${task.attempts}/${task.maxAttempts})`, metadata: { role: targetRole } });
+    }
     return task;
   }
 
@@ -467,7 +539,7 @@ export class CsOrchestratorService {
     const bad = this.claimGuard(t, claimedBy);
     if (bad) return { ok: false, reason: bad };
     await this.prisma.csBotTask.update({ where: { id: taskId }, data: { status: 'done', result: result ?? undefined, leaseExpiresAt: null } });
-    await this.audit.log(orgId, { actorType: 'bot', actorName: claimedBy, action: 'task.done', entityType: 'task', entityId: taskId, ticketId: t.ticketId ?? undefined, summary: t.type });
+    await this.audit.log(orgId, { actorType: 'bot', actorName: claimedBy, action: 'task.done', entityType: 'task', entityId: taskId, ticketId: t.ticketId ?? undefined, summary: t.type, metadata: { role: t.targetRole } });
     // No-Reply aus dem Entwurfsauftrag: schließt Lea eine Anfrage OHNE Entwurf ab, weil keine Kundenantwort
     // nötig ist (reine Dankes-/Systemnachricht, durch gemeinsame Antwort abgedeckt), meldet sie dies über
     // result.closeProposed=true (bzw. outcome='no_reply_needed'). Dann wird AUTOMATISCH eine UNABHÄNGIGE

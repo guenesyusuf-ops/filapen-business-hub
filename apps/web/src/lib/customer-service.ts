@@ -128,8 +128,28 @@ export interface CsEmailAccount { mailbox: string; purpose: 'service' | 'marketi
 export interface CsEmailAccountStatus { provider: string; appConfigured: boolean; accounts: CsEmailAccount[]; }
 export interface CsEmailTestResult { ok: boolean; reason?: string | null; results: Array<{ mailbox: string; ok: boolean; folderId?: string | null; reason?: string | null; error?: string | null }>; }
 
+export interface CsBotMetric {
+  activationsLastHour: number; activationsToday: number;
+  claimsLastHour: number; claimsToday: number; completedToday: number;
+  avgTasksPerRun: number | null; noClaimStreak: number; failedActivationsToday: number;
+  dueNow: number; inflight: number;
+  lastClaimAt: string | null; lastDoneAt: string | null;
+  availability: 'aktiv' | 'leerlauf' | 'gesperrt';
+  costGuard: { suppressed: boolean; status: 'aktiv_gesperrt' | 'ueberwachung'; reason: string | null; nextAttemptAt: string | null };
+}
+export interface CsMetrics {
+  serverTimeUtc: string;
+  tickets: { newToday: number; activeOpen: number };
+  answers: { sentToday: number };
+  queue: { openTasks: number; pendingApprovals: number; deadTasks: number; blockedActionsLastHour: number };
+  botActivity: { claimsToday: number; claimsLastHour: number; dispatchesToday: number };
+  bots: { lea: CsBotMetric; grokbot: CsBotMetric };
+}
+
 export const csApi = {
   dashboard: (since?: string) => call<CsDashboard>(`/dashboard${qs({ since })}`),
+  botMetrics: () => call<CsMetrics>('/metrics'),
+  resumeCostGuard: (role: 'lea' | 'grokbot') => call<{ ok: boolean; role: string }>(`/cost-guard/${role}/resume`, { method: 'POST' }),
   getSettings: () => call<CsSettings>('/settings'),
   setMode: (mode: CsMode) => call<CsSettings>('/settings/mode', { method: 'POST', body: JSON.stringify({ mode }) }),
   setKillSwitch: (on: boolean) => call<CsSettings>('/settings/kill-switch', { method: 'POST', body: JSON.stringify({ on }) }),

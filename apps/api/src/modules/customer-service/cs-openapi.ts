@@ -8,7 +8,7 @@
  * gespiegelt, damit Bots die Version prüfen können, OHNE jedes Mal die vollständige openapi.json zu
  * laden (Punkt 5). Bei inhaltlichen API-Änderungen hier hochzählen.
  */
-export const CS_API_VERSION = '1.57.1-wake-cooldown';
+export const CS_API_VERSION = '1.57.2-cost-guard';
 
 export function buildCsOpenApi(base = 'https://business.filapen.de/api/customer-service') {
   const err = (code: number, msg: string) => ({ description: msg, content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' }, example: { statusCode: code, message: msg } } } });
