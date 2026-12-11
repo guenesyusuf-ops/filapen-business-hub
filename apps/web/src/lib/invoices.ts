@@ -176,6 +176,7 @@ export const invoicesApi = {
   markPaid: (id: string, opts: { paidAt?: string; note?: string } = {}) =>
     call<Invoice>(`/${id}/paid`, { method: 'POST', body: JSON.stringify(opts) }),
   markUnpaid: (id: string) => call<Invoice>(`/${id}/unpaid`, { method: 'POST' }),
+  reprocess: (id: string) => call<{ id: string; ocrStatus: string }>(`/${id}/reprocess`, { method: 'POST' }),
   archive: (id: string) => call(`/${id}/archive`, { method: 'POST' }),
   restore: (id: string) => call(`/${id}/restore`, { method: 'POST' }),
   remove: (id: string) => call(`/${id}`, { method: 'DELETE' }),

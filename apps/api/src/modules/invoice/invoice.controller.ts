@@ -149,6 +149,15 @@ export class InvoiceController {
     return this.svc.update(orgId, id, userId, body);
   }
 
+  @Post(':id/reprocess')
+  async reprocess(
+    @Headers('authorization') authHeader: string,
+    @Param('id') id: string,
+  ) {
+    const { orgId, userId } = await this.ctx(authHeader);
+    return this.uploadSvc.reprocess(orgId, userId, id);
+  }
+
   @Post(':id/paid')
   async markPaid(
     @Headers('authorization') authHeader: string,

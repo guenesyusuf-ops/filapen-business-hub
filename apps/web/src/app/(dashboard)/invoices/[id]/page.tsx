@@ -24,6 +24,7 @@ export default function InvoiceDetailPage() {
   const [form, setForm] = useState<Partial<Invoice>>({});
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [payDialogOpen, setPayDialogOpen] = useState(false);
@@ -90,6 +91,21 @@ export default function InvoiceDetailPage() {
       setError(err?.message ?? 'Speichern fehlgeschlagen');
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function retryOcr() {
+    setRetrying(true);
+    setError(null);
+    try {
+      await invoicesApi.reprocess(id);
+      // Status steht jetzt auf "processing" → refetch startet das Polling,
+      // die Felder füllen sich automatisch, sobald die OCR durch ist.
+      await invQuery.refetch();
+    } catch (err: any) {
+      await notify('OCR-Neuversuch fehlgeschlagen', err?.message ?? '', 'danger');
+    } finally {
+      setRetrying(false);
     }
   }
 
@@ -232,8 +248,16 @@ export default function InvoiceDetailPage() {
         <div className="rounded-xl border border-red-200 dark:border-red-500/30 bg-red-50/80 dark:bg-red-900/20 px-4 py-2.5 text-xs text-red-800 dark:text-red-200 flex items-start gap-2">
           <AlertCircle className="h-3.5 w-3.5 mt-0.5 flex-shrink-0" />
           <div className="flex-1">
-            <strong>OCR fehlgeschlagen.</strong> Bitte Felder manuell ausfüllen. {inv.ocrError && <span className="block opacity-70 mt-0.5">{inv.ocrError}</span>}
+            <strong>OCR fehlgeschlagen.</strong> Bitte erneut versuchen oder Felder manuell ausfüllen. {inv.ocrError && <span className="block opacity-70 mt-0.5">{inv.ocrError}</span>}
           </div>
+          <button
+            onClick={retryOcr}
+            disabled={retrying}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 dark:border-red-500/40 bg-white/70 dark:bg-white/5 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-200 hover:bg-white disabled:opacity-60 flex-shrink-0"
+          >
+            {retrying ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCw className="h-3.5 w-3.5" />}
+            Erneut versuchen
+          </button>
         </div>
       )}
       {(dupQuery.data?.length ?? 0) > 0 && (
