@@ -955,7 +955,10 @@ export class AiService {
 
     for (let round = 0; round < 4; round++) {
       const response = await this.client.messages.create({
-        model: 'claude-haiku-4-5-20251001',
+        model: 'claude-haiku-5-5',
+        // Kein erweitertes Denken (wie beim bisherigen Modell) — schuetzt das
+        // kleine Token-Budget vor Abschneiden und bleibt wirtschaftlich.
+        thinking: { type: 'disabled' },
         // 1200 Tokens lassen Raum fuer detailliertere General-Knowledge-
         // Antworten ohne Abschneiden, bleibt aber wirtschaftlich.
         max_tokens: 1200,

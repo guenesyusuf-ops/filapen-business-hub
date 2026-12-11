@@ -138,7 +138,8 @@ export class PaInsightAiService {
     let response: any;
     try {
       response = await this.client.messages.create({
-        model: 'claude-haiku-4-5-20251001',
+        model: 'claude-haiku-5-5',
+        thinking: { type: 'disabled' },
         max_tokens: 800,
         system: SYSTEM_PROMPT,
         messages: [{ role: 'user', content: JSON.stringify({ insights: input }, null, 2) }],

@@ -21,7 +21,7 @@ export class CsSummaryService {
   private readonly logger = new Logger('CsSummary');
   private readonly anthropic: Anthropic | null;
   private readonly openai: OpenAI | null;
-  private readonly anthropicModel = process.env.CS_SUMMARY_ANTHROPIC_MODEL || 'claude-haiku-4-5-20251001';
+  private readonly anthropicModel = process.env.CS_SUMMARY_ANTHROPIC_MODEL || 'claude-haiku-5-5';
   private readonly openaiModel = process.env.CS_SUMMARY_OPENAI_MODEL || 'gpt-4o-mini';
 
   constructor(private readonly config: ConfigService, private readonly prisma: PrismaService, private readonly audit: CsAuditService) {
@@ -45,7 +45,7 @@ export class CsSummaryService {
     const errors: string[] = [];
     if (this.anthropic) {
       try {
-        const resp = await this.anthropic.messages.create({ model: this.anthropicModel, max_tokens: 700, system, messages: [{ role: 'user', content: user }] });
+        const resp = await this.anthropic.messages.create({ model: this.anthropicModel, thinking: { type: 'disabled' }, max_tokens: 700, system, messages: [{ role: 'user', content: user }] });
         const raw = resp.content.filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n').trim();
         if (raw) return { raw, provider: 'anthropic' };
         errors.push('anthropic:leer');

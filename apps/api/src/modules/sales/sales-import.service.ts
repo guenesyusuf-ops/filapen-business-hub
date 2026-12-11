@@ -223,7 +223,7 @@ export class SalesImportService {
     this.logger.log(`runImport: file=${file.originalname} (${file.size} bytes, ${file.mimetype})`);
 
     const res = await this.client.messages.create({
-      model: 'claude-sonnet-4-5',
+      model: 'claude-sonnet-5-5',
       max_tokens: 4096,
       messages: [{ role: 'user', content: userContent }],
     });
@@ -324,7 +324,7 @@ export class SalesImportService {
       confidence,
       matchedCustomerId: suspectedSelfMatch ? null : (matched?.id ?? null),
       matchedLineItems,
-      rawModel: 'claude-sonnet-4-5',
+      rawModel: 'claude-sonnet-5-5',
       sourceDocumentId: storedUrl, // transient handle — the R2 key stored below
       warning,
       suspectedSelfMatch: suspectedSelfMatch || undefined,

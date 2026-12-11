@@ -161,7 +161,7 @@ this.openaiModel = modelMap[rawModel ?? ''] || rawModel || 'gpt-4o-mini';
           'anthropic-version': '2023-06-01',
         },
         body: JSON.stringify({
-          model: 'claude-sonnet-4-20250514',
+          model: 'claude-sonnet-5-5',
           max_tokens: 4000,
           system: systemPrompt,
           messages: [{ role: 'user', content: userPrompt }],
@@ -174,7 +174,9 @@ this.openaiModel = modelMap[rawModel ?? ''] || rawModel || 'gpt-4o-mini';
         return null;
       }
       const data = await response.json();
-      const text = data.content?.[0]?.text || '';
+      // Nicht content[0] nehmen — aktuelle Modelle liefern ggf. zuerst einen
+      // (leeren) thinking-Block. Gezielt den Text-Block herausfiltern.
+      const text = (Array.isArray(data.content) ? data.content.find((b: any) => b?.type === 'text')?.text : '') || '';
       if (!text) {
         this.logger.error('Claude returned empty content');
         return null;
@@ -328,7 +330,7 @@ Gib die Ergebnisse in folgendem JSON-Format zurueck:
               example: a.example || '',
             }))
           : [],
-        aiModel: this.provider === 'openai' ? this.openaiModel : 'claude-sonnet-4-20250514',
+        aiModel: this.provider === 'openai' ? this.openaiModel : 'claude-sonnet-5-5',
         aiGenerated: true,
       };
     } catch (e) {
@@ -343,7 +345,7 @@ Gib die Ergebnisse in folgendem JSON-Format zurueck:
         ctas: [],
         hooks: [],
         angles: [],
-        aiModel: this.provider === 'openai' ? this.openaiModel : 'claude-sonnet-4-20250514',
+        aiModel: this.provider === 'openai' ? this.openaiModel : 'claude-sonnet-5-5',
         aiGenerated: true,
       };
     }
