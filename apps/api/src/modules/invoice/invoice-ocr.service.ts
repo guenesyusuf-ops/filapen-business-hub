@@ -149,7 +149,7 @@ export class InvoiceOcrService {
 
       this.logger.log(`OCR start: invoice=${invoiceId} file=${file.originalname}`);
       const res = await this.client.messages.create({
-        model: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-5-5',
         max_tokens: 2048,
         messages: [{ role: 'user', content: userContent }],
       });
