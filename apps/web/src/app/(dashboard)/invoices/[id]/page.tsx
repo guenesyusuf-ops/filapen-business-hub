@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft, CheckCircle2, Loader2, Save, Trash2, Archive as ArchiveIcon,
   Download, RotateCw, AlertTriangle, AlertCircle, Eye, Maximize2, Minimize2,
@@ -29,6 +29,14 @@ export default function InvoiceDetailPage() {
   const [fullscreen, setFullscreen] = useState(false);
   const [payDialogOpen, setPayDialogOpen] = useState(false);
   const { confirm, alert: notify } = useConfirm();
+  const queryClient = useQueryClient();
+
+  // Nach Statusänderungen die Übersichtslisten/Zähler neu laden, damit die
+  // Liste (auch nach Rückkehr aus dem Detail) nicht veraltet bleibt.
+  const invalidateLists = () => {
+    queryClient.invalidateQueries({ queryKey: ['invoices'] });
+    queryClient.invalidateQueries({ queryKey: ['invoice-counts'] });
+  };
 
   const invQuery = useQuery({
     queryKey: ['invoice', id],
@@ -119,6 +127,7 @@ export default function InvoiceDetailPage() {
     try {
       await invoicesApi.markUnpaid(id);
       invQuery.refetch();
+      invalidateLists();
     } catch (err: any) {
       await notify('Fehler', err?.message ?? '', 'danger');
     }
@@ -418,7 +427,7 @@ export default function InvoiceDetailPage() {
         <MarkPaidDialog
           invoice={inv}
           onClose={() => setPayDialogOpen(false)}
-          onPaid={() => invQuery.refetch()}
+          onPaid={() => { invQuery.refetch(); invalidateLists(); }}
         />
       )}
 
@@ -461,27 +470,37 @@ function DocumentViewer({ invoiceId, fileName, fileMime, fullscreen, onFullscree
   onFullscreen: () => void;
 }) {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [pdfData, setPdfData] = useState<ArrayBuffer | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
 
+  const isPdf = fileMime?.includes('pdf') || fileName?.toLowerCase().endsWith('.pdf');
+  const isImage = fileMime?.startsWith('image/') || /\.(jpe?g|png)$/i.test(fileName);
+
   useEffect(() => {
     let revoke: string | null = null;
+    let cancelled = false;
     setLoading(true);
     setError(null);
+    setPdfData(null);
     invoicesApi.fetchFileBlob(invoiceId, false)
-      .then(({ blob }) => {
+      .then(async ({ blob }) => {
+        if (cancelled) return;
         const url = URL.createObjectURL(blob);
         revoke = url;
         setBlobUrl(url);
+        // PDFs rendern wir selbst (PDF.js) — eingebettete Viewer bleiben in
+        // App-/Webview-Umgebungen (u.a. iOS) oft leer. Dafür die Bytes laden.
+        if (isPdf) {
+          const buf = await blob.arrayBuffer();
+          if (!cancelled) setPdfData(buf);
+        }
       })
-      .catch((err) => setError(err?.message ?? 'Datei konnte nicht geladen werden'))
-      .finally(() => setLoading(false));
-    return () => { if (revoke) URL.revokeObjectURL(revoke); };
-  }, [invoiceId]);
-
-  const isPdf = fileMime?.includes('pdf') || fileName?.toLowerCase().endsWith('.pdf');
-  const isImage = fileMime?.startsWith('image/') || /\.(jpe?g|png)$/i.test(fileName);
+      .catch((err) => { if (!cancelled) setError(err?.message ?? 'Datei konnte nicht geladen werden'); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; if (revoke) URL.revokeObjectURL(revoke); };
+  }, [invoiceId, isPdf]);
 
   const container = (
     <div className={`flex flex-col bg-gray-50 dark:bg-black/40 ${fullscreen
@@ -516,7 +535,13 @@ function DocumentViewer({ invoiceId, fileName, fileMime, fullscreen, onFullscree
         ) : error ? (
           <div className="h-full flex items-center justify-center text-sm text-red-600">{error}</div>
         ) : !blobUrl ? null : isPdf ? (
-          <iframe src={blobUrl} className="w-full h-full" title={fileName} />
+          pdfData ? (
+            <PdfCanvas data={pdfData} blobUrl={blobUrl} fileName={fileName} />
+          ) : (
+            <div className="h-full flex items-center justify-center text-sm text-gray-500">
+              <Loader2 className="h-5 w-5 animate-spin mr-2" /> Lädt Dokument …
+            </div>
+          )
         ) : isImage ? (
           <div className="p-3 flex items-center justify-center">
             <img src={blobUrl} alt={fileName} style={{ transform: `scale(${zoom})`, transformOrigin: 'center' }} className="max-w-full transition-transform" />
@@ -534,6 +559,97 @@ function DocumentViewer({ invoiceId, fileName, fileMime, fullscreen, onFullscree
   );
 
   return container;
+}
+
+// -----------------------------------------------------------------------------
+// PDF-Renderer (PDF.js auf Canvas) — funktioniert auch dort, wo eingebettete
+// PDF-Viewer (iframe/object) leer bleiben: App-/Webview-Umgebungen, iOS Safari.
+// -----------------------------------------------------------------------------
+
+function PdfCanvas({ data, blobUrl, fileName }: { data: ArrayBuffer; blobUrl: string | null; fileName: string }) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [failed, setFailed] = useState(false);
+  const [rendering, setRendering] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    let loadingTask: any;
+    (async () => {
+      setRendering(true);
+      setFailed(false);
+      try {
+        const pdfjs: any = await import('pdfjs-dist');
+        // Worker als statische Datei aus /public (gleiche Version wie das Paket).
+        pdfjs.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
+        // Kopie der Bytes — PDF.js kann den Puffer detachen.
+        const bytes = new Uint8Array(data.slice(0));
+        loadingTask = pdfjs.getDocument({ data: bytes });
+        const pdf = await loadingTask.promise;
+        const container = containerRef.current;
+        if (!container || cancelled) return;
+        container.innerHTML = '';
+        const cssWidth = Math.max(280, container.clientWidth || 600);
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const maxPages = Math.min(pdf.numPages, 20);
+        for (let i = 1; i <= maxPages; i++) {
+          if (cancelled) return;
+          const page = await pdf.getPage(i);
+          const base = page.getViewport({ scale: 1 });
+          const scale = (cssWidth / base.width) * dpr;
+          const viewport = page.getViewport({ scale });
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.ceil(viewport.width);
+          canvas.height = Math.ceil(viewport.height);
+          canvas.style.width = '100%';
+          canvas.style.height = 'auto';
+          canvas.className = 'mb-2 rounded shadow-sm bg-white';
+          const ctx = canvas.getContext('2d');
+          if (!ctx) continue;
+          container.appendChild(canvas);
+          await page.render({ canvasContext: ctx, viewport }).promise;
+          if (cancelled) return;
+        }
+        if (!cancelled) setRendering(false);
+      } catch {
+        if (!cancelled) { setFailed(true); setRendering(false); }
+      }
+    })();
+    return () => { cancelled = true; try { loadingTask?.destroy?.(); } catch { /* noop */ } };
+  }, [data]);
+
+  if (failed) return <PdfFallback blobUrl={blobUrl} fileName={fileName} />;
+
+  return (
+    <div className="p-3">
+      {rendering && (
+        <div className="flex items-center justify-center py-10 text-sm text-gray-500">
+          <Loader2 className="h-5 w-5 animate-spin mr-2" /> Rechnung wird aufbereitet …
+        </div>
+      )}
+      <div ref={containerRef} />
+    </div>
+  );
+}
+
+function PdfFallback({ blobUrl, fileName }: { blobUrl: string | null; fileName: string }) {
+  return (
+    <div className="h-full flex flex-col items-center justify-center gap-3 text-center p-6">
+      <FileText className="h-8 w-8 text-gray-400" />
+      <p className="text-sm text-gray-500 dark:text-gray-400 max-w-xs">
+        Die eingebettete Vorschau konnte hier nicht geladen werden. Du kannst die Rechnung direkt öffnen oder herunterladen:
+      </p>
+      {blobUrl && (
+        <div className="flex items-center gap-2">
+          <a href={blobUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 px-3 py-2 text-xs font-medium text-white">
+            <Eye className="h-3.5 w-3.5" /> Öffnen
+          </a>
+          <a href={blobUrl} download={fileName} className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 dark:border-white/10 px-3 py-2 text-xs text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-white/5">
+            <Download className="h-3.5 w-3.5" /> Herunterladen
+          </a>
+        </div>
+      )}
+    </div>
+  );
 }
 
 // -----------------------------------------------------------------------------
